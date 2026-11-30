@@ -19,8 +19,11 @@ process PREDICT {
           path("${barcode}_bins.bed")
 
     script:
+    // --seed: CBS (DNAcopy) tests splits with random permutations, so without a
+    // seed borderline segments move between two runs of the same .npz. It comes
+    // before the cohort's arguments, which can override it.
     """
-    wisecondorx predict ${npz} ${reference} ${barcode} --bed ${params.wisecondorx_predict_args}
+    wisecondorx predict ${npz} ${reference} ${barcode} --bed --seed 1 ${params.wisecondorx_predict_args}
     """
 
     stub:
