@@ -16,7 +16,7 @@ process NPZ_CONVERT {
 
     script:
     """
-    wisecondorx convert ${cram} ${barcode}.${params.wisecondorx_binsize}.npz --binsize ${params.wisecondorx_binsize}
+    wisecondorx convert ${cram} ${barcode}.${params.wisecondorx_binsize}.npz --binsize ${params.wisecondorx_binsize} --cpus ${task.cpus}
     """
 
     stub:
