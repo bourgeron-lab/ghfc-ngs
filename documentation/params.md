@@ -553,6 +553,11 @@ no gVCF still fails the run, by name. See [`params_example/SPARK.params.yml`](..
 Despite its prefix, `annotation_gencode` belongs to the `wisecondorx` and `roh` steps, not to `annotation`.
 `annotation_annotation_path` is shared by both.
 
+VEP runs in `fcliquet/ensembl-vep:release_115.0-samtools` (`containers/vep`): Ensembl's release 115
+image plus samtools. The LOFTEE plugin needs samtools for `human_ancestor_fa`, the ancestral-allele
+check behind the `ANC_ALLELE` filter; in Ensembl's own image that check fails silently, so files
+annotated before this change never carry `ANC_ALLELE`.
+
 ### WisecondorX
 
 | Key | Type | Default | Effect |
