@@ -17,16 +17,16 @@ flowchart TB
             alignment_38["old_cram_38/**{barcode}**.cram"]
         end
 
-        alignment_bazam["bazam"]
+        alignment_extract["samtools collate | fastq"]
 
-        alignment_bwa["bwa-mem2"]
+        alignment_bwa["bwa-mem2 or minibwa (aligner)"]
 
         alignment_cram["samples/**{barcode}**/sequences/**{barcode}**.GRCh38_GIABv3.cram"]:::os
 
         alignment_fastq --> alignment_bwa
-        alignment_37 --> alignment_bazam
-        alignment_38 --> alignment_bazam
-        alignment_bazam --> alignment_bwa --> alignment_cram
+        alignment_37 --> alignment_extract
+        alignment_38 --> alignment_extract
+        alignment_extract --> alignment_bwa --> alignment_cram
     end
 
     subgraph bedgraph [**Bedgraph**]

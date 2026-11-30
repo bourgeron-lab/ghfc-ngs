@@ -48,7 +48,7 @@ The example files are full of `""`, and it means three different things:
 
 ## Every key, A to Z
 
-83 keys are read by the code; 17 more are in circulation and do nothing. Everything either
+83 keys are read by the code; 20 more are in circulation and do nothing. Everything either
 program can see is in this table. A key that is not here is not read by anything.
 
 📄 marks a key whose value becomes part of output filenames — see
@@ -56,6 +56,7 @@ program can see is in this table. A key that is not here is not read by anything
 
 | Key | Read when | Documented under |
 |---|---|---|
+| `aligner` | `alignment` | [Alignment tools and coverage](#alignment-tools-and-coverage) |
 | `ancestry_catalog` | `ancestry` — **required** | [Ancestry and PGS](#ancestry-and-polygenic-scores) |
 | `ancestry_min_coverage` | `ancestry` | [Ancestry and PGS](#ancestry-and-polygenic-scores) |
 | `ancestry_min_dp` | `ancestry` | [Ancestry and PGS](#ancestry-and-polygenic-scores) |
@@ -71,7 +72,7 @@ program can see is in this table. A key that is not here is not read by anything
 | `annotation_dnm_min_VAF` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
 | `annotation_gencode` | `wisecondorx`, `roh` | [Annotation](#annotation) |
 | `apptainer_cache` | always, at config-parse time | [Containers and resources](#containers-and-resources) |
-| `bazam` | `alignment`, realignment only | [Alignment tools and coverage](#alignment-tools-and-coverage) |
+| `bazam` ✗ | never — realignment re-extracts with samtools | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
 | `bin` 📄 | `alignment` | [Alignment tools and coverage](#alignment-tools-and-coverage) |
 | `bin_size` ✗ | never — you want `bin` | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
 | `bwa_mem2` | `alignment` | [Alignment tools and coverage](#alignment-tools-and-coverage) |
@@ -114,6 +115,8 @@ program can see is in this table. A key that is not here is not read by anything
 | `melt_label` 📄 | `melt` — **required** | [MELT](#melt) |
 | `melt_ndd_columns` | `melt` | [MELT](#melt) |
 | `melt_ndd_genes` | `melt` — **required** | [MELT](#melt) |
+| `minibwa` | `alignment`, with `aligner: minibwa` | [Alignment tools and coverage](#alignment-tools-and-coverage) |
+| `minibwa_index` | `alignment`, with `aligner: minibwa` | [Alignment tools and coverage](#alignment-tools-and-coverage) |
 | `old_cram_37` | `alignment`, realignment only | [Reference genomes](#reference-genomes) |
 | `old_cram_38` | `alignment`, realignment only | [Reference genomes](#reference-genomes) |
 | `old_ref_37` | `alignment`, realignment only | [Reference genomes](#reference-genomes) |
@@ -130,12 +133,12 @@ program can see is in this table. A key that is not here is not read by anything
 | `ref_par2_start` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
 | `resources` | always, checked at startup | [`resources`](#resources-per-cohort-cpus-memory-and-time) |
 | `roh_min_gene_roh_mb` | `roh` | [ROH and inbreeding](#roh-and-inbreeding) |
-| `sambamba` | `alignment` | [Alignment tools and coverage](#alignment-tools-and-coverage) |
+| `sambamba` ✗ | never — samtools sorts | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
 | `samblaster` | `alignment` | [Alignment tools and coverage](#alignment-tools-and-coverage) |
 | `sampleqc_hom_cutoff` | `sampleqc` | [Sample QC](#sample-qc) |
 | `sampleqc_label` 📄 | `sampleqc` — **required**; `denovo`, to find the cohort's flags; `genomeqc`, which refuses the same label | [Sample QC](#sample-qc) |
 | `samtools` | `alignment` | [Alignment tools and coverage](#alignment-tools-and-coverage) |
-| `scratch` | `alignment` | [Core paths and identity](#core-paths-and-identity) |
+| `scratch` ✗ | never — alignment keeps its temporaries in the task's work directory | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
 | `singularity_cache` | always, at config-parse time | [Containers and resources](#containers-and-resources) |
 | `singularity_pull_docker_container` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
 | `skip_alignment` ✗ | never — use `steps` | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
@@ -351,7 +354,6 @@ whose value is **part of output filenames**.
 |---|---|---|---|---|
 | `data` | path | `""` | **always** | Root of the cohort tree. Prefix of nearly every input lookup and every published output. |
 | `cohort_name` 📄 | string | *no default* | **always** | Names `<data>/cohorts/<cohort_name>/`, every cohort-level file, and the default pedigree path. |
-| `scratch` | path | `""` | `alignment` | Per-unit CRAMs are *published* to `<scratch>/cram`, and sorting uses `<scratch>/tmp`. Despite the name, this holds output. |
 | `work_dir` | path | *no default* → `work` | — | Nextflow's work directory. Read at config-parse time. |
 | `pedigree` | path | *no default* → the cohort's own pedigree | rarely | Only needed for a pedigree kept outside the cohort directory. See below. |
 | `pedigree_strict` | boolean | `false` | — | Stop the run on stale family outputs instead of warning. |
@@ -494,12 +496,34 @@ rejected. Set the two together.
 
 | Key | Type | Default | Effect |
 |---|---|---|---|
-| `bwa_mem2` | command | `"bwa-mem2"` | Aligner executable. |
+| `aligner` | `bwa-mem2` or `minibwa` | `"bwa-mem2"` | The aligner of every alignment task, from FASTQ and for realignment. Anything else stops the run at startup. See below before changing it in a cohort. |
+| `minibwa_index` | path | `""` | minibwa's index prefix: the run reads `<prefix>.mbw` and `<prefix>.l2b`. Empty is `ref` itself, which is how `minibwa index <ref>` names them. With `aligner: minibwa` and samples to align, a missing index stops the run before any work. |
+| `bwa_mem2` | command | `"bwa-mem2"` | bwa-mem2 executable. |
+| `minibwa` | command | `"minibwa"` | minibwa executable. |
 | `samblaster` | command | `"samblaster"` | Duplicate marking. |
-| `sambamba` | command | `"sambamba"` | Sorting. |
-| `samtools` | command | `"samtools"` | samtools, including indexing. |
-| `bazam` | path | `"/path/to/bazam.jar"` | The bazam JAR, for re-extracting FASTQ from CRAM. The default is a placeholder: set it if you realign. |
+| `samtools` | command | `"samtools"` | samtools: re-extracting read pairs from old CRAMs, merging units, sorting, writing and indexing CRAMs. |
 | `bin` 📄 | integer | `1000` | Coverage bin size, and part of the bedgraph name `<barcode>.by<bin>.bedgraph.gz`. |
+
+**What each path runs.**
+
+- *From FASTQ*: each unit (a lane's FASTQ pair) is aligned on its own (`ALIGN_UNIT`, an unsorted
+  BAM), then `MERGE_UNITS` concatenates a sample's units, marks duplicates with samblaster across
+  all of them, and sorts into the CRAM. Duplicates used to be marked lane by lane.
+- *Realignment* (`old_cram_37`, `old_cram_38`): `REALIGN_CRAM` streams
+  `samtools collate -f | samtools fastq` into the aligner, then samblaster and `samtools sort`,
+  in one task. Only primary alignments with both mates are kept, as bazam did; on a test slice
+  the two extract exactly the same reads. The aligner is given the library's insert size (`-I`),
+  measured first on 5 Mb of the old CRAM, because the pairs arrive in genome order and the
+  pairs whose mates were far apart in the old alignment all arrive last: left to estimate it
+  batch by batch, bwa-mem2 lost proper pairing on ~1% of the reads, and MAPQ >= 40 coverage in
+  pericentromeric regions with them.
+
+**Changing `aligner` in a cohort that has CRAMs already.** Nothing in a file name records the
+aligner (only the CRAM's `@PG` header does), so the planner treats every existing CRAM as done
+and only new samples get the new aligner. Mixing aligners in one cohort is a batch effect for
+anything that compares samples on coverage or mapping quality, above all the WisecondorX
+reference and the CNV control panel, which were built from bwa-mem2 CRAMs. minibwa also does not
+handle ALT contigs: use it only with a reference without them, such as the GIAB analysis set.
 
 ### DeepVariant and GLnexus
 
@@ -996,8 +1020,8 @@ generous margin on `time`.
 
 **Process names.** A process key is a name as the process runs, matched in full, or a regex
 matched against the whole name. A process included under another name runs under that name:
-`BAZAM_BWA_MEM2_REALIGN` runs only as `BAZAM_BWA_MEM2_REALIGN_37` and `_38`, so those (or
-`'BAZAM_BWA_MEM2_REALIGN_.*'`) are what an entry has to say. This is the one place where an
+`REALIGN_CRAM` runs only as `REALIGN_CRAM_37` and `_38`, so those (or
+`'REALIGN_CRAM_.*'`) are what an entry has to say. This is the one place where an
 entry differs from a `withName` block in a config file, which matches both.
 
 **Checked before anything runs.** An unknown setting, a process name that matches nothing, a
@@ -1082,13 +1106,12 @@ the same for the somalier extracts, **`genomeqc_label`** for the genome QC sampl
 they are also rebuilt when the pedigree or the settings they were built from change, see
 [Sample QC](#sample-qc), [UPD](#upd) and [De novo](#de-novo).
 
-### Three different directories
+### Two different directories
 
 | Key | Holds |
 |---|---|
 | `data` | The published cohort tree: samples, families, cohorts. The results. |
-| `scratch` | Intermediate CRAMs during alignment. |
-| `work_dir` | Nextflow's own work directory, needed for `-resume`. |
+| `work_dir` | Nextflow's own work directory, needed for `-resume`. Alignment's intermediates (each unit's BAM, the sort and collate temporaries, together about the size of the sample's BAM) are here, so keep it on scratch. |
 
 ## Keys that look live but are inert
 
@@ -1105,6 +1128,8 @@ them.
 | `bin_size` | Was in two of the files in `params_example/`. The code reads `bin`, so a cohort file that still sets `bin_size` silently runs with `bin = 1000`. |
 | `oldref`, `cram4realignment_pattern` | Superseded by `old_ref_37` / `old_ref_38`. `cram4realignment_pattern` is still defined in `nextflow.config`. |
 | `enable_conda`, `singularity_pull_docker_container`, `skip_alignment`, `skip_deepvariant` | Defined in `nextflow.config` and never read. |
+| `scratch` | Held each unit's CRAM and the sort temporaries of alignment, which now stay in the task's work directory. |
+| `bazam`, `sambamba` | Realignment re-extracts read pairs with `samtools collate` and `samtools fastq` instead of bazam, and samtools sorts instead of sambamba. Every cohort file still sets both. |
 
 ## Examples
 

@@ -135,9 +135,9 @@ Several parameters could be tuned, but the default values should be good for Pas
 In this file, the user can define the default resources for a process (*e.g.* currently 1 cpu and 4 GB of memory). It is also possible to adjust process-specific requirements.
 
 ```bash
-withName: 'BWA_MEM2_ALIGN' {
-        cpus = 95
-        memory = '460.GB'
+withName: 'REALIGN_CRAM' {
+        cpus = 47
+        memory = '160.GB'
     }
 ```
 

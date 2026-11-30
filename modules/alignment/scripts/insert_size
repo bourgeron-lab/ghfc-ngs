@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+
+# The insert size distribution of a library, as bwa mem estimates it, in the form its -I takes
+# (and minibwa's): mean,std,max,min. Reads template lengths, one per line, on stdin: the TLEN of
+# the leftmost read of properly paired pairs. Exits 1, printing nothing, below <min_pairs>.
+#
+# REALIGN_CRAM gives it to the aligner because its input arrives in genome order: the aligner
+# would otherwise estimate the insert size batch by batch, and samtools collate sends every
+# pair whose mates were far apart in the old alignment (on an ALT or decoy contig, say) at the
+# end, in batches with almost no normal pair to estimate from.
+#
+# As bwa's mem_pestat: the mean and standard deviation of the lengths within 2 interquartile
+# ranges of the quartiles; max and min the wider of 3 interquartile ranges and 4 standard
+# deviations, min at least 1. Lengths above 10 kb are ignored, as bwa ignores them.
+#
+#   samtools view -f 0x42 -F 0xF0C -q 30 in.cram chr1:... | cut -f9 | insert_size [min_pairs]
+
+set -euo pipefail
+
+min_pairs=${1:-10000}
+
+awk '$1 > 0 && $1 <= 10000 { print int($1) }' | sort -n | awk -v min_pairs="${min_pairs}" '
+    { v[NR] = $1 }
+    END {
+        if (NR < min_pairs) exit 1
+        p25 = v[int(NR * 0.25) + 1]; p75 = v[int(NR * 0.75) + 1]; iqr = p75 - p25
+        lo = p25 - 2 * iqr; hi = p75 + 2 * iqr
+        for (i = 1; i <= NR; i++) if (v[i] >= lo && v[i] <= hi) { n++; s += v[i]; ss += v[i] * v[i] }
+        mean = s / n; sd = sqrt(ss / n - mean * mean)
+        max = p75 + 3 * iqr; if (mean + 4 * sd > max) max = mean + 4 * sd
+        min = p25 - 3 * iqr; if (mean - 4 * sd < min) min = mean - 4 * sd; if (min < 1) min = 1
+        printf "%.2f,%.2f,%d,%d\n", mean, sd, max + 0.5, min + 0.5
+    }'

@@ -69,7 +69,7 @@ class ResourceOverrides {
         resources.each { key, entry ->
             def name = key.toString()
             def where = "resources.${name}"
-            // BAZAM_BWA_MEM2_REALIGN runs only as its _37 and _38 aliases, so an entry under its
+            // REALIGN_CRAM runs only as its _37 and _38 aliases, so an entry under its
             // own name would silently never apply. withName in a config file matches both, which
             // makes this the one place the two kinds of key differ.
             def runs_as = aliases.findAll { alias, process -> process == name }.keySet().sort()

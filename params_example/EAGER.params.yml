@@ -24,7 +24,6 @@ steps: [
 
 # Input/Output paths
 data: "/pasteur/helix/projects/ghfc_wgs/WGS/GHFC-GRCh38/"
-scratch: "/pasteur/appa/scratch/ghfc"
 work_dir: "/pasteur/appa/scratch/ghfc/work-ghfc-grch38"
 
 # Pedigree file. Defaults to {data}/cohorts/{cohort_name}/{cohort_name}.pedigree.tsv,
@@ -34,7 +33,6 @@ work_dir: "/pasteur/appa/scratch/ghfc/work-ghfc-grch38"
 
 # reference genome used by all steps when needed
 ref: "/pasteur/helix/projects/ghfc_wgs/references/GRCh38/chr/GRCh38.fasta"
-bazam: "/pasteur/helix/projects/ghfc_wgs/tools/bazam-1.0.1/bazam.jar"
 
 # reference name identifier used in output file names
 ref_name: "GRCh38_GIABv3"

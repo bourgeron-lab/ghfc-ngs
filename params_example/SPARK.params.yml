@@ -21,7 +21,6 @@ steps: [
 
 # A data root of its own: SPARK's samples, families and reference never mix with the WGS tree
 data: "" # TODO: e.g. /pasteur/helix/projects/ghfc_wgs/WES/SPARK-GRCh38/
-scratch: "/pasteur/appa/scratch/ghfc"
 work_dir: "" # TODO: e.g. /pasteur/appa/scratch/ghfc/work-spark
 
 # The pedigree is the one spark_import writes, at its default location:

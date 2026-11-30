@@ -6,8 +6,8 @@ This is a Nextflow implementation of the GHFC WGS family-based variant calling p
 
 - **Family-aware pipeline** processing based on pedigree structure
 - **Smart dependency resolution** - automatically determines what needs to be run
-- **BWA-MEM2 alignment** from paired-end FASTQ files
-- **Realignment** from existing CRAM files using Bazam
+- **Alignment** from paired-end FASTQ files with BWA-MEM2 or minibwa (`aligner`), duplicates marked across a sample's lanes
+- **Realignment** from existing CRAM files, re-extracted with samtools
 - **DeepVariant variant calling** with 3-stage processing pipeline (individual and family-based)
 - **GLnexus family calling** for joint variant calling per family
 - **gnomAD frequency annotation** and rare/common variant filtering
@@ -35,12 +35,9 @@ This is a Nextflow implementation of the GHFC WGS family-based variant calling p
 
 ### Tool Dependencies (when not using containers)
 
-- BWA-MEM2
+- BWA-MEM2, or minibwa with `aligner: minibwa`
 - SAMtools
-- Sambamba
 - SAMblaster
-- Bazam (Java jar file)
-- Java (for Bazam)
 - DeepVariant
 - GLnexus
 - BCFtools
@@ -383,10 +380,10 @@ The pipeline supports seventeen main steps that must be explicitly listed in the
 
 #### Alignment Workflow
 
-Handles BWA-MEM2 alignment from FASTQ files and realignment from existing CRAM files. Supports:
-- Alignment from paired-end FASTQ files with multiple sequencing units per sample
-- Realignment from GRCh37 or GRCh38 CRAM files using Bazam
-- Automatic unit merging for samples with multiple sequencing runs
+Handles alignment from FASTQ files and realignment from existing CRAM files, with BWA-MEM2 (default) or minibwa (`aligner`). Supports:
+- Alignment from paired-end FASTQ files with multiple sequencing units per sample, merged before duplicate marking so that duplicates are marked across units
+- Realignment from GRCh37 or GRCh38 CRAM files, re-extracted with `samtools collate | samtools fastq`
+- Sorting and CRAM writing with samtools
 - Generation of coverage bedgraph files (binned by `bin` parameter)
 
 **Outputs:** CRAM files, CRAM indices, coverage bedgraph files
@@ -761,7 +758,6 @@ The smallest file that runs:
 steps: ["alignment"]
 
 data: "/path/to/your/data/"
-scratch: "/path/to/your/scratch/"
 # The pedigree defaults to
 # <data>/cohorts/my_cohort/my_cohort.pedigree.tsv
 cohort_name: "my_cohort"
@@ -1373,11 +1369,10 @@ Only processes that haven't completed successfully will be re-run.
 
 The pipeline uses the following containers by default:
 
-- **Alignment**: `fcliquet/bioinfo-swissknife:latest` (BWA-MEM2, SAMtools, etc.)
+- **Alignment**: `fcliquet/align:1.0.0` (samtools 1.25, bwa-mem2 2.3, minibwa 0.7, samblaster 0.1.26; see `containers/align/Dockerfile`)
 - **DeepVariant**: `google/deepvariant:1.10.0-beta` for `MAKE_EXAMPLES`, `google/deepvariant:1.9.0` for `CALL_VARIANTS` and `POSTPROCESS_VARIANTS`
 - **GLnexus**: `cgrlab/glnexus:v1.4.1`
 - **VEP**: `fcliquet/ensembl-vep:release_115.0-samtools` (Ensembl's release 115 image plus samtools 1.24, which LOFTEE's `ANC_ALLELE` check needs; see `containers/vep/Dockerfile`)
-- **SAMtools**: `biocontainers/samtools:1.19.2--h50ea8bc_1`
 - **MELT**: `fcliquet/melt-deps:1.0.0` (OpenJDK 11, samtools, bowtie2, bcftools; MELT itself is staged from `melt_dir`, see `containers/melt/Dockerfile`)
 - **Sample QC**: `fcliquet/sampleqc:1.0.0` (somalier 0.3.5, bcftools 1.24, python3; see `containers/sampleqc/Dockerfile`)
 - **Genome QC**: `fcliquet/genomeqc:1.0.0` (samtools, bcftools and htslib 1.24, python3; see `containers/genomeqc/Dockerfile`)
@@ -1393,14 +1388,13 @@ The pipeline uses the following containers by default:
 
 ### Default Resource Allocations
 
-- **BWA_MEM2_ALIGN**: 95 CPUs, 460GB RAM, 240h
-- **BAZAM_BWA_MEM2_REALIGN**: 47 CPUs, 320GB RAM (+70GB per retry), 240h
+- **ALIGN_UNIT**: 47 CPUs, 64GB RAM (+32GB per retry), 240h
+- **REALIGN_CRAM**: 47 CPUs, 160GB RAM (+40GB per retry), 240h
 - **DV_MAKE_EXAMPLES**: 95 CPUs, 460GB RAM, 240h
 - **DV_CALL_VARIANTS**: 95 CPUs, 460GB RAM, 240h
 - **DV_POSTPROCESS_VARIANTS**: 95 CPUs, 460GB RAM, 240h
 - **GLNEXUS_FAMILY**: 4 CPUs, 50GB RAM, 240h
-- **MERGE_UNITS**: 1 CPU, 10GB RAM, 240h
-- **INDEX_CRAM**: 1 CPU, 5GB RAM, 240h
+- **MERGE_UNITS**: 16 CPUs, 64GB RAM (+32GB per retry), 240h
 
 ### Resource Tuning
 
