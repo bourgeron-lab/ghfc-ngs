@@ -41,10 +41,12 @@ process REALIGN_CRAM {
 
     script:
     def read_group = "@RG\\tID:${barcode}\\tSM:${barcode}\\tPL:ILLUMINA"
-    // The aligner has the node; extraction and samblaster are light, and sort works in bursts
-    // while it streams and at full width once the aligner is done
-    def align_threads = Math.max(1, task.cpus - 4)
-    def sort_threads = Math.min(16, task.cpus)
+    // One aligner thread per core: Slurm pins the task to its cores, and on a 5% sample threads =
+    // cores beat cores - 4 by 9-15% (extraction, samblaster and sort need ~2 cores on average and
+    // fit in) while more threads than cores gained nothing. The sort holds sort_threads x 4G,
+    // which with bwa-mem2's ~30 GB sets the memory in nextflow.config (2026-11-30 benchmark).
+    def align_threads = task.cpus
+    def sort_threads = Math.min(12, task.cpus)
     def align = Aligner.command(name: aligner, exe: aligner_exe, ref: ref, index: minibwa_index,
         threads: align_threads, read_group: read_group, reads: '-', options: '${insert_opt}')
     def cram = "${barcode}.${ref_name}.cram"
