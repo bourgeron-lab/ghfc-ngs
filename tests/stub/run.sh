@@ -146,6 +146,9 @@ expect_refusal resources_typo "no process is called PYWOMBATT" "${v[@]}" 'resour
 expect_refusal exclude_nodes_space "invalid exclude_nodes: 'bad node' is not a node name" "${v[@]}" \
     'exclude_nodes: "maestro-1096,bad node"'
 expect_refusal exclude_nodes_bare "invalid exclude_nodes: it was given with no value" "${v[@]}" 'exclude_nodes: true'
+expect_refusal aligner_unknown "aligner is 'bwa': it must be one of bwa-mem2, minibwa" "${v[@]}" 'aligner: "bwa"'
+# The fresh cohort has samples to align, and the stub refs hold no minibwa index
+expect_refusal minibwa_no_index "aligner is minibwa but its index is missing" "${v[@]}" 'aligner: "minibwa"'
 
 # --- cluster options ------------------------------------------------------------------------
 

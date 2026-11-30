@@ -18,7 +18,6 @@ steps: [
   ]
 
 data: "/pasteur/helix/projects/ghfc_wgs/WGS/GHFC-GRCh38/"
-scratch: "/pasteur/appa/scratch/ghfc"
 work_dir: "/pasteur/appa/scratch/ghfc/work-cnv-controls"
 
 # The pedigree, with the controls' sex, is read from its default location:

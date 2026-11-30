@@ -438,6 +438,12 @@ def validateParams() {
         exit 1, "ERROR: Invalid steps specified: ${invalid_steps.join(', ')}. Valid steps are: ${valid_steps.join(', ')}"
     }
 
+    def aligner_error = Aligner.check(params.aligner)
+    if (aligner_error) {
+        recordFailedRun("invalid aligner")
+        exit 1, "ERROR: ${aligner_error}"
+    }
+
     def conflict_modes = ['hold', 'fail', 'overwrite']
     if (!(params.pedigree_conflicts?.toString() in conflict_modes)) {
         recordFailedRun("invalid pedigree_conflicts")
@@ -759,6 +765,7 @@ workflow {
     Data directory   : ${params.data}
     Steps to run     : ${RunContext.steps.join(', ')}
     Reference        : ${params.ref_name}
+    Aligner          : ${params.aligner}
     Work directory   : ${workflow.workDir}
     VEP Config Name  : ${params.vep_config_name} (${params.vep_config})
     ========================================================================================
@@ -3252,6 +3259,14 @@ def validateStepsAvailability(analysis_plan, resolved_inputs, family_members) {
     } else {
         // Configured is not the same as present: check that each individual resolves to a file
         errors.addAll(reconcilePlanWithInputs(analysis_plan, resolved_inputs, family_members))
+    }
+
+    // minibwa reads its own index, which nothing else needs: without it every alignment task fails
+    if (analysis_plan.alignment.needed.size() > 0 && params.aligner == 'minibwa') {
+        def missing_index = Aligner.missingMinibwaIndex(Aligner.minibwaIndex(params.minibwa_index, params.ref))
+        if (missing_index) {
+            errors.add("aligner is minibwa but its index is missing (${missing_index.join(', ')}): build it with `minibwa index ${params.ref}`, or point minibwa_index at its prefix")
+        }
     }
 
     // Check if deepvariant_sample is needed but not available  

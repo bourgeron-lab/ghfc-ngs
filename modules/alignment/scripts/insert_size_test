@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+
+# Self-contained check of insert_size. Asserts that:
+#   - on a known sample the mean and sd are those of the values within 2 IQRs of the quartiles,
+#     and max/min the wider of 3 IQRs and 4 sd (min at least 1);
+#   - negative TLENs (the rightmost read) and far outliers do not move it;
+#   - too few pairs exit 1 with nothing printed.
+
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+fail=0
+check() { if [[ "$2" == "$3" ]]; then echo "  ok    $1"; else echo "  FAIL  $1: got '$2', want '$3'"; fail=1; fi; }
+
+# 100..499 once each: p25 = 200, p75 = 400, IQR 200, everything within 2 IQRs
+got=$(seq 100 499 | "${here}/insert_size" 100)
+# mean 299.5, sd sqrt((400^2-1)/12) = 115.47; max = max(400+600, 299.5+461.9) = 1000;
+# min = max(1, min(200-600, 299.5-461.9))
+check "quartile-based mean, sd, max and min" "${got}" "299.50,115.47,1000,1"
+
+got=$( { seq 100 499; seq -499 -100; echo 10001; echo 99999; } | "${here}/insert_size" 100)
+check "negative TLENs and outliers are left out" "${got}" "299.50,115.47,1000,1"
+
+status=0
+out=$(seq 100 150 | "${here}/insert_size" 100) || status=$?
+check "too few pairs exit 1" "${status}:${out}" "1:"
+
+exit "${fail}"

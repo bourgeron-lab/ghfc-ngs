@@ -24,7 +24,6 @@ steps: [
 
 # Input/Output paths
 data: "/pasteur/helix/projects/ghfc_wgs/WGS/GHFC-GRCh38/"
-scratch: "/pasteur/appa/scratch/ghfc"
 work_dir: "/pasteur/appa/scratch/ghfc/work-ghfc-grch38"
 
 # Pedigree file. Defaults to {data}/cohorts/{cohort_name}/{cohort_name}.pedigree.tsv,

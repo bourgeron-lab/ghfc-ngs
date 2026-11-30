@@ -186,7 +186,7 @@ def tag_patterns(modules_dir):
 
 def task_id(task, patterns):
     """(section, id) of a task, or (None, tag) when the tag cannot be read."""
-    # An alias such as BAZAM_BWA_MEM2_REALIGN_37 has its module's tag
+    # An alias such as REALIGN_CRAM_37 has its module's tag
     known = patterns.get(task['process']) or next(
         (v for k, v in patterns.items() if task['process'].startswith(k + '_')), None)
     if known:

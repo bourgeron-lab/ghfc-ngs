@@ -547,7 +547,7 @@ overwritten by each run. It is not written by `-preview` or `-stub-run`.
   "totals": { "pending": 0, "submitted": 0, "running": 6, "succeeded": 40, "cached": 0,
               "failed": 0, "ignored": 0, "retries": 0, "total": 46, "completed": 40 },
   "processes": [
-    { "name": "ALIGNMENT:BWA_MEM2_ALIGN", "pending": 0, "submitted": 0, "running": 6,
+    { "name": "ALIGNMENT:ALIGN_UNIT", "pending": 0, "submitted": 0, "running": 6,
       "succeeded": 40, "cached": 0, "failed": 0, "ignored": 0, "retries": 0,
       "total": 46, "completed": 40, "terminated": false, "errored": false }
   ],

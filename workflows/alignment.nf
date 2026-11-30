@@ -1,16 +1,14 @@
 /*
  * GHFC WGS Alignment Workflow
- * Handles BWA-MEM2 alignment from FASTQ files, realignment from CRAM files,
- * and bedgraph generation from final CRAM files
+ * Aligns FASTQ units and realigns CRAMs made against another reference, with the aligner
+ * params.aligner names (bwa-mem2 or minibwa), then makes the coverage bedgraph of every final CRAM
  */
 
 // Include modules
-include { BWA_MEM2_ALIGN } from '../modules/alignment/bwa_mem2'
-include { BAZAM_BWA_MEM2_REALIGN } from '../modules/alignment/bazam_bwa_mem2'
-include { BAZAM_BWA_MEM2_REALIGN as BAZAM_BWA_MEM2_REALIGN_37 } from '../modules/alignment/bazam_bwa_mem2'
-include { BAZAM_BWA_MEM2_REALIGN as BAZAM_BWA_MEM2_REALIGN_38 } from '../modules/alignment/bazam_bwa_mem2'
+include { ALIGN_UNIT } from '../modules/alignment/align_unit'
 include { MERGE_UNITS } from '../modules/alignment/merge_units'
-include { INDEX_CRAM } from '../modules/alignment/index_cram'
+include { REALIGN_CRAM as REALIGN_CRAM_37 } from '../modules/alignment/realign_cram'
+include { REALIGN_CRAM as REALIGN_CRAM_38 } from '../modules/alignment/realign_cram'
 include { MOSDEPTH } from '../modules/alignment/mosdepth'
 include { TABIX_INDEX } from '../modules/alignment/tabix_index'
 
@@ -23,79 +21,65 @@ workflow ALIGNMENT {
     bedgraph_only_crams  // channel: [barcode, cram, crai] - existing CRAMs needing only coverage
 
     main:
+
+    def aligner_exe = params.aligner == 'minibwa' ? params.minibwa : params.bwa_mem2
+    def minibwa_index = Aligner.minibwaIndex(params.minibwa_index, params.ref)
+    def insert_size_script = file("${projectDir}/modules/alignment/scripts/insert_size", checkIfExists: true)
     
-    // BWA-MEM2 alignment from FASTQ files
-    BWA_MEM2_ALIGN(
+    // Each FASTQ unit aligned on its own, to an unsorted BAM
+    ALIGN_UNIT(
         fastq_files,
         params.ref,
-        params.bwa_mem2,
-        params.samblaster,
-        params.sambamba,
-        params.samtools,
-        params.scratch
+        params.aligner,
+        aligner_exe,
+        minibwa_index,
+        params.samtools
     )
     
-    // Index intermediate CRAM files
-    INDEX_CRAM(BWA_MEM2_ALIGN.out)
-    
-    // Group units by barcode for merging
-    units_by_barcode = BWA_MEM2_ALIGN.out
-        .map { barcode, unit, cram -> [barcode, cram] }
-        .groupTuple()
-        .join(
-            INDEX_CRAM.out
-                .map { barcode, unit, crai -> [barcode, crai] }
-                .groupTuple()
-        )
-    
-    // Merge units
+    // A sample's units together: duplicates are marked across them, then the CRAM is sorted
     MERGE_UNITS(
-        units_by_barcode,      // tuple val(barcode), path(crams), path(crais)
-        params.samtools,  // val samtools_path
-        params.data,      // val data_dir
-        params.ref_name   // val ref_name
-    )
-    
-    // Bazam realignment from GRCh37 CRAM files
-    cram_37_with_oldref = cram_37_files.map { barcode, cram, crai -> 
-        [barcode, cram, crai, params.old_ref_37] 
-    }
-    
-    BAZAM_BWA_MEM2_REALIGN_37(
-        cram_37_with_oldref,
+        ALIGN_UNIT.out.bam
+            .map { barcode, unit, bam -> [barcode, bam] }
+            .groupTuple(),
         params.ref,
-        params.bwa_mem2,
-        params.bazam,
         params.samblaster,
-        params.sambamba,
         params.samtools,
-        params.scratch,
         params.data,
         params.ref_name
     )
     
-    // Bazam realignment from GRCh38 CRAM files
-    cram_38_with_oldref = cram_38_files.map { barcode, cram, crai -> 
-        [barcode, cram, crai, params.old_ref_38] 
-    }
-    
-    BAZAM_BWA_MEM2_REALIGN_38(
-        cram_38_with_oldref,
+    // Realignment from GRCh37 CRAM files
+    REALIGN_CRAM_37(
+        cram_37_files.map { barcode, cram, crai -> [barcode, cram, crai, params.old_ref_37] },
+        insert_size_script,
         params.ref,
-        params.bwa_mem2,
-        params.bazam,
+        params.aligner,
+        aligner_exe,
+        minibwa_index,
         params.samblaster,
-        params.sambamba,
         params.samtools,
-        params.scratch,
+        params.data,
+        params.ref_name
+    )
+    
+    // Realignment from GRCh38 CRAM files made against another GRCh38 (not the analysis set)
+    REALIGN_CRAM_38(
+        cram_38_files.map { barcode, cram, crai -> [barcode, cram, crai, params.old_ref_38] },
+        insert_size_script,
+        params.ref,
+        params.aligner,
+        aligner_exe,
+        minibwa_index,
+        params.samblaster,
+        params.samtools,
         params.data,
         params.ref_name
     )
     
     // Combine all final CRAM outputs
     all_crams = MERGE_UNITS.out.cram
-        .mix(BAZAM_BWA_MEM2_REALIGN_37.out.cram)
-        .mix(BAZAM_BWA_MEM2_REALIGN_38.out.cram)
+        .mix(REALIGN_CRAM_37.out.cram)
+        .mix(REALIGN_CRAM_38.out.cram)
 
     // Generate bedgraphs from final CRAM files, plus any pre-existing CRAM whose bedgraph is missing
     MOSDEPTH(
