@@ -588,7 +588,7 @@ annotated before this change never carry `ANC_ALLELE`.
 |---|---|---|---|
 | `wisecondorx_reference` | path template | *no default* | Reference NPZ. The literal text `{binsize}` in it is replaced with `wisecondorx_binsize`. |
 | `wisecondorx_binsize` 📄 | integer | *no default* | Bin size, passed to the NPZ conversion and substituted into the path above. |
-| `wisecondorx_predict_args` | string | *no default* | Extra flags passed verbatim to `wisecondorx predict`, e.g. `"--zscore 5 --minrefbins 50"`. |
+| `wisecondorx_predict_args` | string | *no default* | Extra flags passed verbatim to `wisecondorx predict`, e.g. `"--zscore 5 --minrefbins 50"`. The pipeline always passes `--seed 1` before them, so two runs on the same `.npz` give the same calls; a `--seed` here overrides it. |
 
 `wisecondorx_reference` and `wisecondorx_binsize` are two halves of one setting:
 
