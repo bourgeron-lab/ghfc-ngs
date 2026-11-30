@@ -1388,8 +1388,8 @@ The pipeline uses the following containers by default:
 
 ### Default Resource Allocations
 
-- **ALIGN_UNIT**: 47 CPUs, 64GB RAM (+32GB per retry), 240h
-- **REALIGN_CRAM**: 47 CPUs, 160GB RAM (+40GB per retry), 240h
+- **ALIGN_UNIT**: 32 CPUs, 48GB RAM (+16GB per retry), 240h
+- **REALIGN_CRAM**: 32 CPUs, 128GB RAM (+24GB per retry), 240h
 - **DV_MAKE_EXAMPLES**: 95 CPUs, 460GB RAM, 240h
 - **DV_CALL_VARIANTS**: 95 CPUs, 460GB RAM, 240h
 - **DV_POSTPROCESS_VARIANTS**: 95 CPUs, 460GB RAM, 240h

@@ -22,7 +22,7 @@ process ALIGN_UNIT {
     script:
     def read_group = "@RG\\tID:A${project}.DA.${barcode}.${flowcell}.${dual}.${lane}\\tDS:A${project}\\tSM:${barcode}\\tPL:ILLUMINA"
     def align = Aligner.command(name: aligner, exe: aligner_exe, ref: ref, index: minibwa_index,
-        threads: Math.max(1, task.cpus - 4), read_group: read_group, reads: "${fastq1} ${fastq2}")
+        threads: task.cpus, read_group: read_group, reads: "${fastq1} ${fastq2}")
 
     """
     set -euo pipefail

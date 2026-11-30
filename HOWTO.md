@@ -136,8 +136,8 @@ In this file, the user can define the default resources for a process (*e.g.* cu
 
 ```bash
 withName: 'REALIGN_CRAM' {
-        cpus = 47
-        memory = '160.GB'
+        cpus = 32
+        memory = '128.GB'
     }
 ```
 
