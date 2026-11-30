@@ -1376,6 +1376,7 @@ The pipeline uses the following containers by default:
 - **Alignment**: `fcliquet/bioinfo-swissknife:latest` (BWA-MEM2, SAMtools, etc.)
 - **DeepVariant**: `google/deepvariant:1.10.0-beta` for `MAKE_EXAMPLES`, `google/deepvariant:1.9.0` for `CALL_VARIANTS` and `POSTPROCESS_VARIANTS`
 - **GLnexus**: `cgrlab/glnexus:v1.4.1`
+- **VEP**: `fcliquet/ensembl-vep:release_115.0-samtools` (Ensembl's release 115 image plus samtools 1.24, which LOFTEE's `ANC_ALLELE` check needs; see `containers/vep/Dockerfile`)
 - **SAMtools**: `biocontainers/samtools:1.19.2--h50ea8bc_1`
 - **MELT**: `fcliquet/melt-deps:1.0.0` (OpenJDK 11, samtools, bowtie2, bcftools; MELT itself is staged from `melt_dir`, see `containers/melt/Dockerfile`)
 - **Sample QC**: `fcliquet/sampleqc:1.0.0` (somalier 0.3.5, bcftools 1.24, python3; see `containers/sampleqc/Dockerfile`)
