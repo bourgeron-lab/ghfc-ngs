@@ -469,7 +469,7 @@ Two things to know about how it is spelled:
 
 | Key | Type | Default | Needed by | Effect |
 |---|---|---|---|---|
-| `ref` | path | `""` | alignment, both deepvariant steps, wombat, wisecondorx | The GRCh38 FASTA. |
+| `ref` | path | `""` | alignment, both deepvariant steps, wombat | The GRCh38 FASTA. WisecondorX no longer reads it (2.2.0 decodes CRAMs without it). |
 | `ref_name` 📄 | string | `""` | alignment, anything reading CRAMs | Infix in CRAM names: `<barcode>.<ref_name>.cram`. |
 | `old_ref_38` | path | `""` | realignment from legacy GRCh38 CRAMs | Reference the old CRAMs were aligned to, for bazam re-extraction. |
 | `old_cram_38` | dir | `""` | as above | Flat directory holding those CRAMs. |

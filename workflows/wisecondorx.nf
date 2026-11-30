@@ -29,14 +29,9 @@ workflow WISECONDORX {
 
     main:
     
-    // Add reference genome to each input for NPZ conversion
-    cram_with_ref = cram_files
-        .map { barcode, cram, crai -> 
-            tuple(barcode, cram, crai, file(params.ref))
-        }
-    
-    // Run NPZ conversion for samples that need it (cram_files already filtered by main.nf)
-    NPZ_CONVERT(cram_with_ref)
+    // Run NPZ conversion for samples that need it (cram_files already filtered by main.nf).
+    // No reference FASTA: WisecondorX >= 2.2.0 decodes only the CRAM fields it counts.
+    NPZ_CONVERT(cram_files)
     
     // Mix existing NPZ files with newly converted ones
     all_npz_files = existing_npz_files
