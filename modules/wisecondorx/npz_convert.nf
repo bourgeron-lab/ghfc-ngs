@@ -9,14 +9,14 @@ process NPZ_CONVERT {
     }, mode: 'copy'
     
     input:
-    tuple val(barcode), path(cram), path(crai), path(ref)
+    tuple val(barcode), path(cram), path(crai)
     
     output:
     tuple val(barcode), path("${barcode}.${params.wisecondorx_binsize}.npz")
 
     script:
     """
-    wisecondorx convert ${cram} ${barcode}.${params.wisecondorx_binsize}.npz --reference ${ref} --binsize ${params.wisecondorx_binsize}
+    wisecondorx convert ${cram} ${barcode}.${params.wisecondorx_binsize}.npz --binsize ${params.wisecondorx_binsize}
     """
 
     stub:
