@@ -23,7 +23,18 @@
 #     counts of African ancestry (22% more SNVs and indels, a higher het/hom), since counts are
 #     never tested, nor READ_INDEL_EXCESS for the reads' indels its own indels add: the test is on
 #     read_indels_per_kb_adj, brought back to the class's median n_indel, which flags an excess
-#     beyond them and is '.' without n_indel.
+#     beyond them and is '.' without n_indel;
+#   - units: one row per unit, most reads first, with its share and longest read, for each name
+#     format (illumina with a renamed instrument and a lowercase flowcell, both illumina_old forms,
+#     mgi, sra, none) and one row of none for an empty window;
+#   - cohort with units: the platform from the flowcell, else the instrument, else the DNBSEQ name,
+#     the sample information table's platform, centre and batch winning, mixed and
+#     MIXED_PLATFORM at a 10% second platform (not under), MIXED_READ_LENGTH from the units'
+#     longest reads, runs, flowcells and instruments; '.' without units;
+#   - LOW_GQ_HET_EXCESS on 80 genomes whose share follows heterozygotes, depth (a U) and platform
+#     (issue #69): the fit follows depth and platform, no flag for a 70x genome whose share its
+#     depth gives, nor for 1.2 times the fit (many MADs, under 25%), nor for few heterozygotes; a
+#     flag at 1.6 times.
 
 set -euo pipefail
 
@@ -253,8 +264,9 @@ check("no adjusted reads' indels without n_indel", out["A00"]["read_indels_per_k
 check("INDEL_PROFILE_OUTLIER", out["A10"]["flags"], "INDEL_PROFILE_OUTLIER")
 check("LOW_GQ_HET_EXCESS", out["A11"]["flags"], "LOW_GQ_HET_EXCESS")
 gq_evidence = [r["evidence"] for r in rows("C.flags.tsv") if (r["sample"], r["flag"]) == ("A11", "LOW_GQ_HET_EXCESS")]
-check("LOW_GQ_HET_EXCESS evidence gives the raw share and the heterozygotes",
-      bool(gq_evidence) and "(het_low_gq_share 0.30, n_snv_het " in gq_evidence[0], True)
+check("LOW_GQ_HET_EXCESS evidence gives the raw share, its fit and the heterozygotes",
+      bool(gq_evidence) and "(het_low_gq_share 0.30, het_low_gq_share_expected 0.04" in gq_evidence[0]
+      and "n_snv_het " in gq_evidence[0], True)
 check("few heterozygotes raise the low-GQ share", float(out["A16"]["het_low_gq_share"]) > 0.056, True)
 check("... brought back to the class's median", out["A16"]["het_low_gq_share_adj"], 0.0514, tol=0.001)
 check("no LOW_GQ_HET_EXCESS for a share its few heterozygotes account for", out["A16"]["flags"], ".")
@@ -269,6 +281,128 @@ check("class from read length", out["A00"]["seq_class"], "rl150")
 check("family from the pedigree", out["A00"]["family_id"], "FAM9")
 check("family from the family table", out["C"]["family_id"], "FAM")
 check("member with no sample table", out["C"]["seq_class"], "unknown")
+check("no platform columns without units", out["A01"]["platform"], ".")
+
+# --- units -------------------------------------------------------------------------------------
+def sam(name, length=151):
+    return f"{name}\t0\tchr20\t30000001\t60\t{length}M\t*\t0\t0\t{'A' * length}\t*\n"
+
+
+names = ([sam(f"V1:1:HAAAADSXX:3:1124:{i}:1") for i in range(60)] +           # renamed instrument, NovaSeq 6000
+         [sam(f"V1:1:HAAAADSXX:4:1124:{i}:1") for i in range(30)] +
+         [sam(f"X2:1:HBBBBccxy:2:2116:{i}:1", 100) for i in range(10)])     # a lowercase HiSeq X flowcell, 100 bp
+open("u1.sam", "w").write("@HD\tVN:1.6\n" + "".join(names))
+run("units", "--barcode", "U1", "--sam", "u1.sam", "--out", "U1.units.tsv")
+u1 = rows("U1.units.tsv")
+check("one row per unit, most reads first", [(r["flowcell"], r["lane"], r["reads"]) for r in u1],
+      [("HAAAADSXX", "3", "60"), ("HAAAADSXX", "4", "30"), ("HBBBBccxy", "2", "10")])
+check("unit share", u1[0]["share"], 0.6)
+check("unit's longest read", u1[2]["read_length"], "100")
+for name, want in [("CAAAAACXX_0:1:2116:1:2", ("illumina_old", ".", "0", "CAAAAACXX", "1")),
+                   ("HS2000-0001_123:8:1101:1:2", ("illumina_old", "HS2000-0001", "123", ".", "8")),
+                   ("FP100000001L1C001R00100000123", ("mgi", ".", ".", "FP100000001", "1")),
+                   ("SRR1234567.89", ("sra", ".", ".", ".", ".")),
+                   ("12345", ("none", ".", ".", ".", "."))]:
+    open("one.sam", "w").write(sam(name))
+    run("units", "--barcode", "X", "--sam", "one.sam", "--out", "X.units.tsv")
+    r = rows("X.units.tsv")[0]
+    check(f"name format of {name}", tuple(r[c] for c in ("name_format", "instrument", "run", "flowcell", "lane")), want)
+open("empty.sam", "w").write("@HD\tVN:1.6\n")
+run("units", "--barcode", "E", "--sam", "empty.sam", "--out", "E.units.tsv")
+check("no reads in the window: one row of none", [(r["name_format"], r["reads"]) for r in rows("E.units.tsv")], [("none", "0")])
+
+# Platforms in the cohort: U1 has 10% of its reads on a second platform and in 100 bp units
+ucols = ["sample", "name_format", "instrument", "run", "flowcell", "lane", "reads", "share", "read_length"]
+def units_table(sample, units):
+    path = f"{sample}.units.tsv"
+    with open(path, "w") as fh:
+        fh.write("\t".join(ucols) + "\n")
+        for u in units:
+            fh.write("\t".join(str(u.get(c, ".")) for c in ucols) + "\n")
+    return path
+
+
+upaths = ["U1.units.tsv",
+          units_table("A01", [dict(sample="A01", name_format="illumina", instrument="LH00001", run="56",
+                                   flowcell="22AAAALT4", lane="1", reads=1000, read_length=151)]),
+          units_table("A02", [dict(sample="A02", name_format="illumina_old", instrument="HS2000-0001", run="123",
+                                   lane="8", reads=1000, read_length=100)]),
+          units_table("A03", [dict(sample="A03", name_format="mgi", flowcell="FP100000001", lane="1", reads=1000,
+                                   read_length=150)]),
+          units_table("A05", [dict(sample="A05", name_format="none", reads=1000, read_length=151)]),
+          units_table("A07", [dict(sample="A07", name_format="illumina", instrument="X6", run="1", flowcell="HCCCCCCXY",
+                                   lane="1", reads=990, read_length=151),
+                              dict(sample="A07", name_format="illumina", instrument="V1", run="1", flowcell="HAAAADSXX",
+                                   lane="1", reads=10, read_length=151)])]
+open("u1s.tsv", "w").write("\t".join(cols) + "\n" + "\t".join(["U1", "151", "38"] + ["."] * (len(cols) - 3)) + "\n")
+open("info2.tsv", "w").write("sample\tlibrary\tdna_source\tplatform\tcentre\tbatch\nA05\t.\t.\tNovaSeq_6000\tCNRGH\tb7\n")
+run("cohort", "--samples", *paths, "u1s.tsv", "--families", "famA.tsv", "--units", *upaths,
+    "--sample-info", "info2.tsv", "--out-prefix", "P")
+pout = {r["sample"]: r for r in rows("P.samples.tsv")}
+pflags = {(r["sample"], r["flag"]) for r in rows("P.flags.tsv")}
+check("platform from a renamed instrument's flowcell", pout["U1"]["platform"], "mixed")
+check("platform shares", pout["U1"]["platforms"], "novaseq_6000:0.90,hiseq_x:0.10")
+check("MIXED_PLATFORM at 10%", ("U1", "MIXED_PLATFORM") in pflags, True)
+check("short-read share from the units' longest reads", pout["U1"]["short_read_share"], 0.1)
+check("MIXED_READ_LENGTH at 10%", ("U1", "MIXED_READ_LENGTH") in pflags, True)
+check("runs, flowcells, instruments", (pout["U1"]["n_runs"], pout["U1"]["n_flowcells"], pout["U1"]["instruments"]),
+      ("2", "2", "V1,X2"))
+check("NovaSeq X from the flowcell", pout["A01"]["platform"], "novaseq_x")
+check("HiSeq 2000/2500 from the instrument", pout["A02"]["platform"], "hiseq_2000_2500")
+check("DNBSEQ from the name", pout["A03"]["platform"], "mgi_dnbseq")
+check("the sample information table's platform wins", (pout["A05"]["platform"], pout["A05"]["centre"], pout["A05"]["batch"]),
+      ("novaseq_6000", "CNRGH", "b7"))
+check("a second platform under 10% is not mixed", (pout["A07"]["platform"], ("A07", "MIXED_PLATFORM") in pflags),
+      ("hiseq_x", False))
+check("name format", pout["A02"]["name_format"], "illumina_old")
+
+# --- LOW_GQ_HET_EXCESS on depth and platform (issue #69) ----------------------------------------
+# 80 rl150 genomes whose low-GQ share follows their heterozygotes, their depth in a U and their
+# platform, as on 3,310 real ones: 0.04 + 25,000 / hets + 0.06 (depth / 40 - 1)^2, 0.003 lower on
+# novaseq_6000
+def share_of(het_dp, depth, platform, noise=0.0):
+    return 0.04 + 25000 / het_dp + 0.06 * (depth / 40 - 1) ** 2 - (0.003 if platform == "novaseq_6000" else 0) + noise
+
+
+dcols = ["sample", "read_length", "chr20_depth"]
+dpaths, dfam, dunits = [], [], []
+spec = {}
+for i in range(80):
+    s = f"D{i:02d}"
+    depth = [30, 35, 40, 45, 50, 55, 60][i % 7]
+    platform = "novaseq_6000" if i % 2 else "hiseq_x"
+    het = 2100000 + 50000 * (i % 5)
+    spec[s] = (het, depth, platform, 0.0004 * ((i // 7) % 5 - 2))
+spec["D70"] = (2150000, 70, "hiseq_x", 0.0)          # deep: its share is what 70x gives
+spec["D71"] = (2150000, 40, "hiseq_x", "x1.2")       # 1.2 times its fit: many MADs, under 25%
+spec["D72"] = (2150000, 40, "hiseq_x", "x1.6")       # 1.6 times: flagged
+spec["D73"] = (1500000, 40, "hiseq_x", 0.0)          # long runs of homozygosity
+for s, (het, depth, platform, noise) in spec.items():
+    base = share_of(het, depth, platform)
+    share = base * float(noise[1:]) if isinstance(noise, str) else base + noise
+    path = f"{s}.tsv"
+    open(path, "w").write("\t".join(dcols) + "\n" + f"{s}\t151\t{depth}\n")
+    dpaths.append(path)
+    dfam.append(dict(family_id="FAMD", sample=s, n_snv="3530000", n_indel="590000", het_hom_ratio="1.50", ti_tv="2.06",
+                     het_low_gq_share=f"{share:.5f}", n_snv_het=str(round(het * (1 - share))), indel_1bp_share="0.53",
+                     indel_tr_share="0.66", ins_del_ratio="0.94", low_vaf_het_share="0.0076",
+                     low_vaf_het_expected="0.0072", low_vaf_het_excess="0.0004"))
+    fc = "HAAAADSXX" if platform == "novaseq_6000" else "HCCCCCCXY"
+    dunits.append(units_table(s, [dict(sample=s, name_format="illumina", instrument="V1", run="1", flowcell=fc,
+                                       lane="1", reads=1000, read_length=151)]))
+with open("famD.tsv", "w") as fh:
+    fh.write("\t".join(fcols) + "\n")
+    for r in dfam:
+        fh.write("\t".join(r[c] for c in fcols) + "\n")
+run("cohort", "--samples", *dpaths, "--families", "famD.tsv", "--units", *dunits, "--out-prefix", "D")
+dout = {r["sample"]: r for r in rows("D.samples.tsv")}
+check("the fit follows depth", dout["D70"]["het_low_gq_share_expected"], share_of(2150000, 70, "hiseq_x"), tol=0.002)
+check("... and the platform", float(dout["D01"]["het_low_gq_share_expected"]) - share_of(2150000, 35, "novaseq_6000"),
+      0.0, tol=0.002)
+check("no LOW_GQ_HET_EXCESS for a share its depth accounts for", dout["D70"]["flags"], ".")
+check("no LOW_GQ_HET_EXCESS under 25% over the fit", dout["D71"]["flags"], ".")
+check("LOW_GQ_HET_EXCESS at 1.6 times the fit", dout["D72"]["flags"], "LOW_GQ_HET_EXCESS")
+check("no LOW_GQ_HET_EXCESS for few heterozygotes", dout["D73"]["flags"], ".")
 
 if failures:
     print("\n".join(failures))

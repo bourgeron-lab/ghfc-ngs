@@ -2,7 +2,7 @@
 
 """Genome QC: what kind of DNA and library each sample is, beside sampleqc's relatedness and sex.
 
-Three subcommands, one for each process of the genomeqc step. Python 3.8 or newer, standard
+Four subcommands, one for each process of the genomeqc step. Python 3.8 or newer, standard
 library only; bcftools on the PATH for family.
 
 sample
@@ -17,6 +17,20 @@ sample
       MAPQ0 and properly paired shares, mismatch rate, mean base quality, median insert size and
       its MAD, and the rate of indels in the reads' alignments (per kb mapped), which rises with
       polymerase slippage in PCR libraries.
+
+units
+    One sample's sequencing units, from the SAM lines of its reads in a window of chr20, on stdin
+    (GENOMEQC_UNITS: primary, non-duplicate reads, chr20:30-31 Mb, about 200,000 at 30x). Writes
+    <out>: one row per unit, with the reads it holds and its longest read. The read names give the
+    unit, in every CRAM of the pipeline: the realigned ones carry only the barcode in @RG, but BWA,
+    samtools collate/fastq and samblaster keep the names. name_format:
+    - illumina: instrument:run:flowcell:lane:tile:x:y;
+    - illumina_old: <flowcell>_<n>:lane:tile:x:y, or HS<model>-<serial>_<run>:lane:tile:x:y with
+      no flowcell (HiSeq 2000/2500);
+    - mgi: DNBSEQ names, no colon, the flowcell and lane in one token (FP100000001L1C001R...);
+    - sra: names rewritten by SRA (SRR...), nothing to read;
+    - none: anything else.
+    One row of name_format none and 0 reads when the window has no reads.
 
 family
     One family, from its norm.bcf. Writes <out>: one row per member, on the autosomes, counting
@@ -55,11 +69,26 @@ cohort
     are taken out (READ_INDEL_EXCESS below).
 
     The sample information table (--sample-info, optional) is a TSV with a 'sample' column and
-    any of 'library' (pcr, pcr_free) and 'dna_source' (blood, saliva, cell_line, ...); empty or
-    '.' for unknown. Both are copied to samples.tsv; a dna_source of cell_line is flagged
-    CELL_LINE whatever the EBV count.
+    any of 'library' (pcr, pcr_free), 'dna_source' (blood, saliva, cell_line, ...), 'platform',
+    'centre' and 'batch'; empty or '.' for unknown. All are copied to samples.tsv; a dna_source of
+    cell_line is flagged CELL_LINE whatever the EBV count, and a platform replaces the one the read
+    names give, for samples whose names say nothing.
+
+    Each sample's units table (--units) gives its platform: the flowcell ID's suffix names the
+    model (FLOWCELL_PLATFORMS), since sequencing centres rename their instruments (V1, X2); the
+    instrument's prefix where there is no flowcell (INSTRUMENT_PLATFORMS); mgi for DNBSEQ names;
+    unknown otherwise. The platform holding most reads is the sample's, or mixed when a second
+    holds MIXED_SHARE of them. Also from the units: the platforms, runs, flowcells and instruments,
+    the name format, and short_read_share, the share of reads in units whose longest read is under
+    SHORT_READS bp. seq_class itself is unchanged: from the longest read of samtools stats.
 
 Flags (column flags of samples.tsv; '.' when none). Report only: nothing is filtered.
+    MIXED_PLATFORM (low)
+        units from two platforms, the second holding MIXED_SHARE of the reads or more. None of
+        4,167 GHFC-GRCh38 genomes did (2026-12-02)
+    MIXED_READ_LENGTH (low)
+        short_read_share between MIXED_SHARE and 1 - MIXED_SHARE: a 100 bp genome topped up with
+        150 bp units, or the reverse, which seq_class (from the longest read) puts in rl150
     CELL_LINE (high)
         EBV_CELL_LINE or more EBV genomes per cell: DNA from an EBV-transformed cell line. Its
         germline genotypes are sound; its de novo calls, UPD isodisomies and CNVs may come from
@@ -95,22 +124,35 @@ Flags (column flags of samples.tsv; '.' when none). Report only: nothing is filt
         Contamination of a few percent (sampleqc's CHARR) leaves it unchanged: its alleles are
         too rare in the reads to be called heterozygous
     LOW_GQ_HET_EXCESS (medium)
-        share of heterozygous SNVs with a low GQ above the class, once the genome's number of
-        heterozygotes is accounted for: heterozygous calls lost to the GQ filter, as in three 100
-        bp genomes of one family (het/hom 0.6-0.9 against about 1.5, their hets of mean GQ about
-        20 at 65x). Every genome has low-GQ calls from paralogous and mismapped reads, about as
-        many whatever the person, so the share rises as the real heterozygotes get fewer: on 533
-        rl150 genomes it fell from PUR (het/hom 1.72) to PEL (1.40) and sat lowest in African
-        genomes (-1.9 scaled MADs at the median), and a genome with 944 Mb in runs of
-        homozygosity (het/hom 0.80) sat at +8.6. Neither leaving out its runs nor counting only
-        hets of normal depth and allele fraction brought it back, so the count is accounted for
-        instead. The test is on het_low_gq_share_adj: het_low_gq_share less what the genome's
-        heterozygotes of DP >= MIN_DP, whatever their GQ (n_snv_het / (1 - het_low_gq_share)),
-        put in it, a robust (Huber) line of the share on their inverse fitted within the class,
-        moved to the class's median. The African median comes to +0.1, the runs of homozygosity
-        to +5.1: a consanguineous genome's flag can remain, to be acknowledged. A sample without a
-        family table is not tested. Depth is not accounted for: very deep genomes (65x) get lower
-        GQs and can be flagged, and the step's own example is such a genome
+        share of heterozygous SNVs with a low GQ at least LOW_GQ_MIN_EXCESS above what the genome's
+        heterozygotes, depth and platform give, and MAD_K scaled MADs above its class: heterozygous
+        calls lost to the GQ filter, as in three 100 bp genomes of one family (het/hom 0.6-0.9
+        against about 1.5, their hets of mean GQ about 20 at 65x), or a contaminated genome. Three
+        things move the share without any calling problem, measured on 3,310 rl150 genomes of
+        GHFC-GRCh38 (2026-12-02):
+        - the heterozygotes: every genome has low-GQ calls from paralogous and mismapped reads,
+          about as many whatever the person, so the share rises as the real heterozygotes get
+          fewer (long runs of homozygosity; ancestry: from PUR, het/hom 1.72, to PEL, 1.40);
+        - depth, in a U: lowest at 35-45x (median 0.049-0.051), 0.053 at 25-30x, 0.052-0.061 at
+          50-60x, 0.060-0.076 at 60-70x;
+        - the platform: NovaSeq 6000 genomes sit 0.003 below HiSeq X and NovaSeq X ones.
+        The share is fitted on all three within the class, a robust (Huber) regression on 1 /
+        heterozygotes of DP >= MIN_DP whatever their GQ (n_snv_het / (1 - het_low_gq_share)),
+        depth / the class's median depth and its square, and one indicator per platform of
+        MIN_CLASS genomes or more, as many terms as the class has samples for (10 per term). A term
+        of the wrong sign (fewer heterozygotes lowering the share, a depth curve opening downwards)
+        is dropped. het_low_gq_share_expected is the fit; het_low_gq_share_adj the share times the
+        class's median fit over the genome's own, the share at the class's median heterozygotes,
+        depth and platform. The class's spread is narrow (a scaled MAD of 0.0016 on a median of
+        0.050), so 5 MADs is a 16% excess, which a genome at 67x or in a HiSeq X sub-batch reaches
+        with sound calls: an excess of LOW_GQ_MIN_EXCESS is needed too. On a cohort of 2,672
+        genomes, with the units read from their CRAMs, the flags came from 58 to 18, every one of
+        them flagged before, and no other flag moved; over the six cohorts of GHFC-GRCh38 (3,915
+        genomes, from the tables on disk), from 93 to 22. Most of those left out were at 60-70x or
+        under 20x. What stays: genomes that also carry LOW_VAF_HET_EXCESS
+        (contamination), a 93x genome with het/hom 0.67, and 30-70% excesses at normal depth. The
+        genome with 944 Mb in runs of homozygosity (FROH 0.30) has 0.062 against a fit of 0.055 and
+        is not flagged (issue #69). A sample without a family table is not tested
     INDEL_PROFILE_OUTLIER (medium)
         share of 1 bp indels, share in tandem repeats and homopolymers, or insertion/deletion
         ratio away from the class, either side: a library or calling problem changes what the
@@ -121,6 +163,7 @@ import argparse
 import csv
 import math
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -147,6 +190,31 @@ HUBER_K = 1.345
 HUBER_ROUNDS = 50
 # Read length classes: rl100 below, rl150 at or above
 SHORT_READS = 125
+# LOW_GQ_HET_EXCESS also needs the share this far above its fit (0.25: 1.25 times it)
+LOW_GQ_MIN_EXCESS = 0.25
+# Samples per term of the low-GQ fit
+LOW_GQ_PER_TERM = 10
+# A second platform, or the other read length, holding this share of a sample's reads or more
+MIXED_SHARE = 0.10
+# Platforms from the flowcell ID's suffix, case-insensitive (seen on GHFC-GRCh38 on 2026-12-02:
+# HiSeq X CCXY CCX2 ALXX CCXX; NovaSeq 6000 DSXX DSXY DSX3 DSX5 DSX7 DRXX DRX3 DMXY; NovaSeq X LT4
+# LT3; HiSeq 2000/2500 ACXX). Sequencing centres rename their instruments, so the flowcell comes
+# first
+FLOWCELL_PLATFORMS = [
+    (r"(CCXX|CCXY|CCX2|ALXX)$", "hiseq_x"),
+    (r"(DSX.|DRX.|DMX.)$", "novaseq_6000"),
+    (r"LT\d$", "novaseq_x"),
+    (r"(ACXX|ADXX|BCXX|ABXX)$", "hiseq_2000_2500"),
+    (r"(BBXX|BBXY)$", "hiseq_3000_4000"),
+]
+# Platforms from the instrument ID's prefix, where there is no flowcell rule
+INSTRUMENT_PLATFORMS = [
+    (r"^HS\d", "hiseq_2000_2500"),
+    (r"^LH\d", "novaseq_x"),
+    (r"^(E|ST-E)\d", "hiseq_x"),
+    (r"^[KJ]\d", "hiseq_3000_4000"),
+    (r"^A\d{4,}", "novaseq_6000"),
+]
 
 # Both namings, so a reference without the chr prefix is not read as empty
 AUTOSOMES = [f"chr{i}" for i in range(1, 23)] + [str(i) for i in range(1, 23)]
@@ -163,13 +231,19 @@ FAMILY_COLUMNS = [
     "low_vaf_het_expected", "low_vaf_het_excess", "het_low_gq_share",
     "n_indel", "ins_del_ratio", "indel_1bp_share", "ins_over_10bp_share", "indel_tr_share",
 ]
-COHORT_COLUMNS = (["sample", "family_id", "seq_class", "library", "dna_source"] + SAMPLE_COLUMNS[1:] +
-                  FAMILY_COLUMNS[2:] + ["read_indels_per_kb_adj", "het_low_gq_share_adj", "flags"])
+UNIT_COLUMNS = ["sample", "name_format", "instrument", "run", "flowcell", "lane", "reads", "share", "read_length"]
+PLATFORM_COLUMNS = ["platform", "platforms", "centre", "batch", "name_format", "n_runs", "n_flowcells",
+                    "instruments", "short_read_share"]
+COHORT_COLUMNS = (["sample", "family_id", "seq_class", "library", "dna_source"] + PLATFORM_COLUMNS +
+                  SAMPLE_COLUMNS[1:] + FAMILY_COLUMNS[2:] +
+                  ["read_indels_per_kb_adj", "het_low_gq_share_adj", "het_low_gq_share_expected", "flags"])
 # The columns a test's evidence gives beside an adjusted value
 EVIDENCE_COLUMNS = {
     "read_indels_per_kb_adj": ["read_indels_per_kb", "n_indel"],
-    "het_low_gq_share_adj": ["het_low_gq_share", "n_snv_het"],
+    "het_low_gq_share_adj": ["het_low_gq_share", "het_low_gq_share_expected", "n_snv_het", "chr20_depth", "platform"],
 }
+# A test's own minimum distance from the class median, as a share of it (MIN_RELATIVE otherwise)
+TEST_MIN_RELATIVE = {"het_low_gq_share_adj": LOW_GQ_MIN_EXCESS}
 FLAG_COLUMNS = ["sample", "family_id", "seq_class", "flag", "severity", "evidence"]
 
 # (column, side, flag): the tests made within a seq_class. side is 'high', 'low' or 'both'.
@@ -329,6 +403,62 @@ def cmd_sample(args):
     if row["chr20_reads"] is None:
         die(f"{args.barcode}: no chr20 read count in {args.counts}")
     write_tsv(args.out, SAMPLE_COLUMNS, [row])
+
+
+# ---------------------------------------------------------------------------------------------
+# units
+# ---------------------------------------------------------------------------------------------
+
+MGI_NAME = re.compile(r"^([A-Z]{1,3}\d{6,})L(\d{1,2})C\d{3}R\d{3}")
+SRA_NAME = re.compile(r"^[SED]RR\d+")
+OLD_FLOWCELL = re.compile(r"^[A-Za-z0-9]{9}$")
+
+
+def read_unit(name):
+    """(name_format, instrument, run, flowcell, lane) of a read name, '.' for what it lacks."""
+    fields = name.split(":")
+    if len(fields) >= 7:
+        return ("illumina", fields[0] or ".", fields[1] or ".", fields[2] or ".", fields[3] or ".")
+    if len(fields) == 5 and "_" in fields[0]:
+        head, run = fields[0].rsplit("_", 1)
+        if OLD_FLOWCELL.match(head):
+            return ("illumina_old", ".", run or ".", head, fields[1] or ".")
+        return ("illumina_old", head or ".", run or ".", ".", fields[1] or ".")
+    m = MGI_NAME.match(name)
+    if m:
+        return ("mgi", ".", ".", m.group(1), m.group(2))
+    if SRA_NAME.match(name):
+        return ("sra", ".", ".", ".", ".")
+    return ("none", ".", ".", ".", ".")
+
+
+def unit_rows(barcode, lines):
+    """One row per unit of the SAM lines given: its reads, their share and its longest read."""
+    units = {}
+    for line in lines:
+        if not line or line.startswith("@"):
+            continue
+        fields = line.rstrip("\n").split("\t")
+        if len(fields) < 10:
+            continue
+        key = read_unit(fields[0])
+        length = len(fields[9]) if fields[9] != "*" else 0
+        n, longest = units.get(key, (0, 0))
+        units[key] = (n + 1, max(longest, length))
+    total = sum(n for n, _ in units.values())
+    if not total:
+        return [dict(sample=barcode, name_format="none", instrument=".", run=".", flowcell=".", lane=".",
+                     reads=0, share=None, read_length=None)]
+    out = []
+    for (fmt_, instrument, run, flowcell, lane), (n, longest) in sorted(units.items(), key=lambda kv: (-kv[1][0], kv[0])):
+        out.append(dict(sample=barcode, name_format=fmt_, instrument=instrument, run=run, flowcell=flowcell,
+                        lane=lane, reads=n, share=n / total, read_length=longest or None))
+    return out
+
+
+def cmd_units(args):
+    with (open(args.sam) if args.sam != "-" else sys.stdin) as fh:
+        write_tsv(args.out, UNIT_COLUMNS, unit_rows(args.barcode, fh))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -496,7 +626,8 @@ def seq_class(row):
 
 
 def read_sample_info(path):
-    """sample -> {library, dna_source}, lower case, None for unknown."""
+    """sample -> {library, dna_source, platform, centre, batch}, None for unknown; library,
+    dna_source and platform in lower case, centre and batch as written."""
     if not path:
         return {}
     columns, rows = read_tsv(path)
@@ -505,13 +636,106 @@ def read_sample_info(path):
     info = {}
     for r in rows:
         values = {}
-        for key in ("library", "dna_source"):
-            v = (r.get(key) or "").strip().lower()
-            values[key] = None if v in ("", ".", "na", "unknown") else v
+        for key in ("library", "dna_source", "platform", "centre", "batch"):
+            v = (r.get(key) or "").strip()
+            if key in ("library", "dna_source", "platform"):
+                v = v.lower()
+            values[key] = None if v.lower() in ("", ".", "na", "unknown") else v
         if values["library"] not in (None, "pcr", "pcr_free"):
             die(f"{path}: library '{values['library']}' of {r['sample']} is not pcr or pcr_free")
         info[r["sample"].strip()] = values
     return info
+
+
+def platform_of(unit):
+    """The platform of a units table row: from its flowcell, else its instrument, else mgi for
+    DNBSEQ names; unknown otherwise."""
+    if unit.get("name_format") == "mgi":
+        return "mgi_dnbseq"
+    flowcell = (unit.get("flowcell") or ".").upper()
+    for pattern, platform in FLOWCELL_PLATFORMS:
+        if flowcell != "." and re.search(pattern, flowcell):
+            return platform
+    instrument = unit.get("instrument") or "."
+    for pattern, platform in INSTRUMENT_PLATFORMS:
+        if re.search(pattern, instrument):
+            return platform
+    return "unknown"
+
+
+def summarise_units(units, override=None):
+    """The platform columns of one sample from its units rows. override, the sample information
+    table's platform, replaces what the names give."""
+    reads = [(u, as_float(u.get("reads")) or 0.0) for u in units]
+    total = sum(n for _, n in reads)
+    if not total:
+        return {"platform": override or "unknown", "platforms": override or "unknown",
+                "name_format": (units[0].get("name_format") if units else None) or "none",
+                "n_runs": 0, "n_flowcells": 0, "instruments": None, "short_read_share": None}
+    by_platform, by_format = {}, {}
+    for u, n in reads:
+        p = override or platform_of(u)
+        by_platform[p] = by_platform.get(p, 0.0) + n
+        f = u.get("name_format") or "none"
+        by_format[f] = by_format.get(f, 0.0) + n
+    ranked = sorted(by_platform.items(), key=lambda kv: (-kv[1], kv[0]))
+    second = ranked[1][1] / total if len(ranked) > 1 else 0.0
+    short = sum(n for u, n in reads if (as_float(u.get("read_length")) or 0) < SHORT_READS)
+    runs = {(u.get("instrument"), u.get("run")) for u, _ in reads
+            if u.get("run") not in (None, "", ".") or u.get("instrument") not in (None, "", ".")}
+    flowcells = {u.get("flowcell") for u, _ in reads if u.get("flowcell") not in (None, "", ".")}
+    instruments = sorted({u.get("instrument") for u, _ in reads if u.get("instrument") not in (None, "", ".")})
+    return {
+        "platform": ranked[0][0] if second < MIXED_SHARE else "mixed",
+        "platforms": ",".join(f"{p}:{n / total:.2f}" for p, n in ranked),
+        "platform_shares": [(p, n / total) for p, n in ranked],
+        "name_format": max(sorted(by_format), key=lambda f: by_format[f]),
+        "n_runs": len(runs), "n_flowcells": len(flowcells),
+        "instruments": ",".join(instruments) or None,
+        "short_read_share": short / total,
+    }
+
+
+def solve(a, b):
+    """x of a x = b, by Gaussian elimination with partial pivoting; None when a is singular."""
+    n = len(b)
+    m = [list(row) + [v] for row, v in zip(a, b)]
+    for col in range(n):
+        pivot = max(range(col, n), key=lambda r: abs(m[r][col]))
+        if abs(m[pivot][col]) < 1e-12:
+            return None
+        m[col], m[pivot] = m[pivot], m[col]
+        for r in range(col + 1, n):
+            f = m[r][col] / m[col][col]
+            for c in range(col, n + 1):
+                m[r][c] -= f * m[col][c]
+    x = [0.0] * n
+    for r in range(n - 1, -1, -1):
+        x[r] = (m[r][n] - sum(m[r][c] * x[c] for c in range(r + 1, n))) / m[r][r]
+    return x
+
+
+def huber_fit(xs, ys):
+    """Coefficients (intercept first) of a robust linear fit of ys on the rows of xs: least squares
+    reweighted so that a residual beyond HUBER_K scaled MADs counts as if it were HUBER_K. None
+    when the terms are collinear."""
+    design = [[1.0] + list(x) for x in xs]
+    k = len(design[0])
+    weights = [1.0] * len(ys)
+    coef = None
+    for _ in range(HUBER_ROUNDS):
+        xtx = [[sum(w * row[i] * row[j] for w, row in zip(weights, design)) for j in range(k)] for i in range(k)]
+        xty = [sum(w * row[i] * y for w, row, y in zip(weights, design, ys)) for i in range(k)]
+        coef = solve(xtx, xty)
+        if coef is None:
+            return None
+        residuals = [y - sum(c * v for c, v in zip(coef, row)) for row, y in zip(design, ys)]
+        med = statistics.median(residuals)
+        scale = 1.4826 * statistics.median(abs(r - med) for r in residuals)
+        if scale <= 0:
+            return coef
+        weights = [1.0 if abs(r) <= HUBER_K * scale else HUBER_K * scale / abs(r) for r in residuals]
+    return coef
 
 
 def huber_line(points):
@@ -573,10 +797,61 @@ def inverse_hets(row):
     return 1e6 * (1 - share) / het
 
 
+def low_gq_terms(members):
+    """The terms of the low-GQ fit for a class: (name, function of a row) pairs, as many as its
+    samples allow (LOW_GQ_PER_TERM each), in the order heterozygotes, depth, depth squared, then
+    one indicator per platform of MIN_CLASS samples or more but the commonest."""
+    mid_depth = statistics.median(as_float(r.get("chr20_depth")) for r in members)
+    terms = [("inv_hets", inverse_hets),
+             ("depth", lambda r: as_float(r.get("chr20_depth")) / mid_depth),
+             ("depth2", lambda r: (as_float(r.get("chr20_depth")) / mid_depth - 1.0) ** 2)]
+    counts = {}
+    for r in members:
+        counts[r.get("platform")] = counts.get(r.get("platform"), 0) + 1
+    common = sorted((p for p, n in counts.items() if p not in (None, "unknown", "mixed") and n >= MIN_CLASS),
+                    key=lambda p: (-counts[p], p))
+    for platform in common[1:]:
+        terms.append((f"platform_{platform}", lambda r, p=platform: 1.0 if r.get("platform") == p else 0.0))
+    return terms[:max(1, len(members) // LOW_GQ_PER_TERM - 1)]
+
+
 def adjust_low_gq(rows):
-    """het_low_gq_share_adj: the low-GQ share less what the genome's number of heterozygotes puts
-    in it, at the class's median."""
-    adjust_along_line(rows, "het_low_gq_share", inverse_hets, "het_low_gq_share_adj")
+    """het_low_gq_share_expected: the low-GQ share a robust fit within the class gives from the
+    genome's heterozygotes, depth and platform. het_low_gq_share_adj: the share times the class's
+    median fit over the genome's own, the share at the class's median. A term of the wrong sign
+    (inv_hets or depth2 under 0) is dropped and the fit made again. Left unset ('.') for a row
+    without the share, its heterozygotes or its depth, or in a class of under MIN_CLASS such rows."""
+    by_class = {}
+    for r in rows:
+        if None not in (as_float(r.get("het_low_gq_share")), inverse_hets(r), as_float(r.get("chr20_depth"))):
+            by_class.setdefault(r["seq_class"], []).append(r)
+    for members in by_class.values():
+        if len(members) < MIN_CLASS:
+            continue
+        terms = low_gq_terms(members)
+        ys = [as_float(r["het_low_gq_share"]) for r in members]
+        while True:
+            coef = huber_fit([[f(r) for _, f in terms] for r in members], ys)
+            if coef is None:
+                terms = terms[:-1]
+                if not terms:
+                    break
+                continue
+            wrong = [name for (name, _), c in zip(terms, coef[1:]) if name in ("inv_hets", "depth2") and c < 0]
+            if not wrong:
+                break
+            terms = [t for t in terms if t[0] != wrong[0]]
+            if not terms:
+                coef = [statistics.median(ys)]
+                break
+        if coef is None:
+            continue
+        fits = [coef[0] + sum(c * f(r) for c, (_, f) in zip(coef[1:], terms)) for r in members]
+        mid = statistics.median(fits)
+        for r, y, fit in zip(members, ys, fits):
+            if fit > 0:
+                r["het_low_gq_share_expected"] = fit
+                r["het_low_gq_share_adj"] = y * mid / fit
 
 
 def class_flags(rows):
@@ -597,14 +872,16 @@ def class_flags(rows):
             mad = 1.4826 * statistics.median(abs(v - med) for _, v in values)
             if mad <= 0:
                 continue
+            min_relative = TEST_MIN_RELATIVE.get(column, MIN_RELATIVE)
             for r, v in values:
                 z = (v - med) / mad
-                if abs(v - med) < MIN_RELATIVE * abs(med):
+                if abs(v - med) < min_relative * abs(med):
                     continue
                 if (side == "high" and z >= MAD_K) or (side == "low" and z <= -MAD_K) or \
                         (side == "both" and abs(z) >= MAD_K):
                     extra = EVIDENCE_COLUMNS.get(column, [])
-                    raw = (" (" + ", ".join(f"{c} {r.get(c) or '.'}" for c in extra) + ")") if extra else ""
+                    raw = (" (" + ", ".join(f"{c} {fmt(r.get(c)) if r.get(c) not in (None, '') else '.'}"
+                                            for c in extra) + ")") if extra else ""
                     out.append((r["sample"], flag,
                                 f"{column} {fmt(v)}{raw} against a {cls} median of {fmt(med)} ({z:+.1f} scaled "
                                 f"MADs, {len(values)} samples)"))
@@ -639,6 +916,10 @@ def cmd_cohort(args):
                 if len(f) >= 2 and not line.startswith("#") and f[0].lower() not in ("family_id", "fid"):
                     family_of.setdefault(f[1], f[0])
     info = read_sample_info(args.sample_info)
+    units = {}
+    for path in tables(args.units):
+        for row in read_tsv(path)[1]:
+            units.setdefault(row["sample"], []).append(row)
     rows = []
     for sample in sorted(set(samples) | set(members)):
         row = {"sample": sample}
@@ -649,6 +930,8 @@ def cmd_cohort(args):
             row.update({k: v for k, v in fam.items() if k != "sample"})
         row["family_id"] = (fam or {}).get("family_id") or family_of.get(sample)
         row["seq_class"] = seq_class(row)
+        if sample in units or row.get("platform"):
+            row.update(summarise_units(units.get(sample, []), override=row.get("platform")))
         rows.append(row)
     adjust_read_indels(rows)
     adjust_low_gq(rows)
@@ -667,6 +950,14 @@ def cmd_cohort(args):
             flags[r["sample"]].append(("EBV_TRACE", "low",
                                        f"{fmt(ebv, 3)} EBV genomes per cell ({r.get('ebv_reads')} reads): EBV in blood "
                                        f"or saliva, or a trace of cell-line DNA"))
+        shares = r.get("platform_shares") or []
+        if len(shares) > 1 and shares[1][1] >= MIXED_SHARE:
+            flags[r["sample"]].append(("MIXED_PLATFORM", "low", "reads from " + ", ".join(
+                f"{p} ({100 * share:.0f}%)" for p, share in shares if share >= 0.01)))
+        short = as_float(r.get("short_read_share"))
+        if short is not None and MIXED_SHARE <= short <= 1 - MIXED_SHARE:
+            flags[r["sample"]].append(("MIXED_READ_LENGTH", "low",
+                                       f"{100 * short:.0f}% of the reads in units of reads under {SHORT_READS} bp"))
         depth = as_float(r.get("chr20_depth"))
         if depth is not None and depth < MIN_DEPTH:
             flags[r["sample"]].append(("LOW_DEPTH", "medium", f"chr20 depth {fmt(depth, 1)}, under {MIN_DEPTH:g}"))
@@ -705,6 +996,12 @@ def main():
     p.add_argument("--out", required=True)
     p.set_defaults(func=cmd_sample)
 
+    p = sub.add_parser("units")
+    p.add_argument("--barcode", required=True)
+    p.add_argument("--sam", default="-", help="SAM lines of the sample's reads in the window, '-' for stdin")
+    p.add_argument("--out", required=True)
+    p.set_defaults(func=cmd_units)
+
     p = sub.add_parser("family")
     p.add_argument("--family", required=True)
     p.add_argument("--bcf", required=True, help="the family's norm.bcf, indexed")
@@ -716,7 +1013,9 @@ def main():
     p.add_argument("--samples", nargs="*", default=[], help="the sample tables, or directories of them")
     p.add_argument("--families", nargs="*", default=[], help="the family tables, or directories of them")
     p.add_argument("--pedigree", default=None, help="the cohort's pedigree, for the family of each sample")
-    p.add_argument("--sample-info", default=None, help="sample information table: sample, library, dna_source")
+    p.add_argument("--units", nargs="*", default=[], help="the units tables, or directories of them")
+    p.add_argument("--sample-info", default=None,
+                   help="sample information table: sample, and any of library, dna_source, platform, centre, batch")
     p.add_argument("--out-prefix", required=True)
     p.set_defaults(func=cmd_cohort)
 
