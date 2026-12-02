@@ -68,23 +68,22 @@ workflow SVENGERS {
     // =====================================================================
     // Each track comes from exactly one place, as the plan decided: the disk when it is there and
     // nothing in this run remakes it, else the step that makes it in this run
-    def sampleDir = { String barcode -> Sharding.getSampleDir(params.data, barcode) }
     disk_depth = channel.fromList(need_call
         .findAll { barcode -> !(barcode in need_depth) && !(barcode in depth_from_alignment) }
         .collect { barcode ->
-            def t = Svengers.depthTracks(sampleDir(barcode), barcode, params.bin)
+            def t = Svengers.depthTracks(Sharding.getSampleDir(params.data, barcode), barcode, params.bin)
             tuple(barcode, file(t.q40), file(t.q40_tbi))
         })
     disk_allmq = channel.fromList(need_call
         .findAll { barcode -> !(barcode in need_allmq) }
         .collect { barcode ->
-            def t = Svengers.depthTracks(sampleDir(barcode), barcode, params.bin)
+            def t = Svengers.depthTracks(Sharding.getSampleDir(params.data, barcode), barcode, params.bin)
             tuple(barcode, file(t.q0), file(t.q0_tbi))
         })
     disk_vaf = channel.fromList(need_call
         .findAll { barcode -> !(barcode in vaf_from_deepvariant) }
         .collect { barcode ->
-            def t = Svengers.vafTrack(sampleDir(barcode), barcode)
+            def t = Svengers.vafTrack(Sharding.getSampleDir(params.data, barcode), barcode)
             tuple(barcode, file(t.vaf), file(t.vaf_tbi))
         })
 
