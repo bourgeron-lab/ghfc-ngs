@@ -63,6 +63,10 @@ touch "${refs}/denovo_masks/lcr.bed.gz" "${refs}/denovo_masks/lcr.bed.gz.tbi" \
 mkdir -p "${refs}/cnv_panel/v0"
 printf '{"panel_version": "0", "tag": "cov_b250q1"}\n' > "${refs}/cnv_panel/v0/panel.json"
 echo stub > "${refs}/cnv_panel/v0/panel.cov_b250q1.autosomes.median.bw"
+# SVengers: main.nf checks for the panel's zarr.json and a 1 kb reference track cache before the run
+mkdir -p "${refs}/svengers/pon.zarr" "${refs}/svengers/cache"
+printf '{"zarr_format": 3, "node_type": "group", "attributes": {}}\n' > "${refs}/svengers/pon.zarr/zarr.json"
+touch "${refs}/svengers/ghfc.toml" "${refs}/svengers/cache/reftracks_0123456789abcdef_1000_01234567.npz"
 # The expansionhunter workflow reads the catalog itself, for the loci of multi-variant entries
 cat > "${refs}/eh_catalog.json" <<'JSON'
 [
@@ -106,6 +110,9 @@ melt_dir: "${refs}/melt"
 melt_gnomad_sv: "${refs}/gnomad_sv.vcf.gz"
 melt_ndd_genes: "${refs}/ndd_genes.tsv"
 somalier_sites: "${refs}/somalier_sites.vcf.gz"
+svengers_config: "${refs}/svengers/ghfc.toml"
+svengers_pon: "${refs}/svengers/pon.zarr"
+svengers_resources: "${refs}/svengers/cache"
 max_cpus: 2
 max_memory: "2.GB"
 max_time: "1.h"

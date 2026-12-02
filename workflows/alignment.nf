@@ -81,9 +81,10 @@ workflow ALIGNMENT {
         .mix(REALIGN_CRAM_37.out.cram)
         .mix(REALIGN_CRAM_38.out.cram)
 
-    // Generate bedgraphs from final CRAM files, plus any pre-existing CRAM whose bedgraph is missing
+    // Generate bedgraphs from final CRAM files, plus any pre-existing CRAM whose bedgraph is
+    // missing: the MAPQ 40 track, with no suffix
     MOSDEPTH(
-        all_crams.mix(bedgraph_only_crams),
+        all_crams.mix(bedgraph_only_crams).map { barcode, cram, crai -> tuple(barcode, cram, crai, 40, '') },
         params.ref,
         params.bin,
         params.data

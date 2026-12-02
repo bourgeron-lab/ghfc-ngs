@@ -348,6 +348,7 @@ The pipeline supports seventeen main steps that must be explicitly listed in the
 - **`expansionhunter`**: Short tandem repeat genotyping with ExpansionHunter v5.0.0 on each sample's CRAM, against a variant catalog. Merges each family's calls into one VCF and a genotype table that classes every allele against published thresholds, then merges the families into cohort files with each allele's place in the cohort's distribution. Draws a REViewer read pileup of every flagged genotype.
 - **`melt`**: Mobile element insertion (ALU, LINE1, SVA) calling with MELT v2.2.2 Single on each sample's CRAM. Merges each family's calls into one VCF and tabulates each child's insertions against its parents' calls, then chains the cohort's insertions into loci with their carrier frequency and ranks every PASS insertion against gnomAD-SV, the cohort, the genes and the NDD gene set.
 - **`cnv_coverage`**: Normalised coverage of each sample's CRAM on a fixed bin grid, as a bigWig for [genetics-viz](https://github.com/bourgeron-lab/genetics-viz) to show CNVs and SVs, with a JSON of its autosomal depth and sex-chromosome ratios. With `cnv_panel_dir`, also fits every sample of the cohort against a control panel.
+- **`svengers`**: Per-sample CNV/SV calling with [SVengers](https://github.com/bourgeron-lab/SVengers) on its fast path: the CRAM is scanned for junction evidence, depth comes from the 1 kb mosdepth bedgraphs and B-allele fraction from the VAF bedgraph, against a panel of normals. Writes each sample's evidence store and raw calls, and makes its every-MAPQ depth bedgraph. Family and cohort stages are planned for SVengers 3.0 (`documentation/svengers_step_plan.md`).
 - **`cnv_panel`**: Builds a versioned control panel - per-bin median and MAD of the controls' normalised coverage, for the autosomes, XX and XY - from every sample of a dedicated controls cohort.
 - **`sampleqc`**: Sample and family QC with [somalier](https://github.com/brentp/somalier). Extracts each sample's allele counts at somalier's sites from its CRAM, checks every pair of a family against the relationship its pedigree gives them, infers every member's sex and karyotype, counts the Mendelian errors of each trio, then relates every sample of the cohort to find relatives, duplicates and swaps across families. Report-only: it flags, and blocks nothing.
 - **`genomeqc`**: What kind of DNA and library each sample is, which `sampleqc` cannot tell. From each CRAM: the EBV genomes per cell (a genome from an EBV-transformed cell line passes every relatedness and Mendelian check, but its clonal somatic mutations come out as hundreds of extra de novo calls), the mtDNA copies, and `samtools stats` of chr20 (read length, duplicates, mismatches, insert size, indels in the alignments). The read names of 1 Mb of chr20: the instruments, runs, flowcells and lanes, and so the platform (HiSeq X, NovaSeq 6000, NovaSeq X...). From each family BCF: every member's SNV and indel profile. Each sample gets a `seq_class` (read length, PCR) and a platform, and is flagged only against its class. Report-only.
@@ -370,6 +371,7 @@ The pipeline supports seventeen main steps that must be explicitly listed in the
 - `melt` requires CRAM files, and treats a sample with none as `expansionhunter` does
 - `cnv_coverage` requires CRAM files, and treats a sample with none as `expansionhunter` does
 - `cnv_panel` requires every sample's coverage files (needs `cnv_coverage` in `steps` if any is missing)
+- `svengers` requires CRAM files, and treats a sample with none as `expansionhunter` does. It also needs each sample's VAF bedgraph, on disk or made by `deepvariant_sample` in the run: a sample without one is left out, with a warning. It makes the depth bedgraphs it lacks itself. Whole-genome cohorts only (`bin: 1000`, no `glnexus_bed`)
 - `sampleqc` requires CRAM files, and treats a sample with none as `expansionhunter` does. It reads the `cnv_coverage` JSONs and the family `norm.bcf` when they exist or are made in the run, and does without them otherwise
 - `genomeqc` requires CRAM files, and treats a sample with none as `expansionhunter` does. It profiles the families whose `norm.bcf` exists or is made in the run, and does without the others
 - `upd` requires normalized family BCF files (needs `deepvariant_family` in `steps` if they are missing) and `gnomad_file`. It reads the `cnv_coverage` JSONs and the `roh` tables when they exist or are made in the run; without roh tables, a member with no parent in its family's BCF gets no isodisomy calls. Its mask is the roh panel of `ancestry_reference`, without which it warns
@@ -670,6 +672,17 @@ modules/cnv/scripts/cnv_coverage_test
 ```
 
 **Outputs:** Per sample: the bigWig and its JSON. Per cohort: the fit table, and in the controls cohort the panel version directory.
+
+#### SVengers Workflow
+
+Per-sample CNV/SV calling with SVengers' `call`, on its fast path (`workflows/svengers.nf`; parameters and details in [documentation/params.md](documentation/params.md#svengers)):
+
+1. **Depth tracks** - SVengers reads two 1 kb median depth bedgraphs beside the CRAM: `<ID>.by1000.bedgraph.gz`, MAPQ ≥ 40, the alignment step's, and `<ID>.by1000.q0.bedgraph.gz`, every MAPQ, made by this step. Both come from the same `MOSDEPTH` process (`mosdepth -b 1000 -n -x -m -Q <mapq>`), then `tabix`. The step makes a sample's every-MAPQ track when it is missing, and its MAPQ 40 track only when that is missing and the run's alignment does not make it
+2. **Call** - `svengers call` scans the CRAM for junction evidence only; depth comes from the two tracks, B-allele fraction from the VAF bedgraph that `deepvariant_sample` derives from the DeepVariant VCF, and the panel of normals (`svengers_pon`) normalises the depth. The store and the VCF are renamed with `svengers_label`
+
+**Backfill.** Nothing to migrate: `--steps svengers` on a cohort calls every sample without a complete call under the label, after making its missing depth tracks. Run it with `--dry-run` first to see the counts. A call takes 7-10 min on 8 CPUs and about 5 GB, up to ~31 GB for junction-dense genomes; by SVengers' measurements the store is roughly 0.9 GB per genome. SVengers stores from runs outside ghfc-ngs are not imported.
+
+**Outputs:** Per sample: the evidence store, the raw call VCF and the call log; beside the CRAM, the every-MAPQ depth bedgraph.
 
 #### Sample QC Workflow
 
@@ -1216,6 +1229,15 @@ Paths use `${T}` as shorthand for the tag `cov_b${cnv_cov_bin}q${cnv_cov_mapq}`.
 - **panel.json**: `panel_version tag bin mapq reference created source_cohort n_controls mad_scale max_fit_mad par expected_ploidy`, `n_controls` per group, `mad_scale` 1.0 (unscaled MAD), and the expected ploidy: autosomes 2; XX chrX 2; XY chrX 1 outside the PARs and 2 in them, chrY 1 outside the PARs
 - **controls.tsv**: one row per pedigree sample of the controls cohort: `family_id sample pedigree_sex coverage_sex in_autosomes in_sex_panel autosomal_median_depth chrX_ratio chrY_ratio fit_mad exclusion_reason`, `family_id` comma-separated for a sample in two families
 - **Cohort fit**: `${data}/cohorts/${cohort_name}/coverage/${cohort_name}.${T}.panel_v${version}.fit.tsv` - one row per `(family_id, sample)` with coverage: `family_id sample pedigree_sex coverage_sex fit_mad chrX_ratio chrY_ratio`
+
+### SVengers Outputs
+
+Paths use `${L}` as shorthand for `svengers_label`.
+
+- **Every-MAPQ depth**: `${data}/samples/{S1}/{S2}/${barcode}/sequences/${barcode}.by1000.q0.bedgraph.gz` (+ `.tbi`) - `mosdepth -b 1000 -n -x -m -Q 0`, the 1 kb median depth of the reads of every MAPQ, beside the alignment's MAPQ 40 track
+- **Evidence store**: `${data}/samples/{S1}/{S2}/${barcode}/svs/svengers/${barcode}.${L}.evidence.zarr/` - SVengers' zarr 3 store (schema 0.8): depth, BAF and junction evidence per contig, read by its later stages; root attribute `complete` true once the call finished
+- **Raw calls**: `${data}/samples/{S1}/{S2}/${barcode}/svs/svengers/${barcode}.${L}.svengers.vcf.gz` (+ `.tbi`) - the raw calls of `svengers call`, before its `filter`
+- **Call log**: `${data}/samples/{S1}/{S2}/${barcode}/svs/svengers/${barcode}.${L}.call.log`
 
 ### Sample QC Outputs
 

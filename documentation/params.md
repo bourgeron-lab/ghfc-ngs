@@ -48,7 +48,7 @@ The example files are full of `""`, and it means three different things:
 
 ## Every key, A to Z
 
-91 keys are read by the code; 20 more are in circulation and do nothing. Everything either
+95 keys are read by the code; 20 more are in circulation and do nothing. Everything either
 program can see is in this table. A key that is not here is not read by anything.
 
 📄 marks a key whose value becomes part of output filenames — see
@@ -74,7 +74,7 @@ program can see is in this table. A key that is not here is not read by anything
 | `annotation_gencode` | `wisecondorx`, `roh` | [Annotation](#annotation) |
 | `apptainer_cache` | always, at config-parse time | [Containers and resources](#containers-and-resources) |
 | `bazam` ✗ | never — realignment re-extracts with samtools | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
-| `bin` 📄 | `alignment` | [Alignment tools and coverage](#alignment-tools-and-coverage) |
+| `bin` 📄 | `alignment`; `svengers`, which needs `1000` | [Alignment tools and coverage](#alignment-tools-and-coverage) |
 | `bin_size` ✗ | never — you want `bin` | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
 | `bwa_mem2` | `alignment` | [Alignment tools and coverage](#alignment-tools-and-coverage) |
 | `clean_stale_families` | optional — a repair flag, not a run setting | [Core paths and identity](#core-paths-and-identity) |
@@ -106,7 +106,7 @@ program can see is in this table. A key that is not here is not read by anything
 | `genomeqc_label` 📄 | `genomeqc`; `denovo`, to find the cohort's genome QC table | [Genome QC](#genome-qc) |
 | `genomeqc_sample_info` | `genomeqc` | [Genome QC](#genome-qc) |
 | `genomeqc_tr_bed` | `genomeqc` | [Genome QC](#genome-qc) |
-| `glnexus_bed` | `deepvariant_family` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
+| `glnexus_bed` | `deepvariant_family`; `svengers`, which refuses an exome cohort | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
 | `glnexus_config` | `deepvariant_family` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
 | `gnomad_file` | `annotation`; `upd` — **required** | [Annotation](#annotation) |
 | `gnomad_filter_field` | `annotation` | [Annotation](#annotation) |
@@ -155,9 +155,13 @@ program can see is in this table. A key that is not here is not read by anything
 | `slurm_partition` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
 | `somalier_sites` | `sampleqc` — **required** | [Sample QC](#sample-qc) |
 | `steps` | always — **required** | [`steps`](#steps-the-key-that-decides-everything-else) |
+| `svengers_config` | `svengers` — **required** | [SVengers](#svengers) |
+| `svengers_label` 📄 | `svengers` — **required** | [SVengers](#svengers) |
+| `svengers_pon` | `svengers` — **required** | [SVengers](#svengers) |
+| `svengers_resources` | `svengers` — **required** | [SVengers](#svengers) |
 | `upd_af_field` | `upd` | [UPD](#upd) |
 | `upd_label` 📄 | `upd` | [UPD](#upd) |
-| `vaf_bedgraph` | always — decides what counts as a called sample | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
+| `vaf_bedgraph` | always — decides what counts as a called sample; `svengers` needs it on | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
 | `vep_config` | `annotation` | [Annotation](#annotation) |
 | `vep_config_name` 📄 | `annotation` and everything downstream | [Annotation](#annotation) |
 | `wisecondorx_binsize` 📄 | `wisecondorx` | [WisecondorX](#wisecondorx) |
@@ -227,7 +231,7 @@ steps: ["alignment", "deepvariant_sample", "deepvariant_family", "annotation", "
 
 Required, and must be non-empty. A list is the form to use; a comma-separated string
 (`steps: "alignment,wombat"`) is accepted and split, which is also what makes `--steps` work on
-the command line. Every entry must be one of these seventeen:
+the command line. Every entry must be one of these twenty:
 
 | Step | Produces |
 |---|---|
@@ -246,6 +250,7 @@ the command line. Every entry must be one of these seventeen:
 | `melt` | Mobile element insertions (ALU, LINE1, SVA) per sample, merged per family, with their cohort frequency and a ranking of every insertion per cohort |
 | `cnv_coverage` | Normalised coverage per sample on a fixed bin grid, as a bigWig for genetics-viz, and with `cnv_panel_dir` the cohort's fit against a control panel |
 | `cnv_panel` | A versioned control panel, per-bin median and MAD of the controls' normalised coverage, built once from a dedicated controls cohort |
+| `svengers` | SVengers' evidence store and raw CNV/SV calls per sample, from the CRAM, the 1 kb depth bedgraphs and the VAF bedgraph, plus each sample's every-MAPQ depth bedgraph |
 | `sampleqc` | Relatedness (IBS0, IBS2, KING kinship) against the pedigree within each family and between families, sex and sex-chromosome karyotype, and Mendelian errors, as per-family and cohort tables of flags |
 | `genomeqc` | What kind of DNA and library each sample is: EBV genomes per cell (cell lines), read length and PCR (`seq_class`), the sequencing platform, runs and flowcells (from the read names), duplicates, mismatches, insert size and indels in the alignments, from each CRAM's chr20; each member's SNV and indel profile from the family BCF; per sample, per family and per cohort with flags against each `seq_class` |
 | `denovo` | Evidence on every de novo candidate of the Wombat de novo table: region masks, clusters, a pileup of every family member (parental and sibling reads, mosaic child, strand, read quality), parent of origin with Unfazed, and a per-child count against the callable genome, per family and per cohort with recurrence |
@@ -313,7 +318,7 @@ holds for `steps: ["ancestry", "roh"]`, since `roh` reads only what `ancestry` w
 | `ERROR: --data parameter is required` | `data` unset or empty |
 | `ERROR: cohort_name parameter is required` | `cohort_name` unset or empty |
 | `ERROR: --steps parameter is required` | `steps` missing or `[]` |
-| `ERROR: Invalid steps specified: ...` | a value outside the seventeen above; the message names the offending entries |
+| `ERROR: Invalid steps specified: ...` | a value outside the twenty above; the message names the offending entries |
 | `ERROR: the 'ancestry' step requires ...` | `ancestry` listed without its three required keys |
 | `ERROR: the 'roh' step requires ...` | `roh` listed without `ancestry_reference` and `ancestry_panel_name` |
 | `ERROR: the 'expansionhunter' step requires ...` | `expansionhunter` listed without `expansionhunter_catalog`, `expansionhunter_catalog_name` or `ref` |
@@ -324,6 +329,11 @@ holds for `steps: ["ancestry", "roh"]`, since `roh` reads only what `ancestry` w
 | `ERROR: melt_label '...' may only hold ...` | as for `expansionhunter_catalog_name` |
 | `ERROR: cnv_cov_bin '...' must be ...`, and the same for `cnv_cov_mapq`, `cnv_cov_round` | `cnv_coverage` or `cnv_panel` listed with a bin, MAPQ or rounding that is not a number of the right kind |
 | `ERROR: the reference ... or its .fai does not exist` | `cnv_coverage` or `cnv_panel` listed, and `ref` or its `.fai` is missing |
+| `ERROR: the 'svengers' step requires ...` | `svengers` listed without `svengers_label`, `svengers_config`, `svengers_pon`, `svengers_resources` or `ref` |
+| `ERROR: svengers_label '...' may only hold ...` | as for `expansionhunter_catalog_name` |
+| `ERROR: the 'svengers' step reads the 1000 bp depth bedgraphs, and bin is ...` | `svengers` listed with a `bin` other than `1000`; also refused: `vaf_bedgraph: false`, and `glnexus_bed` set (an exome cohort) |
+| `ERROR: the 'svengers' step cannot find ...`, `ERROR: svengers_pon ... is not a zarr panel of normals` | the config, the reference or its `.fai` is missing, or the panel directory has no `zarr.json` |
+| `ERROR: svengers_resources ... holds no 1000 bp reference track cache` | the cache was not built beforehand; see [SVengers](#svengers) |
 | `ERROR: the 'sampleqc' step requires ...` | `sampleqc` listed without `somalier_sites`, `sampleqc_label` or `ref` |
 | `ERROR: the 'sampleqc' step cannot find ...` | the sites VCF, the reference or its `.fai` does not exist |
 | `ERROR: sampleqc_label '...' may only hold ...` | as for `expansionhunter_catalog_name` |
@@ -510,7 +520,7 @@ rejected. Set the two together.
 | `minibwa` | command | `"minibwa"` | minibwa executable. |
 | `samblaster` | command | `"samblaster"` | Duplicate marking. |
 | `samtools` | command | `"samtools"` | samtools: re-extracting read pairs from old CRAMs, merging units, sorting, writing and indexing CRAMs. |
-| `bin` 📄 | integer | `1000` | Coverage bin size, and part of the bedgraph name `<barcode>.by<bin>.bedgraph.gz`. |
+| `bin` 📄 | integer | `1000` | Coverage bin size, and part of the bedgraph name `<barcode>.by<bin>.bedgraph.gz`. The `svengers` step needs `1000`, SVengers' bin. |
 
 **What each path runs.**
 
@@ -765,6 +775,26 @@ genetics-viz reads these files directly, so their names, keys and values are a c
 - **The fit** (`cnv_coverage` with `cnv_panel_dir`): `cohorts/<cohort_name>/coverage/<cohort_name>.cov_b<bin>q<mapq>.panel_v<version>.fit.tsv`, one row per family and sample, with its fit MAD against the panel, sex and ratios. It is rebuilt whenever a sample's coverage is. A panel of another tag is skipped, with a warning.
 - **The tag is the cache.** Changing `cnv_cov_bin` or `cnv_cov_mapq` makes new files beside the old ones. `cnv_cov_round` is not in the tag, so changing it leaves the existing samples as they are: delete their `coverage/` files to have them written again.
 - **Reference.** The coverage is measured against `ref`, which must be the reference the CRAMs were aligned to and have a `.fai`. The PAR coordinates are those of GRCh38.
+
+### SVengers
+
+| Key | Type | Default | Effect |
+|---|---|---|---|
+| `svengers_label` 📄 | string | `""` | Label in every output file name, the only record of how a sample was called: encode the image version, store schema and panel, e.g. `sv3dev_s08p03`. **Required** by `svengers`. Letters, digits, `.`, `_` and `-` only. A new label calls every sample again. |
+| `svengers_config` | file | `""` | The site TOML of SVengers (its `configs/ghfc.toml`): the exclusion BED, segmental duplications, LCR and population-coverage tracks, and `[segment] pon_mode`. Its `[reference] fasta` is overridden by `ref`. **Required**. |
+| `svengers_pon` | directory | `""` | The panel of normals, a zarr directory (schema 0.3), built from founders sequenced and aligned like the cohort. **Required**. |
+| `svengers_resources` | directory | `""` | SVengers' reference track cache (GC and N fraction per 1 kb bin, `reftracks_<ref>_1000_<contigs>.npz`). Built once beforehand, by one `svengers call` with the directory writable, then read-only: the run refuses to start without it. **Required**. |
+
+What runs, for each sample with a CRAM and no complete call under the label (`workflows/svengers.nf`):
+
+- **Depth tracks.** SVengers reads two 1 kb median depth bedgraphs, made by the alignment's `MOSDEPTH` process with two MAPQ thresholds: `sequences/<ID>.by1000.bedgraph.gz` (`-Q 40`, the alignment's) and `sequences/<ID>.by1000.q0.bedgraph.gz` (`-Q 0`, every MAPQ, made by this step), each with a `.tbi`. The step makes the every-MAPQ track of each sample to call that lacks it, and the MAPQ 40 one when it is missing and the run's `alignment` does not make it. Same command otherwise: `mosdepth -b 1000 -n -x -m`, mosdepth's default flag filter.
+- **B-allele fraction** from `sequences/<ID>.vaf.bedgraph.gz`, the VAF bedgraph `deepvariant_sample` writes from the DeepVariant VCF with vcf2bedgraph: PASS sites with QUAL ≥ 30 and DP ≥ 10, SNVs, indels and multiallelic sites alike. A sample without one, and none made in this run, is not called (a warning lists them): without BAF the store would have to be redone.
+- **`svengers call`** on SVengers' fast path: the CRAM is scanned for junction evidence only, depth comes from the tracks, the panel normalises it. Outputs in `samples/{S1}/{S2}/<ID>/svs/svengers/`: `<ID>.<svengers_label>.evidence.zarr/` (the evidence store), `<ID>.<svengers_label>.svengers.vcf.gz` and `.tbi` (the raw calls), `<ID>.<svengers_label>.call.log`.
+- **Done** means the VCF and its index are non-empty and the store's root attribute `complete` is true, which SVengers sets only once `call` has finished.
+- **Samples without a CRAM** are left out, with a warning, as for `melt`. Whole-genome cohorts only: `bin` other than `1000`, `vaf_bedgraph: false` or `glnexus_bed` set stop the run.
+- **Failures.** A task killed for memory or time is retried with 24 GB more (12, 36, 60 GB); any other failure is left as it is, so one genome does not stop a backfill, and the next run plans the sample again.
+
+Per sample only for now: filtering, the family and cohort stages and the export genetics-viz reads come with SVengers 3.0, see `documentation/svengers_step_plan.md`.
 
 ### Sample QC
 
@@ -1197,7 +1227,7 @@ does the same for the MELT calls. **`cnv_cov_bin`** and **`cnv_cov_mapq`** make 
 `cov_b<bin>q<mapq>` of every CNV coverage file, and **`cnv_panel_version`** the directory of a
 panel, which is built once and never rebuilt under the same version. **`sampleqc_label`** does
 the same for the somalier extracts, **`genomeqc_label`** for the genome QC sample tables,
-**`upd_label`** for the UPD tables, and **`denovo_label`** for the de novo tables. The sample QC, UPD and de novo tables are the exception to the rule:
+**`upd_label`** for the UPD tables, **`svengers_label`** for the SVengers stores and calls, and **`denovo_label`** for the de novo tables. The sample QC, UPD and de novo tables are the exception to the rule:
 they are also rebuilt when the pedigree or the settings they were built from change, see
 [Sample QC](#sample-qc), [UPD](#upd) and [De novo](#de-novo).
 

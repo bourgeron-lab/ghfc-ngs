@@ -26,6 +26,7 @@ include { EXPANSIONHUNTER } from './workflows/expansionhunter'
 include { MELT } from './workflows/melt'
 include { CNV_COVERAGE } from './workflows/cnv_coverage'
 include { CNV_PANEL } from './workflows/cnv_panel'
+include { SVENGERS } from './workflows/svengers'
 include { SAMPLEQC } from './workflows/sampleqc'
 include { UPD } from './workflows/upd'
 include { DENOVO } from './workflows/denovo'
@@ -119,6 +120,10 @@ def buildCompletionBlock(plan, Integer n_families, Integer n_individuals) {
         // Samples with their coverage files; the cohort fit follows from them
         cnv_coverage:       ('cnv_coverage' in RunContext.steps)
                                 ? CohortState.progress(plan.cnv_coverage.existing.size(), n_individuals)
+                                : null,
+        // Samples called: their evidence store and raw calls
+        svengers:           ('svengers' in RunContext.steps)
+                                ? CohortState.progress(plan.svengers.existing.size(), n_individuals)
                                 : null,
         // Samples extracted; the family and cohort tables follow from them and the pedigree
         sampleqc:           ('sampleqc' in RunContext.steps)
@@ -427,11 +432,11 @@ def validateParams() {
 
     if (RunContext.steps.isEmpty()) {
         recordFailedRun("no steps requested")
-        exit 1, "ERROR: --steps parameter is required. Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, melt, cnv_coverage, cnv_panel, sampleqc, genomeqc, upd, denovo"
+        exit 1, "ERROR: --steps parameter is required. Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, melt, cnv_coverage, cnv_panel, svengers, sampleqc, genomeqc, upd, denovo"
     }
 
     // Validate steps
-    def valid_steps = ['alignment', 'deepvariant_sample', 'deepvariant_family', 'annotation', 'wombat', 'wombat_cohort', 'snvs_cohort', 'wisecondorx', 'extractor', 'ancestry', 'roh', 'expansionhunter', 'melt', 'cnv_coverage', 'cnv_panel', 'sampleqc', 'genomeqc', 'upd', 'denovo']
+    def valid_steps = ['alignment', 'deepvariant_sample', 'deepvariant_family', 'annotation', 'wombat', 'wombat_cohort', 'snvs_cohort', 'wisecondorx', 'extractor', 'ancestry', 'roh', 'expansionhunter', 'melt', 'cnv_coverage', 'cnv_panel', 'svengers', 'sampleqc', 'genomeqc', 'upd', 'denovo']
     def invalid_steps = RunContext.steps - valid_steps
     if (invalid_steps) {
         recordFailedRun("invalid steps requested: ${invalid_steps.join(', ')}")
@@ -548,6 +553,16 @@ def validateParams() {
         if (absent) {
             recordFailedRun("melt inputs not found: ${absent.keySet().join(', ')}")
             exit 1, "ERROR: the 'melt' step cannot find ${absent.collect { key, path -> "${key} (${path})" }.join(', ')}"
+        }
+    }
+
+    // The svengers step reads the 1 kb depth bedgraphs and the VAF bedgraph, a panel of normals and
+    // a prebuilt reference track cache, and names every file after svengers_label
+    if ('svengers' in RunContext.steps) {
+        def svengers_failures = Svengers.check(params)
+        if (svengers_failures) {
+            recordFailedRun("invalid svengers parameters: ${svengers_failures.join('; ')}")
+            exit 1, "ERROR: ${svengers_failures.join('\nERROR: ')}"
         }
     }
 
@@ -915,8 +930,10 @@ workflow {
         DEEPVARIANT_SAMPLE(deepvariant_crams)
         
         deepvariant_gvcfs = DEEPVARIANT_SAMPLE.out.gvcf
+        deepvariant_vafs = DEEPVARIANT_SAMPLE.out.vaf_bedgraph
     } else {
         deepvariant_gvcfs = Channel.empty()
+        deepvariant_vafs = Channel.empty()
     }
     
     // Collect all available gVCF files (existing + newly created)
@@ -1194,6 +1211,30 @@ workflow {
             pedigree_file,
             analysis_plan.cnv_coverage.needed,
             analysis_plan.cnv_coverage.existing
+        )
+    }
+
+    // Run SVengers if needed and allowed. Like cnv_coverage it reads the CRAMs, existing and newly
+    // aligned, and also this run's alignment depth tracks and deepvariant_sample VAF tracks.
+    if (analysis_plan.svengers.needed.size() > 0 && 'svengers' in RunContext.steps) {
+        def svengers_tasks = ["calls for ${analysis_plan.svengers.needed.size()} individuals"]
+        if (analysis_plan.svengers.need_allmq.size() > 0) {
+            svengers_tasks.add("every-MAPQ depth tracks for ${analysis_plan.svengers.need_allmq.size()}")
+        }
+        if (analysis_plan.svengers.need_depth.size() > 0) {
+            svengers_tasks.add("MAPQ 40 depth tracks for ${analysis_plan.svengers.need_depth.size()}")
+        }
+        log.info "Running SVengers: ${svengers_tasks.join(', ')}..."
+
+        SVENGERS(
+            all_available_crams,
+            aligned_bedgraphs,
+            deepvariant_vafs,
+            analysis_plan.svengers.needed,
+            analysis_plan.svengers.need_allmq,
+            analysis_plan.svengers.need_depth,
+            analysis_plan.svengers.depth_from_alignment,
+            analysis_plan.svengers.vaf_from_deepvariant
         )
     }
 
@@ -1686,6 +1727,13 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         // One sentinel entry, 'cohort'. stale_controls: samples with coverage that a complete
         // panel was built without.
         cnv_panel: [needed: planBucket(), existing: planBucket(), stale_controls: []],
+        // needed/existing/no_cram/no_vaf are samples. The depth and VAF tracks of a sample to call
+        // each come from one place: need_allmq and need_depth are made by the step itself,
+        // depth_from_alignment and vaf_from_deepvariant by this run's alignment and deepvariant_sample,
+        // and the rest are read from disk.
+        svengers: [needed: planBucket(), existing: planBucket(), no_cram: planBucket(), no_vaf: planBucket(),
+                   need_allmq: planBucket(), need_depth: planBucket(), depth_from_alignment: planBucket(),
+                   vaf_from_deepvariant: planBucket()],
         // needed/existing/no_cram are samples, by their extract; need_family, family_existing and
         // edited families, edited being those whose tables exist and were built from another
         // snapshot. extract_members and coverage_members: family -> its members with an extract
@@ -2354,6 +2402,49 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         }
     }
 
+    // Check existing SVengers calls, only when the step is requested, with svengers_label in every
+    // file name as the only record of how a sample was called. A sample is called when its VCF,
+    // index and a store marked complete are there. One to call needs a CRAM and a VAF track, on
+    // disk or made in this run; its depth tracks are made by the step when nothing else makes them.
+    if ('svengers' in RunContext.steps) {
+        def label = params.svengers_label.toString()
+        def aligning = 'alignment' in RunContext.steps
+        def calling_snvs = 'deepvariant_sample' in RunContext.steps && params.vaf_bedgraph
+        individuals.each { barcode ->
+            def smp_dir = Sharding.getSampleDir(params.data, barcode)
+            if (Svengers.called(smp_dir, barcode, label)) {
+                plan.svengers.existing.add(barcode)
+                return
+            }
+            // A CRAM to align only counts when this run aligns it
+            def realigned = aligning && barcode in plan.alignment.needed
+            if (!(barcode in plan.alignment.existing || realigned)) {
+                plan.svengers.no_cram.add(barcode)
+                return
+            }
+            def vaf = Svengers.vafTrack(smp_dir, barcode)
+            def vaf_from_deepvariant = calling_snvs && barcode in plan.deepvariant_sample.needed
+            if (!vaf_from_deepvariant && !Svengers.present(vaf.vaf, vaf.vaf_tbi)) {
+                plan.svengers.no_vaf.add(barcode)
+                return
+            }
+            plan.svengers.needed.add(barcode)
+            if (vaf_from_deepvariant) {
+                plan.svengers.vaf_from_deepvariant.add(barcode)
+            }
+            def tracks = Svengers.depthTracks(smp_dir, barcode, params.bin)
+            if (realigned || (aligning && barcode in plan.alignment.need_bedgraph)) {
+                plan.svengers.depth_from_alignment.add(barcode)
+            } else if (!Svengers.present(tracks.q40, tracks.q40_tbi)) {
+                plan.svengers.need_depth.add(barcode)
+            }
+            // A track of a CRAM aligned again in this run is of the old CRAM
+            if (realigned || !Svengers.present(tracks.q0, tracks.q0_tbi)) {
+                plan.svengers.need_allmq.add(barcode)
+            }
+        }
+    }
+
     // Check existing sample QC, as for melt: only when the step is requested, with sampleqc_label
     // in every file name. The family and cohort tables are also checked against the inputs
     // snapshot they were built from - the pedigree rows, which members have an extract and a
@@ -2898,6 +2989,8 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
     MELT: ${'melt' in RunContext.steps ? "${analysis_plan.melt.existing.size()} individuals done and ${analysis_plan.melt.needed.size()} to do (${analysis_plan.melt.no_cram.size()} with no CRAM), ${analysis_plan.melt.need_family.size()} families to merge, cohort scoring: ${analysis_plan.melt.need_cohort_merge ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
     == Coverage for CNV/SV ==
     CNV_COVERAGE: ${'cnv_coverage' in RunContext.steps ? "${analysis_plan.cnv_coverage.existing.size()} individuals done and ${analysis_plan.cnv_coverage.needed.size()} to do (${analysis_plan.cnv_coverage.no_cram.size()} with no CRAM), cohort fit: ${analysis_plan.cnv_coverage.need_fit ? 'Yes' : (analysis_plan.cnv_coverage.fit_skip ? 'Skipped (panel of another tag)' : 'No')}" : 'Skipped (step not requested)'}
+    == SVengers ==
+    SVENGERS: ${'svengers' in RunContext.steps ? "${analysis_plan.svengers.existing.size()} individuals called and ${analysis_plan.svengers.needed.size()} to do (${analysis_plan.svengers.no_cram.size()} with no CRAM, ${analysis_plan.svengers.no_vaf.size()} with no VAF track), depth tracks to make: ${analysis_plan.svengers.need_allmq.size()} every-MAPQ, ${analysis_plan.svengers.need_depth.size()} MAPQ 40" : 'Skipped (step not requested)'}
     CNV_PANEL: ${'cnv_panel' in RunContext.steps ? "v${params.cnv_panel_version}: ${analysis_plan.cnv_panel.existing ? 'done' : (analysis_plan.cnv_panel.needed ? 'to build' : 'nothing to build it from')}" : 'Skipped (step not requested)'}
     == Sample QC ==
     SAMPLEQC: ${'sampleqc' in RunContext.steps ? "${analysis_plan.sampleqc.existing.size()} individuals extracted and ${analysis_plan.sampleqc.needed.size()} to do (${analysis_plan.sampleqc.no_cram.size()} with no CRAM), ${analysis_plan.sampleqc.need_family.size()} families to check (${analysis_plan.sampleqc.edited.size()} with changed inputs), cohort tables: ${analysis_plan.sampleqc.need_cohort ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
@@ -2964,6 +3057,17 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
     if (analysis_plan.cnv_coverage.no_cram) {
         // Not an error, as for melt: a gVCF-only sample has nothing to measure coverage from
         log.warn "${analysis_plan.cnv_coverage.no_cram.size()} individuals have no ${params.ref_name} CRAM and no CNV coverage, and are left out of the cohort's fit and panel: ${analysis_plan.cnv_coverage.no_cram.take(50).join(', ')}${analysis_plan.cnv_coverage.no_cram.size() > 50 ? ' and others' : ''}"
+    }
+    if (analysis_plan.svengers.needed) {
+        log.info "Individuals needing SVengers: ${analysis_plan.svengers.needed.join(', ')}"
+    }
+    if (analysis_plan.svengers.no_cram) {
+        // Not an error, as for melt: the store needs the CRAM's junction evidence
+        log.warn "${analysis_plan.svengers.no_cram.size()} individuals have no ${params.ref_name} CRAM and no SVengers call: ${analysis_plan.svengers.no_cram.take(50).join(', ')}${analysis_plan.svengers.no_cram.size() > 50 ? ' and others' : ''}"
+    }
+    if (analysis_plan.svengers.no_vaf) {
+        // Called without B-allele fraction, a store would have to be redone once the track exists
+        log.warn "${analysis_plan.svengers.no_vaf.size()} individuals have no VAF bedgraph, and none is made in this run (deepvariant_sample makes it), so they get no SVengers call: ${analysis_plan.svengers.no_vaf.take(50).join(', ')}${analysis_plan.svengers.no_vaf.size() > 50 ? ' and others' : ''}"
     }
     if (analysis_plan.sampleqc.needed) {
         log.info "Individuals needing a somalier extract: ${analysis_plan.sampleqc.needed.join(', ')}"
@@ -3361,7 +3465,7 @@ def validateStepsAvailability(analysis_plan, resolved_inputs, family_members) {
         ${errors.join('\n        ')}
         
         Please add the required steps to your parameters or ensure all required files exist.
-        Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, melt, cnv_coverage, cnv_panel, sampleqc, genomeqc, upd, denovo
+        Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, melt, cnv_coverage, cnv_panel, svengers, sampleqc, genomeqc, upd, denovo
         ========================================================================================
         """
         recordFailedRun("${errors.size()} unmet step requirement${errors.size() == 1 ? '' : 's'}")

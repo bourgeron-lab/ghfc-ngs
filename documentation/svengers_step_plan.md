@@ -1,6 +1,7 @@
 # Plan: a `svengers` step in ghfc-ngs
 
-Status: **plan agreed, nothing implemented**. The five open questions were decided by
+Status: **plan agreed; increment 1 implemented on branch `svengers-step`**, not yet run on
+real data (the SVengers image tag does not exist yet). The five open questions were decided by
 the user on 2026-12-02 (section 9). Written 2026-12-02 against ghfc-ngs `main`
 (`9ee1afa`) and SVengers `dev/3.0` (`25811d0`, store schema 0.8, PoN schema 0.3, Cython
 scan merged). Modelled on the `wisecondorx` step, with the newer conventions of `melt`,
@@ -201,9 +202,11 @@ svengers_pon = ""          // panel of normals (.zarr), built from founders proc
 svengers_resources = ""    // prebuilt GC/N cache directory (read-only in tasks)
 ```
 
-Startup checks, as for `melt`: the four set, the label matching `[A-Za-z0-9_.-]+`, the
-files present, `bin == 1000`, `vaf_bedgraph` true, and the FASTA the config names
-resolving to the same file as `params.ref` (compare real paths, or the `.fai` md5).
+Startup checks, as for `melt` (`lib/Svengers.groovy`, `Svengers.check`): the four set, the
+label matching `[A-Za-z0-9_.-]+`, `bin == 1000`, `vaf_bedgraph` true, no `glnexus_bed`, the
+config and the reference with its `.fai` present, a `zarr.json` in the panel, and a 1 kb
+`reftracks_*_1000_*.npz` in the cache directory. The config's own `[reference] fasta` is not
+compared with `params.ref`: `call --fasta` overrides it.
 
 ### Code
 
@@ -213,10 +216,11 @@ resolving to the same file as `params.ref` (compare real paths, or the `.fai` md
 | `workflows/alignment.nf` | pass `40, ''` |
 | `modules/svengers/svengers_call.nf` | new `SVENGERS_CALL` (below) |
 | `workflows/svengers.nf` | new `SVENGERS` workflow: depth tracks for the samples that lack them, `TABIX_INDEX`, joins on the barcode, `SVENGERS_CALL` |
-| `main.nf` | `include`; `'svengers'` in the three step lists (the error message, `valid_steps`, the help text); parameter checks; plan bucket `svengers: [needed, existing, need_q0, need_q40, no_cram, no_vaf]`; planning block after `cnv_coverage`; run block after `cnv_coverage`; summary line; `CohortState.progress` entry; channel of existing tracks in `createChannels` |
-| `nextflow.config` | parameters; `withName: 'SVENGERS_MOSDEPTH'` (as `MOSDEPTH`); `withName: 'SVENGERS_CALL'` (section 7) |
+| `lib/Svengers.groovy`, `tests/lib/SvengersTest.groovy` | output and track paths, the "called" test (VCF, index, store marked complete), the parameter checks; their unit tests |
+| `main.nf` | `include`; `'svengers'` in the three step lists (the error message, `valid_steps`, the help text); parameter checks; plan bucket `svengers: [needed, existing, no_cram, no_vaf, need_allmq, need_depth, depth_from_alignment, vaf_from_deepvariant]`; planning block after `cnv_coverage`; run block after `cnv_coverage`, given this run's alignment and VAF tracks; summary line; `CohortState.progress` entry. The tracks on disk are read by the workflow itself, not through `createChannels` |
+| `nextflow.config` | parameters; `withName: 'SVENGERS_MOSDEPTH'` (as `MOSDEPTH`), `'SVENGERS_TABIX_INDEX'` (as `TABIX_INDEX`); `withName: 'SVENGERS_CALL'` (section 7) |
 | `README.md`, `documentation/params.md`, `graph.md`, `COHORT_STATE.md` | step section and outputs; parameters; DAG; the step in the per-sample progress list and the "not requested" list |
-| `tests/stub/make_fixture.sh`, `tests/stub/run.sh`, `tests/stub/expected/*.tasks.txt` | stub params (`svengers_label: "svengers_stub"`, dummy config/PoN/resources); `svengers` in the "all steps" run; refusals (bad label, `bin` ≠ 1000); expected task lists regenerated with `--update` |
+| `tests/stub/make_fixture.sh`, `tests/stub/run.sh`, `tests/stub/expected/*.tasks.txt` | stub params (`svengers_label: "svengers_stub"`, dummy config/PoN/resources); `svengers` in the "all steps" run; refusals (bad label, `bin` ≠ 1000, no track cache); expected task lists regenerated with `--update` |
 | `MIGRATION.md` | unchanged: nothing is converted. The backfill is a normal run (section 6), documented in the README step section |
 
 `SVENGERS_CALL`, mirroring SVengers' own `workflows/nextflow/modules/svengers_call.nf`:
@@ -231,15 +235,16 @@ svengers call \
     --depth-allmq-bedgraph ${barcode}.by1000.q0.bedgraph.gz \
     --vaf-bedgraph ${barcode}.vaf.bedgraph.gz \
     --pon ${pon} \
-    2> >(tee ${barcode}.${label}.call.log >&2)
+    2>&1 | tee ${barcode}.${label}.call.log     # under set -o pipefail
 mv ${barcode}.svengers.vcf.gz     ${barcode}.${label}.svengers.vcf.gz
 mv ${barcode}.svengers.vcf.gz.tbi ${barcode}.${label}.svengers.vcf.gz.tbi
 mv ${barcode}.evidence.zarr       ${barcode}.${label}.evidence.zarr
 ```
 
-- Inputs as `path` (CRAM, `.crai`, the three bedgraphs with their `.tbi`, config, PoN), so
-  that `-resume` notices a change; the resources cache and the FASTA as `val` (large,
-  read-only, on `/pasteur`, bound by `--bind /pasteur`).
+- Inputs as `path` (CRAM, `.crai`, the three bedgraphs with their `.tbi`, the FASTA and its
+  `.fai`, config, PoN), so that `-resume` notices a change; the resources cache as `val`
+  (read-only, on `/pasteur`, bound by `--bind /pasteur`). SVengers keys its cache by the
+  `.fai`'s content, so the staged FASTA symlink still finds it.
 - `stub:` touches the VCF and `.tbi` and creates the store directory with a `zarr.json`
   holding `complete: true`.
 - `--pon` and `--resources` read the bundle, never Alex's directory (section 5).

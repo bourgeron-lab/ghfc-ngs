@@ -151,6 +151,15 @@ flowchart TB
         cnv_panel_out -.-> cnv_fit
     end
 
+    subgraph svengers [**SVengers**]
+        direction TB
+        svg_q0["mosdepth -b 1000 -Q 0 (every MAPQ)"]
+        svg_q0_out["samples/**{barcode}**/sequences/**{barcode}**.by1000.q0.bedgraph.gz"]:::os
+        svg_call["svengers call, fast path (CRAM junctions, 1 kb depth, VAF, panel of normals)"]
+        svg_out["samples/**{barcode}**/svs/svengers/**{barcode}**.**{label}**.{evidence.zarr,svengers.vcf.gz}"]:::os
+        svg_q0 --> svg_q0_out --> svg_call --> svg_out
+    end
+
     subgraph sampleqc [**Sample QC**]
         direction TB
         sqc_extract["somalier extract (17k autosomal, 365 chrX, 17 chrY sites)"]
@@ -209,6 +218,9 @@ flowchart TB
     alignment ==> expansionhunter
     alignment ==> melt
     alignment ==> cnvcoverage
+    alignment ==> svengers
+    bedgraph_bedgraph -.-> svg_call
+    deepvariant -.-> svg_call
     alignment ==> sampleqc
     alignment ==> gqc_sample_call
     alignment ==> gqc_units_call
