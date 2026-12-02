@@ -14,7 +14,8 @@ process GENOMEQC_COHORT {
   seq_class is the read length class (rl100 under 125 bp, rl150 above), with _pcr for a PCR
   library according to genomeqc_sample_info. Outliers are tested within the class only, against
   its median and scaled MAD, so an older 100 bp genome is never flagged for being one. CELL_LINE comes from the EBV
-  genomes per cell (or a dna_source of cell_line); see genomeqc_tables for every flag.
+  genomes per cell (or a dna_source of cell_line). Each sample's platform comes from its units
+  table (or genomeqc_sample_info); see genomeqc_tables for every flag.
 
   Parameters
   ----------
@@ -24,6 +25,8 @@ process GENOMEQC_COHORT {
     The sample tables
   families : path
     The family tables
+  units : path
+    The sequencing units tables
   pedigree : path
     The cohort's pedigree, for the family of a sample without a family table
   sample_info : path
@@ -50,7 +53,7 @@ process GENOMEQC_COHORT {
 
   input:
   tuple val(cohort), path(samples, stageAs: 'samples/*'), path(families, stageAs: 'families/*'),
-        path(pedigree, stageAs: 'pedigree/*'), path(sample_info, stageAs: 'info/*'), val(snapshot), val(label),
+        path(units, stageAs: 'units/*'), path(pedigree, stageAs: 'pedigree/*'), path(sample_info, stageAs: 'info/*'), val(snapshot), val(label),
         path(tables_script)
 
   output:
@@ -65,11 +68,12 @@ process GENOMEQC_COHORT {
 
   ${InputsSnapshot.decodeCommand(snapshot, "${prefix}.inputs.tsv")}
 
-  mkdir -p samples families
+  mkdir -p samples families units
   # Directories rather than the paths themselves, which a large cohort would take past ARG_MAX
   python3 ${tables_script} cohort \\
       --samples samples \\
       --families families \\
+      --units units \\
       --pedigree ${pedigree} \\
       ${info ? "--sample-info ${info[0]}" : ''} \\
       --out-prefix ${prefix}

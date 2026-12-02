@@ -167,11 +167,14 @@ flowchart TB
         direction TB
         gqc_sample_call["samtools view -c chrEBV, chrM, chr20 + samtools stats chr20"]
         gqc_sample["samples/**{barcode}**/qc/genomeqc/**{barcode}**.**{label}**.{tsv,stats.txt}"]:::os
+        gqc_units_call["samtools view chr20:30-31Mb read names + genomeqc_tables units"]
+        gqc_units["samples/**{barcode}**/qc/genomeqc/**{barcode}**.**{label}**.units.tsv"]:::os
         gqc_family_call["genomeqc_tables family (SNV and indel profile per member)"]
         gqc_family["families/**{FID}**/qc/**{FID}**.**{label}**.{variants,inputs}.tsv"]:::of
-        gqc_cohort_call["genomeqc_tables cohort (seq_class, CELL_LINE, outliers of the class)"]
+        gqc_cohort_call["genomeqc_tables cohort (seq_class, platform, CELL_LINE, outliers of the class)"]
         gqc_cohort["cohorts/**{cohort}**/qc/**{cohort}**.**{label}**.{samples,flags,inputs}.tsv"]:::oc
         gqc_sample_call --> gqc_sample --> gqc_cohort_call --> gqc_cohort
+        gqc_units_call --> gqc_units --> gqc_cohort_call
         gqc_family_call --> gqc_family --> gqc_cohort_call
     end
 
@@ -208,6 +211,7 @@ flowchart TB
     alignment ==> cnvcoverage
     alignment ==> sampleqc
     alignment ==> gqc_sample_call
+    alignment ==> gqc_units_call
     glnexus_vcf ==> gqc_family_call
     gqc_cohort -.-> dnm_concat
     cnv_sample -.-> sqc_family_relate
