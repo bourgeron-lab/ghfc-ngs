@@ -51,6 +51,9 @@ for f in ref.fa ref.fa.fai old37.fa old38.fa vep.ini gnomad.vcf.gz gnomad.vcf.gz
          melt/me_refs/Hg38/SVA_MELT.zip melt/add_bed_files/Hg38/Hg38.genes.bed somalier_sites.vcf.gz; do
     touch "${refs}/${f}"
 done
+# fastVEP and loftee's files, for annotation_engine: fastvep (main.nf checks they exist)
+mkdir -p "${refs}/fastvep/vep_cache" "${refs}/fastvep/loftee"
+touch "${refs}/fastvep/basic.gff3.gz" "${refs}/fastvep/basic.cache" "${refs}/fastvep/genes.gtf.gz"
 # A de novo mask bundle: main.nf checks for its manifest and union before the run
 mkdir -p "${refs}/denovo_masks"
 printf 'flag\tfile\nLCR\tlcr.bed.gz\n' > "${refs}/denovo_masks/MANIFEST.tsv"

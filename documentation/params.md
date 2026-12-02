@@ -48,7 +48,7 @@ The example files are full of `""`, and it means three different things:
 
 ## Every key, A to Z
 
-83 keys are read by the code; 20 more are in circulation and do nothing. Everything either
+91 keys are read by the code; 20 more are in circulation and do nothing. Everything either
 program can see is in this table. A key that is not here is not read by anything.
 
 📄 marks a key whose value becomes part of output filenames — see
@@ -70,6 +70,7 @@ program can see is in this table. A key that is not here is not read by anything
 | `annotation_dnm_min_DP` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
 | `annotation_dnm_min_GQ` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
 | `annotation_dnm_min_VAF` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
+| `annotation_engine` | `annotation` | [Annotation](#annotation) |
 | `annotation_gencode` | `wisecondorx`, `roh` | [Annotation](#annotation) |
 | `apptainer_cache` | always, at config-parse time | [Containers and resources](#containers-and-resources) |
 | `bazam` ✗ | never — realignment re-extracts with samtools | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
@@ -98,6 +99,10 @@ program can see is in this table. A key that is not here is not read by anything
 | `expansionhunter_thresholds` | `expansionhunter` | [ExpansionHunter](#expansionhunter) |
 | `extractor_tsvs_list` | `extractor` | [Extractor](#extractor) |
 | `fastq_pattern` | `alignment` | [Input discovery](#input-discovery) |
+| `fastvep_cache_dir` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) |
+| `fastvep_fasta` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) |
+| `fastvep_gff3` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) |
+| `fastvep_transcript_cache` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) |
 | `genomeqc_label` 📄 | `genomeqc`; `denovo`, to find the cohort's genome QC table | [Genome QC](#genome-qc) |
 | `genomeqc_sample_info` | `genomeqc` | [Genome QC](#genome-qc) |
 | `genomeqc_tr_bed` | `genomeqc` | [Genome QC](#genome-qc) |
@@ -107,6 +112,9 @@ program can see is in this table. A key that is not here is not read by anything
 | `gnomad_filter_field` | `annotation` | [Annotation](#annotation) |
 | `gnomad_filter_threshold` | `annotation` | [Annotation](#annotation) |
 | `liftover_chain` | `extractor`, GRCh37 inputs | [Extractor](#extractor) |
+| `loftee_args` | `annotation`, with `annotation_engine: fastvep` | [Annotation](#annotation) |
+| `loftee_gtf` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) |
+| `loftee_resources` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) |
 | `max_cpus` | always, at config-parse time | [Containers and resources](#containers-and-resources) |
 | `max_memory` | always, at config-parse time | [Containers and resources](#containers-and-resources) |
 | `max_time` | always, at config-parse time | [Containers and resources](#containers-and-resources) |
@@ -573,9 +581,36 @@ no gVCF still fails the run, by name. See [`params_example/SPARK.params.yml`](..
 | `annotation_annotation_path` | dir | *no default* | Directory holding the extra annotation files. **Also used by the `wisecondorx` step.** |
 | `annotation_annotation_list` | list of filenames | *no default* | Files inside that directory, applied with `bcftools annotate`. Names only, not paths. |
 | `annotation_gencode` | string | *no default* | Gencode basename used to annotate **WisecondorX** aberrations with genes and exons. |
+| `annotation_engine` | `vep` or `fastvep` | `vep` | What annotates the rare variants: `vep` runs VEP with `vep_config` and its LOFTEE plugin; `fastvep` runs fastVEP, then loftee for the LoF fields (below). The output has the same name, `*.rare.<vep_config_name>.vcf.gz`, so give each engine its own `vep_config_name`. |
+| `fastvep_transcript_cache` | path | *no default* | fastVEP's compiled transcript models (`fastvep cache`), from `fastvep_gff3`. |
+| `fastvep_gff3` | path | *no default* | The Ensembl GFF3 of the cache, GENCODE-basic transcripts only; loftee reads its transcript models from it. |
+| `fastvep_fasta` | path | *no default* | Reference FASTA with its `.fai`, for fastVEP and loftee. |
+| `fastvep_cache_dir` | dir | *no default* | VEP's cache directory (`homo_sapiens/112_GRCh38`), read for the known variants only: `Existing_variation`, `AF`, `CLIN_SIG`, `PUBMED`. |
+| `loftee_gtf` | path | *no default* | The Ensembl GTF of the same release: the `cds_start_NF`/`cds_end_NF` tags the GFF3 leaves out. |
+| `loftee_resources` | dir | *no default* | LOFTEE's data files under their usual names: `gerp_conservation_scores.homo_sapiens.GRCh38.bw`, `loftee.sql`, `human_ancestor.fa.gz` (+ `.fai`, `.gzi`). |
+| `loftee_args` | string | `""` | Extra `loftee annotate` options, e.g. `--compat` for the plugin's exact behaviour. |
 
 Despite its prefix, `annotation_gencode` belongs to the `wisecondorx` and `roh` steps, not to `annotation`.
 `annotation_annotation_path` is shared by both.
+
+With `annotation_engine: fastvep`, `FASTVEP_LOFTEE` replaces `VEP_ANNOTATION`: [fastVEP](https://github.com/Huang-lab/fastVEP)
+(v0.6.2, its official release binary) annotates the rare variants, then
+[loftee](https://github.com/fcliquet/loftee), a reimplementation of the LOFTEE plugin, adds
+`LoF`, `LoF_filter`, `LoF_flags` and `LoF_info` to each CSQ entry, with upstream's bugs fixed
+(`loftee_args: "--compat"` gives the plugin's exact output). Both run from one image,
+`fcliquet/fastvep-loftee:0.0.1`. Everything downstream reads the file as it reads VEP's. What differs:
+
+- fastVEP follows VEP release 116 at start and stop codons, where production's VEP is 115: some
+  frameshifts at a stop codon are `stop_lost` alone (not LoF), and a 1-bp insertion before the stop
+  is a frameshift. On 36 families, 9 of 4,102 LoF calls go and 23 come, the latter on transcripts
+  VEP's 112 cache lacks; where the two annotators agree on the consequence, the LoF fields are equal.
+- The CSQ has fastVEP's fields: no `5UTR_annotation` (UTRAnnotator) or regulatory fields, `Feature`
+  without its version. The Wombat filters read none of these.
+- Wombat's MNV re-annotation (`VEP_MNV_ANNOTATION`) still runs VEP with `vep_config`.
+
+fastVEP has no `--gencode_basic`, so the GFF3 must hold only the GENCODE-basic transcripts
+(`oracle/fastvep/gff3_basic.py` in loftee); the transcript cache is compiled from it once:
+`fastvep cache --gff3 <basic.gff3.gz> --fasta <fasta> -o <cache>`.
 
 VEP runs in `fcliquet/ensembl-vep:release_115.0-samtools` (`containers/vep`): Ensembl's release 115
 image plus samtools. The LOFTEE plugin needs samtools for `human_ancestor_fa`, the ancestral-allele

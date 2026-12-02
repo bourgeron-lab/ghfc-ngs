@@ -4,7 +4,7 @@
  * 1. Annotate with gnomAD frequencies
  * 2. Filter into rare and common variants
  * 3. Filter common variants (keep only GT)
- * 4. Annotate rare variants with VEP
+ * 4. Annotate rare variants with VEP, or with fastVEP then loftee (annotation_engine: fastvep)
  * 5. Add additional annotations with bcftools
  * 
  * Skips processing if output files already exist - only runs necessary modules
@@ -15,6 +15,7 @@ include { GNOMAD_FREQ_ANNOT } from '../modules/annotation/gnomad_freq_annot'
 include { GNOMAD_FREQ_FILTER } from '../modules/annotation/gnomad_freq_filter'
 include { COMMON_FILTERS } from '../modules/annotation/common_filters'
 include { VEP_ANNOTATION } from '../modules/annotation/vep_annotation'
+include { FASTVEP_LOFTEE } from '../modules/annotation/fastvep_loftee'
 include { BCFTOOLS_ANNOTATE } from '../modules/annotation/bcftools_annotate'
 
 workflow ANNOTATION {
@@ -128,10 +129,17 @@ workflow ANNOTATION {
         .map { fid, vcf, tbi -> [fid, vcf, tbi, params.vep_config] }
     
     all_vcfs_for_vep = newly_created_rare_for_vep.mix(rare_vcfs_need_vep)
-    VEP_ANNOTATION(all_vcfs_for_vep)
+    // fastVEP then loftee write the same file as VEP, under the same name
+    if (params.annotation_engine == 'fastvep') {
+        FASTVEP_LOFTEE(all_vcfs_for_vep.map { fid, vcf, tbi, _vep_config -> [fid, vcf, tbi] })
+        new_vep_vcfs = FASTVEP_LOFTEE.out.annotated_vcfs
+    } else {
+        VEP_ANNOTATION(all_vcfs_for_vep)
+        new_vep_vcfs = VEP_ANNOTATION.out.annotated_vcfs
+    }
 
     // Combine new VEP outputs with existing VEP files
-    all_vep_vcfs = VEP_ANNOTATION.out.annotated_vcfs.mix(existing_vep_vcfs)
+    all_vep_vcfs = new_vep_vcfs.mix(existing_vep_vcfs)
     
     // =====================================================================
     // Step 5: bcftools annotation
@@ -148,7 +156,7 @@ workflow ANNOTATION {
         .map { rec -> [rec.fid, rec.annotated_bcf, rec.annotated_csi] }
     
     // Run bcftools annotate on newly created VEP files + those needing annotation
-    newly_created_vep_for_bcftools = VEP_ANNOTATION.out.annotated_vcfs
+    newly_created_vep_for_bcftools = new_vep_vcfs
         .map { fid, vcf, tbi -> [fid, vcf, tbi, params.annotation_annotation_path, params.annotation_annotation_list] }
     
     all_vcfs_for_bcftools = newly_created_vep_for_bcftools.mix(vep_vcfs_need_bcftools)

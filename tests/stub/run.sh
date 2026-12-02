@@ -20,6 +20,9 @@
 #                   redone, and nothing is planned for a dummy.
 #   7. editphenotype - the same again, after FAM02's phenotype is edited: only its own pedigree
 #                   file is written again; no step reads the phenotype, so nothing else is redone.
+#   7b. fastvep   - annotation and wombat again with annotation_engine: fastvep under a new
+#                   vep_config_name: FASTVEP_LOFTEE takes VEP_ANNOTATION's place for every family,
+#                   and Wombat reads its output.
 #   8. conflict   - the same again, after another cohort, OTHER, lists FAM01 with BC003's father
 #                   and has last written FAM01's pedigree file and joint call: FAM01 is held, so
 #                   nothing family-level runs for it and its pedigree file is left as OTHER wrote
@@ -136,6 +139,16 @@ expect_refusal denovo_bad_label "denovo_label 'dnm/stub' may only hold" "${v[0]}
     'denovo_label: "dnm/stub"' "denovo_masks: \"${fixture}/refs/denovo_masks\""
 expect_refusal denovo_not_a_bundle "is not a mask bundle" "${v[0]}" 'steps: ["denovo"]' \
     'denovo_label: "dnm_stub"' "denovo_masks: \"${fixture}/refs/bundle\""
+expect_refusal annotation_bad_engine "annotation_engine is 'fast': it must be 'vep' or 'fastvep'" "${v[0]}" \
+    'steps: ["annotation"]' 'annotation_engine: "fast"'
+expect_refusal annotation_fastvep_missing "annotation_engine 'fastvep' requires fastvep_gff3" "${v[0]}" \
+    'steps: ["annotation"]' 'annotation_engine: "fastvep"'
+expect_refusal annotation_fastvep_absent "annotation_engine 'fastvep' cannot find fastvep_gff3" "${v[0]}" \
+    'steps: ["annotation"]' 'annotation_engine: "fastvep"' \
+    "fastvep_gff3: \"${fixture}/refs/fastvep/absent.gff3.gz\"" \
+    "fastvep_transcript_cache: \"${fixture}/refs/fastvep/basic.cache\"" \
+    "fastvep_fasta: \"${fixture}/refs/ref.fa\"" "fastvep_cache_dir: \"${fixture}/refs/fastvep/vep_cache\"" \
+    "loftee_gtf: \"${fixture}/refs/fastvep/genes.gtf.gz\"" "loftee_resources: \"${fixture}/refs/fastvep/loftee\""
 { cat "${fixture}/data/cohorts/STUB/STUB.pedigree.tsv"; printf 'FAM02\tBC003\t0\t0\t1\t2\n'; } \
     > "${fixture}/conflict.pedigree.tsv"
 expect_refusal pedigree_conflict "Pedigree file has two different rows for BC003" "${v[@]}" \
@@ -328,6 +341,29 @@ fi
 if grep -vE '^EXTRACTOR:|^DEEPVARIANT_FAMILY:FAMILIAL_PEDIGREE \(FAM02\)$' "${out}/editphenotype.tasks.txt"; then
     echo "  FAIL  editphenotype: a phenotype edit redid more than the family's pedigree file"; fail=1
 fi
+
+# --- 7b. the fastVEP engine -----------------------------------------------------------------
+
+# Annotation under a new vep_config_name, with fastVEP and loftee: every family is annotated
+# again by FASTVEP_LOFTEE (no VEP_ANNOTATION), and Wombat runs on the new files
+stub_file=${file}
+file=$(params fastvep "${valid_scenario[0]}" 'steps: ["annotation", "wombat"]' \
+    'vep_config_name: "fastvep_stub"' 'annotation_engine: "fastvep"' \
+    "fastvep_gff3: \"${fixture}/refs/fastvep/basic.gff3.gz\"" \
+    "fastvep_transcript_cache: \"${fixture}/refs/fastvep/basic.cache\"" \
+    "fastvep_fasta: \"${fixture}/refs/ref.fa\"" "fastvep_cache_dir: \"${fixture}/refs/fastvep/vep_cache\"" \
+    "loftee_gtf: \"${fixture}/refs/fastvep/genes.gtf.gz\"" "loftee_resources: \"${fixture}/refs/fastvep/loftee\"")
+stub_pass fastvep
+file=${stub_file}
+
+if grep -q 'VEP_ANNOTATION' "${out}/fastvep.tasks.txt"; then
+    echo "  FAIL  fastvep: VEP_ANNOTATION ran with annotation_engine: fastvep"; fail=1
+fi
+for fam in FAM01 FAM02 FAM03; do
+    if ! grep -qxF "ANNOTATION:FASTVEP_LOFTEE (${fam})" "${out}/fastvep.tasks.txt"; then
+        echo "  FAIL  fastvep: ${fam} was not annotated by FASTVEP_LOFTEE"; fail=1
+    fi
+done
 
 # --- 8. another cohort lists a family with other rows ---------------------------------------
 
