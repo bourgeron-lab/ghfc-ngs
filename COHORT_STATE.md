@@ -107,6 +107,7 @@ across many cohorts into one list without losing track of which is which.
     "melt":               null,
     "cnv_coverage":       null,
     "cnv_panel":          null,
+    "svengers":           null,
     "sampleqc":           null,
     "genomeqc":           null,
     "upd":                null,
@@ -234,7 +235,7 @@ rounded to two decimals.
 
 **`null` means unmeasured, not 0%.** Twelve steps can be null:
 
-- `ancestry`, `roh`, `wisecondorx`, `expansionhunter`, `melt`, `cnv_coverage`, `cnv_panel`, `sampleqc`, `genomeqc`, `upd` and `denovo` — when the step is not in `steps_requested`. The pipeline skips
+- `ancestry`, `roh`, `wisecondorx`, `expansionhunter`, `melt`, `cnv_coverage`, `cnv_panel`, `svengers`, `sampleqc`, `genomeqc`, `upd` and `denovo` — when the step is not in `steps_requested`. The pipeline skips
   that whole part of the planning pass, so there is nothing to report.
 - `extractor` — always. The pipeline has no on-disk completeness check for it.
 
@@ -255,6 +256,8 @@ Other things worth knowing before you quote a number:
 - **`cnv_coverage` counts samples** with both coverage files; the cohort fit table is not
   counted. **`cnv_panel` is 1 of 1** once its version directory is complete, and stays 1 when
   samples are added since: a panel version is never rebuilt.
+- **`svengers` counts samples** with a call under `svengers_label`: the VCF, its index and an
+  evidence store marked complete. The every-MAPQ depth tracks are not counted.
 - **`sampleqc` counts samples** with a somalier extract. The family and cohort tables are not
   counted: they are redone from the extracts whenever the pedigree changes.
 - **`genomeqc` counts samples** with a metrics table. The family and cohort tables are not
@@ -270,7 +273,7 @@ Other things worth knowing before you quote a number:
 
 | Step | Denominator |
 | --- | --- |
-| `alignment`, `deepvariant_sample`, `wisecondorx`, `expansionhunter`, `melt`, `cnv_coverage`, `sampleqc`, `genomeqc` | `pedigree.individuals` |
+| `alignment`, `deepvariant_sample`, `wisecondorx`, `expansionhunter`, `melt`, `cnv_coverage`, `svengers`, `sampleqc`, `genomeqc` | `pedigree.individuals` |
 | `deepvariant_family`, `annotation`, `wombat`, `ancestry`, `roh`, `upd` | `pedigree.families` |
 | `denovo` | families of `pedigree.families` with a child whose two parents are in it |
 | `snvs_cohort`, `wombat_cohort`, `cnv_panel` | 1 |

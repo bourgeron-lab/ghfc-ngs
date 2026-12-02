@@ -6,7 +6,7 @@
 #      its message (-preview, so nothing is written even if a check stops working);
 #      then the Slurm options of a task under the slurm profile, with and without exclude_nodes,
 #      read from what a fake sbatch is given;
-#   2. fresh      - all 19 steps with -stub-run on the untouched cohort;
+#   2. fresh      - all 20 steps with -stub-run on the untouched cohort;
 #   3. rerun      - the same again, on the tree the fresh run published;
 #   4. addfamily  - the same again, after a new family (FAM03, a FASTQ singleton) is added to
 #                   the pedigree;
@@ -73,11 +73,12 @@ params() {
 
 valid_scenario=(
     'cohort_name: "STUB"'
-    'steps: ["alignment", "deepvariant_sample", "deepvariant_family", "annotation", "wombat", "wombat_cohort", "snvs_cohort", "wisecondorx", "extractor", "ancestry", "roh", "expansionhunter", "melt", "cnv_coverage", "cnv_panel", "sampleqc", "genomeqc", "upd", "denovo"]'
+    'steps: ["alignment", "deepvariant_sample", "deepvariant_family", "annotation", "wombat", "wombat_cohort", "snvs_cohort", "wisecondorx", "extractor", "ancestry", "roh", "expansionhunter", "melt", "cnv_coverage", "cnv_panel", "svengers", "sampleqc", "genomeqc", "upd", "denovo"]'
     "ancestry_reference: \"${fixture}/refs/bundle\""
     'expansionhunter_catalog_name: "eh_stub"'
     'melt_label: "melt_stub"'
     'cnv_panel_version: "stub1"'
+    'svengers_label: "svengers_stub"'
     'sampleqc_label: "sqc_stub"'
     'genomeqc_label: "gqc_stub"'
     'upd_label: "upd_stub"'
@@ -122,6 +123,12 @@ expect_refusal cnv_bad_panel_dir "panel.json does not exist" "${v[0]}" 'steps: [
 mkdir -p "${fixture}/data/cohorts/STUB/cnv_panel/v9"
 echo '{}' > "${fixture}/data/cohorts/STUB/cnv_panel/v9/panel.json"
 expect_refusal cnv_partial_panel "exists but is incomplete" "${v[0]}" 'steps: ["cnv_panel"]' 'cnv_panel_version: "9"'
+expect_refusal svengers_bad_label "svengers_label 'sv/stub' may only hold" "${v[0]}" 'steps: ["svengers"]' \
+    'svengers_label: "sv/stub"'
+expect_refusal svengers_bin "reads the 1000 bp depth bedgraphs, and bin is '500'" "${v[0]}" 'steps: ["svengers"]' \
+    'svengers_label: "svengers_stub"' 'bin: 500'
+expect_refusal svengers_no_cache "holds no 1000 bp reference track cache" "${v[0]}" 'steps: ["svengers"]' \
+    'svengers_label: "svengers_stub"' "svengers_resources: \"${fixture}/refs\""
 expect_refusal sampleqc_bad_label "sampleqc_label 'sqc/stub' may only hold" "${v[0]}" 'steps: ["sampleqc"]' \
     'sampleqc_label: "sqc/stub"'
 expect_refusal sampleqc_no_sites "the 'sampleqc' step cannot find somalier_sites" "${v[0]}" 'steps: ["sampleqc"]' \
