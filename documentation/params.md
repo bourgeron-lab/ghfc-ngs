@@ -583,10 +583,10 @@ no gVCF still fails the run, by name. See [`params_example/SPARK.params.yml`](..
 | `annotation_gencode` | string | *no default* | Gencode basename used to annotate **WisecondorX** aberrations with genes and exons. |
 | `annotation_engine` | `vep` or `fastvep` | `vep` | What annotates the rare variants: `vep` runs VEP with `vep_config` and its LOFTEE plugin; `fastvep` runs fastVEP, then loftee for the LoF fields (below). The output has the same name, `*.rare.<vep_config_name>.vcf.gz`, so give each engine its own `vep_config_name`. |
 | `fastvep_transcript_cache` | path | *no default* | fastVEP's compiled transcript models (`fastvep cache`), from `fastvep_gff3`. |
-| `fastvep_gff3` | path | *no default* | The Ensembl GFF3 of the cache, GENCODE-basic transcripts only; loftee reads its transcript models from it. |
+| `fastvep_gff3` | path | *no default* | The Ensembl GFF3 the cache was compiled from: one of the transcript levels below (all, basic, canonical). loftee reads its transcript models from it. |
 | `fastvep_fasta` | path | *no default* | Reference FASTA with its `.fai`, for fastVEP and loftee. |
 | `fastvep_cache_dir` | dir | *no default* | VEP's cache directory (`homo_sapiens/112_GRCh38`), read for the known variants only: `Existing_variation`, `AF`, `CLIN_SIG`, `PUBMED`. |
-| `loftee_gtf` | path | *no default* | The Ensembl GTF of the same release: the `cds_start_NF`/`cds_end_NF` tags the GFF3 leaves out. |
+| `loftee_gtf` | path | *no default* | The Ensembl GTF of the GFF3's release: the `cds_start_NF`/`cds_end_NF` tags the GFF3 leaves out. |
 | `loftee_resources` | dir | *no default* | LOFTEE's data files under their usual names: `gerp_conservation_scores.homo_sapiens.GRCh38.bw`, `loftee.sql`, `human_ancestor.fa.gz` (+ `.fai`, `.gzi`). |
 | `loftee_args` | string | `""` | Extra `loftee annotate` options, e.g. `--compat` for the plugin's exact behaviour. |
 
@@ -608,9 +608,43 @@ With `annotation_engine: fastvep`, `FASTVEP_LOFTEE` replaces `VEP_ANNOTATION`: [
   without its version. The Wombat filters read none of these.
 - Wombat's MNV re-annotation (`VEP_MNV_ANNOTATION`) still runs VEP with `vep_config`.
 
-fastVEP has no `--gencode_basic`, so the GFF3 must hold only the GENCODE-basic transcripts
-(`oracle/fastvep/gff3_basic.py` in loftee); the transcript cache is compiled from it once:
-`fastvep cache --gff3 <basic.gff3.gz> --fasta <fasta> -o <cache>`.
+fastVEP has no `--gencode_basic` or `--pick`: the transcripts it reports are the ones in the GFF3.
+`/pasteur/appa/scratch/ghfc/scratch-cache/fastvep-loftee/` (mirrored in helix
+`references/scratch-cache/`) holds three transcript sets, "levels", for Ensembl 112 (the release of
+production's VEP cache, = GENCODE 46) and Ensembl 116 (the latest, = GENCODE 50), with their checksums
+and a README:
+
+| Level | `fastvep_gff3` | `fastvep_transcript_cache` | Transcripts 112 / 116 |
+|---|---|---|---|
+| all | `Homo_sapiens.GRCh38.<rel>.gff3.gz` | `Homo_sapiens.GRCh38.<rel>.all.fastvep.cache` | 254,129 / 646,577 |
+| basic | `Homo_sapiens.GRCh38.<rel>.basic.gff3.gz` | `Homo_sapiens.GRCh38.<rel>.basic.fastvep.cache` | 118,684 / 347,669 |
+| canonical | `Homo_sapiens.GRCh38.<rel>.canonical.gff3.gz` | `Homo_sapiens.GRCh38.<rel>.canonical.fastvep.cache` | 63,140 / 78,941 |
+
+`loftee_gtf` is the release's own GTF, `Homo_sapiens.GRCh38.<rel>.gtf.gz`, for every level. Give each
+level its own `vep_config_name`: the annotated files are named after it.
+
+- **basic** is what production's VEP reports (`--gencode_basic`, release 112).
+- **all** adds the transcripts outside GENCODE basic (retained intron, NMD, partial models).
+- **canonical** keeps one transcript per gene (`Ensembl_canonical`, every biotype). Its CSQ entries
+  are those of an all or basic run with `CANONICAL=YES`, in smaller files.
+- **116** carries GENCODE 50's new transcripts: on one family, basic gives 851 LoF entries in 116
+  against 217 in 112 (canonical: 74 in both). Its runs are not comparable with production's.
+- Every level takes about a minute per family (one family, 8 cores: 112 basic 56 s, 116 all 111 s).
+
+To build a level (with the image's fastVEP, `fcliquet/fastvep-loftee`):
+
+1. Its GFF3: Ensembl's file for all; for basic and canonical, the transcripts with the tag, cut by
+   `oracle/fastvep/gff3_basic.py` in loftee: `python3 gff3_basic.py --tag TAG <Ensembl GFF3> | bgzip`,
+   with TAG `basic` (Ensembl 116 renamed it `gencode_basic`) or `Ensembl_canonical`.
+2. Its cache, with VEP's contig synonyms:
+   `fastvep cache --gff3 <gff3> --fasta <fasta> --synonyms <VEP cache>/chr_synonyms.txt -o <cache>`.
+3. One `fastvep annotate --hgvs --transcript-cache <cache> ...` run on any small VCF. It adds the
+   sequences HGVS needs and writes the cache back, once.
+
+Skip step 3, or `--synonyms`, and every `FASTVEP_LOFTEE` task writes the whole cache back into the
+reference directory: `fastvep annotate` saves the cache whenever a transcript in it lacks its
+sequence, and without the synonyms the transcripts on unplaced contigs (UCSC names in the FASTA)
+never get one. Rebuild the caches whenever the image's fastVEP version changes.
 
 VEP runs in `fcliquet/ensembl-vep:release_115.0-samtools` (`containers/vep`): Ensembl's release 115
 image plus samtools. The LOFTEE plugin needs samtools for `human_ancestor_fa`, the ancestral-allele
@@ -1236,6 +1270,31 @@ max_memory: "460.GB"
 max_cpus: 95
 max_time: "240.h"
 ```
+
+### Annotation with fastVEP and loftee
+
+The annotation and Wombat steps of an existing cohort with fastVEP and loftee, at one transcript
+level (here Ensembl 112, basic; see [Annotation](#annotation) for the others):
+
+```yaml
+steps: ["annotation", "wombat"]
+
+data: "/pasteur/helix/projects/ghfc_wgs/WGS/GHFC-GRCh38/"
+scratch: "/pasteur/appa/scratch/ghfc"
+cohort_name: "MY_COHORT"
+
+annotation_engine: "fastvep"
+vep_config: "/pasteur/appa/scratch/ghfc/scratch-cache/GRCh38_112_standard.ini"  # still used by Wombat's MNV re-annotation
+vep_config_name: "fastVEP_GRCh38_112_basic"
+fastvep_gff3: "/pasteur/appa/scratch/ghfc/scratch-cache/fastvep-loftee/Homo_sapiens.GRCh38.112.basic.gff3.gz"
+fastvep_transcript_cache: "/pasteur/appa/scratch/ghfc/scratch-cache/fastvep-loftee/Homo_sapiens.GRCh38.112.basic.fastvep.cache"
+fastvep_fasta: "/pasteur/appa/scratch/ghfc/scratch-cache/fasta/GRCh38.fasta"
+fastvep_cache_dir: "/pasteur/appa/scratch/ghfc/scratch-cache/ensembl-vep-cache/homo_sapiens/112_GRCh38"
+loftee_gtf: "/pasteur/appa/scratch/ghfc/scratch-cache/fastvep-loftee/Homo_sapiens.GRCh38.112.gtf.gz"
+loftee_resources: "/pasteur/appa/scratch/ghfc/scratch-cache/loftee"
+```
+
+The gnomAD, annotation and Wombat keys are those of the full cohort example above.
 
 ### Ancestry on an existing cohort
 
