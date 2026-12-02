@@ -712,6 +712,29 @@ def validateParams() {
         }
     }
 
+    // The annotation step's engine: VEP with its LOFTEE plugin, or fastVEP then loftee (FASTVEP_LOFTEE),
+    // which reads a compiled transcript cache, the GFF3 and GTF it came from, VEP's cache directory
+    // for the known variants, and LOFTEE's data files
+    if ('annotation' in RunContext.steps) {
+        if (!(params.annotation_engine in ['vep', 'fastvep'])) {
+            recordFailedRun("invalid annotation_engine")
+            exit 1, "ERROR: annotation_engine is '${params.annotation_engine}': it must be 'vep' or 'fastvep'"
+        }
+        if (params.annotation_engine == 'fastvep') {
+            def fastvep_files = ['fastvep_gff3', 'fastvep_transcript_cache', 'fastvep_fasta', 'fastvep_cache_dir', 'loftee_gtf', 'loftee_resources']
+            def missing_fastvep_params = fastvep_files.findAll { key -> !params[key] }
+            if (missing_fastvep_params) {
+                recordFailedRun("annotation_engine fastvep is missing ${missing_fastvep_params.join(', ')}")
+                exit 1, "ERROR: annotation_engine 'fastvep' requires ${missing_fastvep_params.join(', ')} to be set"
+            }
+            def absent_fastvep_files = fastvep_files.findAll { key -> !new File(params[key].toString()).exists() }
+            if (absent_fastvep_files) {
+                recordFailedRun("annotation_engine fastvep cannot find ${absent_fastvep_files.join(', ')}")
+                exit 1, "ERROR: annotation_engine 'fastvep' cannot find ${absent_fastvep_files.collect { key -> "${key} ${params[key]}" }.join(', ')}"
+            }
+        }
+    }
+
     // The cohort's `resources:` overrides are only read by sized() in nextflow.config, task by task,
     // so a typo there would surface hours into the run, or - for a key that matches nothing - never.
     // containsKey first: reading an unset params key, even with get(), logs a warning every run.
@@ -767,7 +790,7 @@ workflow {
     Reference        : ${params.ref_name}
     Aligner          : ${params.aligner}
     Work directory   : ${workflow.workDir}
-    VEP Config Name  : ${params.vep_config_name} (${params.vep_config})
+    VEP Config Name  : ${params.vep_config_name} (${params.annotation_engine == 'fastvep' ? 'fastVEP + loftee' : params.vep_config})
     ========================================================================================
     """
     
