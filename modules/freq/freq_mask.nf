@@ -61,7 +61,7 @@ process FREQ_MASK {
   stub:
   def mask = "${barcode}.callable_gq20dp10.bed.gz"
   """
-  printf 'chr1\\t0\\t1000\\n' | bgzip -c > ${mask}
-  tabix -p bed ${mask}
+  printf 'stub\\n' > ${mask}
+  touch ${mask}.tbi
   """
 }
