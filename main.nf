@@ -3060,12 +3060,12 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             return lines.drop(1).collect { line -> [header, line.split('\t', -1) as List].transpose().collectEntries() }
         }
         if (params.genomeqc_label) {
-            read_tsv("${cohort_qc}.${params.genomeqc_label}.samples.tsv").each { row ->
+            read_tsv.call("${cohort_qc}.${params.genomeqc_label}.samples.tsv").each { row ->
                 if ((row.flags ?: '').split(',').contains('CELL_LINE')) excluded[row.sample] = 'cell_line'
             }
         }
         if (params.sampleqc_label) {
-            read_tsv("${cohort_qc}.${params.sampleqc_label}.flags.tsv").each { row ->
+            read_tsv.call("${cohort_qc}.${params.sampleqc_label}.flags.tsv").each { row ->
                 if (row.flag == 'POSSIBLE_CONTAMINATION' && row.severity == 'high') {
                     excluded[row.sample_a] = excluded[row.sample_a] ?: 'contamination'
                 } else if (row.flag in ['DUPLICATE_OR_MZ', 'MZ_TWIN_CANDIDATE'] && row.sample_b && row.sample_b != '.') {
@@ -3094,7 +3094,7 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             // Ploidy on chrX from the family's sample QC karyotype, else the pedigree sex
             def karyotypes = [:]
             if (params.sampleqc_label) {
-                read_tsv("${fam_dir}/qc/${fid}.${params.sampleqc_label}.samples.tsv").each { r -> karyotypes[r.sample] = r.karyotype }
+                read_tsv.call("${fam_dir}/qc/${fid}.${params.sampleqc_label}.samples.tsv").each { r -> karyotypes[r.sample] = r.karyotype }
             }
             def ploidy = { row ->
                 def k = (karyotypes[row[1]] ?: '').toUpperCase()
@@ -3174,7 +3174,7 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             def current_dir = new File(versions_dir, "v${versions.last()}")
             fq.previous = current_dir.path
             fq.next_version = versions.last() + 1
-            read_tsv(new File(current_dir, 'manifest.tsv').path).each { row ->
+            read_tsv.call(new File(current_dir, 'manifest.tsv').path).each { row ->
                 def entry = previous_manifest.get(row.family, [share: row.share, sha256: row.share_sha256, samples: []])
                 if (real.call(row.sample) && row.sample != '.') entry.samples << row.sample
             }
