@@ -48,7 +48,7 @@ The example files are full of `""`, and it means three different things:
 
 ## Every key, A to Z
 
-95 keys are read by the code; 20 more are in circulation and do nothing. Everything either
+97 keys are read by the code; 20 more are in circulation and do nothing. Everything either
 program can see is in this table. A key that is not here is not read by anything.
 
 📄 marks a key whose value becomes part of output filenames — see
@@ -99,6 +99,8 @@ program can see is in this table. A key that is not here is not read by anything
 | `expansionhunter_thresholds` | `expansionhunter` | [ExpansionHunter](#expansionhunter) |
 | `extractor_tsvs_list` | `extractor` | [Extractor](#extractor) |
 | `fastq_pattern` | `alignment` | [Input discovery](#input-discovery) |
+| `freq_label` 📄 | `freq` — **required** | [Cohort frequencies](#cohort-frequencies) |
+| `freq_rebuild` | `freq` | [Cohort frequencies](#cohort-frequencies) |
 | `fastvep_cache_dir` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) |
 | `fastvep_fasta` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) |
 | `fastvep_gff3` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) |
@@ -254,6 +256,7 @@ the command line. Every entry must be one of these twenty:
 | `sampleqc` | Relatedness (IBS0, IBS2, KING kinship) against the pedigree within each family and between families, sex and sex-chromosome karyotype, and Mendelian errors, as per-family and cohort tables of flags |
 | `genomeqc` | What kind of DNA and library each sample is: EBV genomes per cell (cell lines), read length and PCR (`seq_class`), the sequencing platform, runs and flowcells (from the read names), duplicates, mismatches, insert size and indels in the alignments, from each CRAM's chr20; each member's SNV and indel profile from the family BCF; per sample, per family and per cohort with flags against each `seq_class` |
 | `denovo` | Evidence on every de novo candidate of the Wombat de novo table: region masks, clusters, a pileup of every family member (parental and sibling reads, mosaic child, strand, read quality), parent of origin with Unfazed, and a per-child count against the callable genome, per family and per cohort with recurrence |
+| `freq` | Cohort allele frequencies with denominators: each sample's callable mask from its gVCF, each family's counts at its rare variants, and the cohort's accumulators (counts, a per-base AN array, a sites table), updated by what changed rather than rebuilt |
 | `upd` | Uniparental disomy segments of every member, with coordinates, type (isodisomy, heterodisomy or mixed), parent of origin and a score, from the family BCF with both parents, one, or none (isodisomy only, from the `roh` tables), per family and per cohort |
 
 ### The rule that catches people out
@@ -343,6 +346,9 @@ holds for `steps: ["ancestry", "roh"]`, since `roh` reads only what `ancestry` w
 | `ERROR: genomeqc_label and sampleqc_label are both '...'` | the two steps write to the same `qc/` directories, so their labels must differ |
 | `ERROR: the 'upd' step requires ...` | `upd` listed without `upd_label`, `upd_af_field` or `gnomad_file` |
 | `ERROR: upd_label '...' may only hold ...` | as for `expansionhunter_catalog_name` |
+| `ERROR: the 'freq' step requires ...` | `freq` listed without `freq_label` or `ref` |
+| `ERROR: freq_label '...' may only hold ...` | as for `expansionhunter_catalog_name` |
+| `ERROR: the 'freq' step cannot find the reference index ...` | the reference's `.fai` does not exist |
 | `ERROR: upd_af_field '...' is not an INFO field name` | a field name with a character other than letters, digits and `_` |
 | `ERROR: the 'upd' step cannot find gnomad_file ...` | the gnomAD file, or its `.csi` or `.tbi` index, does not exist |
 | `ERROR: ... has no INFO/<field> (upd_af_field)`, in a `UPD_FAMILY` task | `upd_af_field` names a field the gnomAD file does not have |
@@ -1061,6 +1067,61 @@ family and cohort tasks run in the sample QC image; parent of origin in `fclique
   when its BCF or Wombat table is made in the run, or is newer on disk than its tables. The
   cohort is redone when any family is, when a family is added or removed, or when the cohort's
   sampleqc flags table or genome QC samples table changes.
+
+### Cohort frequencies
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `freq_label` 📄 | string | `"freq_v1"` | Label in the share and accumulator file names: `families/.../freq/<FID>.<label>.*` and `cohorts/<cohort>/freq/<label>/`. Letters, digits, `.`, `_` and `-` only. A new label starts the accumulators from scratch. |
+| `freq_rebuild` | boolean | `false` | Build the next accumulator version from scratch rather than update the current one. |
+
+Also read: `ref` (**required**, its `.fai` gives the chromosome lengths), `sampleqc_label` and
+`genomeqc_label` (the cohort's QC tables, for who is left out, and each family's sample QC
+table, for the karyotype). The plan, measurements and limits are in
+[freq_step_plan.md](freq_step_plan.md). Every task runs in the default (swissknife) image.
+
+- **Per sample:** `samples/{S1}/{S2}/<ID>/deepvariant/<ID>.callable_gq20dp10.bed.gz` (and `.tbi`),
+  the positions whose genotype the gVCF knows with confidence: reference blocks of GQ ≥ 20 and
+  MIN_DP ≥ 10, and variant or RefCall records of GQ ≥ 20 and DP ≥ 10 with no missing allele, on
+  chr1-22 and chrX. About 6% of the gVCF's size; a few minutes per genome. Made again when it is
+  older than its gVCF.
+- **Per family:** `families/{S1}/{S2}/<FID>/freq/<FID>.<label>.{share.tsv,inputs.tsv,counts.<key>.parquet}`,
+  from the rare split `vcfs/<FID>.rare.vcf.gz`. One row per record where a counted member has
+  the ALT, or where the members' masks and genotypes disagree: `ac n_het n_hom n_hemi an_fix
+  carrier` and the same for founders (`f_*`), from genotypes of GQ ≥ 20 and DP ≥ 10. `an_fix` is
+  the alleles the masks give less those the genotypes give, so AN at the family's own records
+  agrees with its genotypes. `<key>` is the counts file's checksum, so a rebuilt family's old
+  share stays on disk for the cohort to subtract; `share.tsv` names the current one and lists
+  the counted members with their mask checksums, ploidies and founder status.
+- **Who counts.** The rare split's members with a mask, less, from the cohort's tables on disk
+  when the run is planned: `CELL_LINE` (genome QC), `POSSIBLE_CONTAMINATION` of severity high
+  (sample QC), and of a `DUPLICATE_OR_MZ` or `MZ_TWIN_CANDIDATE` pair the ID that sorts last.
+  chrX ploidy from the family's sample QC karyotype, else the pedigree sex (XY and X0: 1 outside
+  the PARs; unknown: not counted on chrX). chrY and chrM are not counted. **Founders**: counted
+  members with no counted parent; filter on the founder AF and the carrier families, since the
+  all-member AF counts a transmitted variant two or three times.
+- **Per cohort:** `cohorts/<cohort>/freq/<label>/v<N>/`, one directory per version, the current
+  one the highest with a `freq.json`:
+  - `sites.parquet`: per variant with an ALT, `chrom pos ref alt ac an af n_het n_hom n_hemi
+    n_families`, and the same for founders (`f_*`). AN is the AN array at the variant's position
+    less the families' summed `an_fix` (at the anchor base for an indel);
+  - `counts.parquet`: the shares summed, the numerator accumulator;
+  - `an/<chrom>.{all,founders}.u16.zst` and `an/index.json`: alleles called at every base of
+    chr1-22 and chrX, as zstd frames of 1 Mb of `uint16`, so a reader decompresses only the
+    megabase it needs;
+  - `manifest.tsv` (one row per counted member of each family, with the share and mask
+    checksums) and `freq.json` (label, version, families, samples, founders, sites, whether built
+    from scratch and why), written last.
+- **Updates.** A new version adds the shares and masks that are new and subtracts those that left
+  or changed, without reading the other families. From scratch with `freq_rebuild`, with no
+  current version or under a new label, and when a share or mask to subtract is gone or has
+  another checksum (a re-called gVCF). Old versions and old shares are not deleted.
+- **What reruns.** A mask when it is missing, older than its gVCF or its gVCF is called in the
+  run. A family's share when its `inputs.tsv` changes (its pedigree rows, who is counted and why,
+  ploidies and founders, the rare split's name), or when its rare split or a counted member's mask
+  is made in the run or is newer than the share. The accumulators when a share is rebuilt, a
+  family comes or goes, a share differs from the current version's manifest, or with
+  `freq_rebuild`. A family without a rare split is left out, with a warning.
 
 ### Containers and resources
 

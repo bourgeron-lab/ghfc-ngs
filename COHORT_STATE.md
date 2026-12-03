@@ -112,6 +112,7 @@ across many cohorts into one list without losing track of which is which.
     "genomeqc":           null,
     "upd":                null,
     "denovo":             null,
+    "freq":               null,
     "snvs_cohort":        { "done": 1, "total": 1, "pct": 100.0 },
     "wombat_cohort":      { "done": 1, "total": 1, "pct": 100.0 },
     "extractor":          null
@@ -235,7 +236,7 @@ rounded to two decimals.
 
 **`null` means unmeasured, not 0%.** Twelve steps can be null:
 
-- `ancestry`, `roh`, `wisecondorx`, `expansionhunter`, `melt`, `cnv_coverage`, `cnv_panel`, `svengers`, `sampleqc`, `genomeqc`, `upd` and `denovo` — when the step is not in `steps_requested`. The pipeline skips
+- `ancestry`, `roh`, `wisecondorx`, `expansionhunter`, `melt`, `cnv_coverage`, `cnv_panel`, `svengers`, `sampleqc`, `genomeqc`, `upd`, `denovo` and `freq` — when the step is not in `steps_requested`. The pipeline skips
   that whole part of the planning pass, so there is nothing to report.
 - `extractor` — always. The pipeline has no on-disk completeness check for it.
 
@@ -268,6 +269,10 @@ Other things worth knowing before you quote a number:
 - **`denovo` counts families** whose tables exist and were built from the current snapshot, out
   of the pedigree's families with a child whose two parents are in it: a family without such a
   child cannot have a de novo call. A family waiting for its Wombat table or a CRAM is not done.
+- **`freq` counts families** whose share exists and was built from the current snapshot, out of
+  the families with a rare split and a member to count. A family whose rare split or a counted
+  member's mask is remade in the run is not done. The cohort's accumulators are not counted:
+  their current version is the highest `cohorts/<cohort>/freq/<label>/v<N>/` with a `freq.json`.
 - **`completion_measured: "before"` means the numbers predate the run.** A validation failure and
   a `running` record both report the tree as it was at launch.
 
@@ -276,6 +281,7 @@ Other things worth knowing before you quote a number:
 | `alignment`, `deepvariant_sample`, `wisecondorx`, `expansionhunter`, `melt`, `cnv_coverage`, `svengers`, `sampleqc`, `genomeqc` | `pedigree.individuals` |
 | `deepvariant_family`, `annotation`, `wombat`, `ancestry`, `roh`, `upd` | `pedigree.families` |
 | `denovo` | families of `pedigree.families` with a child whose two parents are in it |
+| `freq` | families of `pedigree.families` with a rare split and a member with a gVCF who is not left out |
 | `snvs_cohort`, `wombat_cohort`, `cnv_panel` | 1 |
 
 ## Samples without a CRAM

@@ -19,6 +19,7 @@ This is a Nextflow implementation of the GHFC WGS family-based variant calling p
 - **Genetic ancestry and polygenic scores** per family and per cohort, projected onto a global reference panel
 - **Runs of homozygosity and inbreeding** (F_ROH) per individual, scored against ancestry-matched reference genomes, with genes in ROH
 - **Short tandem repeat genotyping** with ExpansionHunter per sample, merged per family and per cohort, each allele classed against published pathogenic thresholds, and REViewer pileups of the flagged genotypes
+- **Cohort allele frequencies with denominators** for rare variants: AC from the families' calls, AN from every sample's gVCF callable mask, kept as sums a new family updates without redoing the cohort
 - **Sample and family QC** with somalier: relatedness (IBS0, IBS2, KING kinship) checked against the pedigree within each family and between families, sex and sex-chromosome karyotype (XXY, X0, ...), and Mendelian errors, rerun whenever a family's pedigree changes
 - **Unit merging** for samples with multiple sequencing runs
 - **SLURM integration** with configurable resource allocation
@@ -330,7 +331,7 @@ The pipeline operates at the **family level** and automatically determines what 
 
 ### Pipeline Steps
 
-The pipeline supports seventeen main steps that must be explicitly listed in the `steps` parameter:
+The pipeline supports twenty-one main steps that must be explicitly listed in the `steps` parameter:
 
 **Available Steps:**
 
@@ -353,6 +354,7 @@ The pipeline supports seventeen main steps that must be explicitly listed in the
 - **`sampleqc`**: Sample and family QC with [somalier](https://github.com/brentp/somalier). Extracts each sample's allele counts at somalier's sites from its CRAM, checks every pair of a family against the relationship its pedigree gives them, infers every member's sex and karyotype, counts the Mendelian errors of each trio, then relates every sample of the cohort to find relatives, duplicates and swaps across families. Report-only: it flags, and blocks nothing.
 - **`genomeqc`**: What kind of DNA and library each sample is, which `sampleqc` cannot tell. From each CRAM: the EBV genomes per cell (a genome from an EBV-transformed cell line passes every relatedness and Mendelian check, but its clonal somatic mutations come out as hundreds of extra de novo calls), the mtDNA copies, and `samtools stats` of chr20 (read length, duplicates, mismatches, insert size, indels in the alignments). The read names of 1 Mb of chr20: the instruments, runs, flowcells and lanes, and so the platform (HiSeq X, NovaSeq 6000, NovaSeq X...). From each family BCF: every member's SNV and indel profile. Each sample gets a `seq_class` (read length, PCR) and a platform, and is flagged only against its class. Report-only.
 - **`upd`**: Uniparental disomy segments of every member, with coordinates, type (isodisomy, heterodisomy or mixed), parent of origin and a likelihood score with its supporting sites, from the family `norm.bcf`: an HMM of the child's genotypes given both parents (trio), or one parent and the gnomAD frequency of the missing one's allele (duo), and for a member with no parent in the BCF, the `roh` step's ROH segments (isodisomy only). Report-only.
+- **`freq`**: Cohort allele frequencies with denominators for the rare split. Each sample gets a callable mask from its gVCF, each family a share (its counts at its rare variants, and an AN correction where its genotypes and masks disagree), and the cohort a new version of its accumulators: the counts, a per-base AN array and a sites table with AC, AN, AF and carrier families, for all members and for founders. A run updates the current version by what changed. Plan and limits: `documentation/freq_step_plan.md`.
 - **`denovo`**: Evidence on every de novo candidate of the Wombat de novo table: region masks (LCR, tandem repeats, segmental duplications, satellites, low mappability, ENCODE blacklist, centromeres), clusters, a pileup of every family member's CRAM (parental and sibling reads, mosaic child, strand, read quality), parent of origin with [Unfazed](https://github.com/jbelyeu/unfazed), and a per-child count against the callable genome. Report-only: every candidate is kept, with flags.
 
 **Step Dependencies:**
@@ -375,6 +377,7 @@ The pipeline supports seventeen main steps that must be explicitly listed in the
 - `sampleqc` requires CRAM files, and treats a sample with none as `expansionhunter` does. It reads the `cnv_coverage` JSONs and the family `norm.bcf` when they exist or are made in the run, and does without them otherwise
 - `genomeqc` requires CRAM files, and treats a sample with none as `expansionhunter` does. It profiles the families whose `norm.bcf` exists or is made in the run, and does without the others
 - `upd` requires normalized family BCF files (needs `deepvariant_family` in `steps` if they are missing) and `gnomad_file`. It reads the `cnv_coverage` JSONs and the `roh` tables when they exist or are made in the run; without roh tables, a member with no parent in its family's BCF gets no isodisomy calls. Its mask is the roh panel of `ancestry_reference`, without which it warns
+- `freq` requires each family's rare split (made by `annotation`; a family without one is left out, with a warning) and the gVCFs. It reads the cohort's sample QC and genome QC tables on disk for who is left out
 - `denovo` requires normalized family BCF files (needs `deepvariant_family` in `steps` if they are missing), the Wombat table of `denovo_wombat_config` (a family whose table is due without `wombat` in `steps` waits, with a warning) and the mask bundle of `denovo_masks`. It reads the CRAMs and coverage bedgraphs, on disk or made in the run
 - The pipeline will error if required steps are not listed in parameters
 
@@ -741,6 +744,13 @@ modules/upd/scripts/upd_segments_test
 ```
 
 **Outputs:** Per family: the segments, events and members tables and the inputs snapshot. Per cohort: the same tables and the snapshot.
+
+#### Cohort frequency Workflow
+
+Allele counts with true denominators for every rare variant of the cohort (`workflows/freq.nf`; details in [documentation/params.md](documentation/params.md#cohort-frequencies), plan and measurements in [documentation/freq_step_plan.md](documentation/freq_step_plan.md)). No cohort-wide VCF is built, and a new family does not redo the cohort:
+1. **Masks** - from each gVCF, the positions whose genotype is known with confidence (GQ ≥ 20, depth ≥ 10), as a BED
+2. **Family shares** - from the rare split, the counted members' AC, heterozygotes, homozygotes and hemizygotes, all members and founders, and `an_fix`, where the family's genotypes and masks disagree. Cell lines, contaminated samples and the second of a duplicate or MZ pair are left out
+3. **Accumulators** - a new version under `cohorts/<cohort>/freq/<label>/v<N>/`: the shares summed, a `uint16` AN array per base summed over the counted members' masks, and `sites.parquet` (AC, AN, AF, carrier families). The current version is updated by the shares and masks that came, left or changed; from scratch when there is none, under a new label, with `freq_rebuild`, or when something to subtract has changed
 
 #### De novo Workflow
 
@@ -1270,6 +1280,14 @@ Paths use `${U}` as shorthand for `${upd_label}`. Missing values are `.`. Column
 - **Inputs snapshot**: `${FID}.${U}.inputs.tsv` beside them - `#` header lines, then `family_id sample father mother sex in_bcf coverage_tag` per member
 - **Cohort tables**: `${data}/cohorts/${cohort_name}/upd/${cohort_name}.${U}.{segments,events,members}.tsv` - the family tables concatenated; `events.tsv` adds `recurrent_families recurrent`
 
+### Cohort frequency Outputs
+
+Paths use `${F}` as shorthand for `${freq_label}`. Details in [documentation/params.md](documentation/params.md#cohort-frequencies).
+
+- **Callable masks**: `${data}/samples/{S1}/{S2}/${barcode}/deepvariant/${barcode}.callable_gq20dp10.bed.gz` (+ `.tbi`)
+- **Family shares**: `${data}/families/{S1}/{S2}/${FID}/freq/${FID}.${F}.counts.<key>.parquet` - `chrom pos ref alt ac n_het n_hom n_hemi an_fix carrier` and `f_*` for founders; `${FID}.${F}.share.tsv` - the current counts file and the counted members (mask checksum, chrX ploidy outside and inside the PARs, founder); `${FID}.${F}.inputs.tsv` - the snapshot
+- **Accumulators**: `${data}/cohorts/${cohort_name}/freq/${F}/v<N>/` - `sites.parquet` (`chrom pos ref alt ac an af n_het n_hom n_hemi n_families` and `f_*`), `counts.parquet`, `an/<chrom>.{all,founders}.u16.zst` with `an/index.json`, `manifest.tsv`, `freq.json`; the current version is the highest with a `freq.json`
+
 ### De novo Outputs
 
 Paths use `${D}` as shorthand for `${denovo_label}`. Missing values are `.`. Flags and thresholds are in [documentation/params.md](documentation/params.md#de-novo).
@@ -1401,6 +1419,7 @@ The pipeline uses the following containers by default:
 - **Sample QC**: `fcliquet/sampleqc:1.0.0` (somalier 0.3.5, bcftools 1.24, python3; see `containers/sampleqc/Dockerfile`)
 - **Genome QC**: `fcliquet/genomeqc:1.0.0` (samtools, bcftools and htslib 1.24, python3; see `containers/genomeqc/Dockerfile`)
 - **UPD**: `fcliquet/sampleqc:1.0.0`, for its bcftools 1.24 and python3
+- **Cohort frequencies**: the default swissknife image, for numpy, polars, pyarrow, zstandard and bcftools
 
 ### Container Profiles
 

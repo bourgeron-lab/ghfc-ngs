@@ -73,7 +73,7 @@ params() {
 
 valid_scenario=(
     'cohort_name: "STUB"'
-    'steps: ["alignment", "deepvariant_sample", "deepvariant_family", "annotation", "wombat", "wombat_cohort", "snvs_cohort", "wisecondorx", "extractor", "ancestry", "roh", "expansionhunter", "melt", "cnv_coverage", "cnv_panel", "svengers", "sampleqc", "genomeqc", "upd", "denovo"]'
+    'steps: ["alignment", "deepvariant_sample", "deepvariant_family", "annotation", "wombat", "wombat_cohort", "snvs_cohort", "wisecondorx", "extractor", "ancestry", "roh", "expansionhunter", "melt", "cnv_coverage", "cnv_panel", "svengers", "sampleqc", "genomeqc", "upd", "denovo", "freq"]'
     "ancestry_reference: \"${fixture}/refs/bundle\""
     'expansionhunter_catalog_name: "eh_stub"'
     'melt_label: "melt_stub"'
@@ -85,6 +85,7 @@ valid_scenario=(
     'denovo_label: "dnm_stub"'
     "denovo_masks: \"${fixture}/refs/denovo_masks\""
     'denovo_wombat_config: "standard"'
+    'freq_label: "freq_stub"'
     "cnv_panel_dir: \"${fixture}/refs/cnv_panel/v0\""
 )
 
@@ -146,6 +147,8 @@ expect_refusal denovo_bad_label "denovo_label 'dnm/stub' may only hold" "${v[0]}
     'denovo_label: "dnm/stub"' "denovo_masks: \"${fixture}/refs/denovo_masks\""
 expect_refusal denovo_not_a_bundle "is not a mask bundle" "${v[0]}" 'steps: ["denovo"]' \
     'denovo_label: "dnm_stub"' "denovo_masks: \"${fixture}/refs/bundle\""
+expect_refusal freq_bad_label "freq_label 'freq/stub' may only hold" "${v[0]}" 'steps: ["freq"]' \
+    'freq_label: "freq/stub"'
 expect_refusal annotation_bad_engine "annotation_engine is 'fast': it must be 'vep' or 'fastvep'" "${v[0]}" \
     'steps: ["annotation"]' 'annotation_engine: "fast"'
 expect_refusal annotation_fastvep_missing "annotation_engine 'fastvep' requires fastvep_gff3" "${v[0]}" \

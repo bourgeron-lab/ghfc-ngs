@@ -207,6 +207,18 @@ flowchart TB
         dnm_wombat --> dnm_evidence --> dnm_origin --> dnm_family --> dnm_concat --> dnm_cohort
     end
 
+    subgraph freq [**Cohort frequencies**]
+        direction TB
+        freq_mask_call["bcftools query gVCF + freq_tables mask (GQ ≥ 20, DP ≥ 10)"]
+        freq_mask["samples/**{barcode}**/deepvariant/**{barcode}**.callable_gq20dp10.bed.gz"]:::os
+        freq_family_call["freq_tables family (AC, an_fix; all members and founders)"]
+        freq_family["families/**{FID}**/freq/**{FID}**.**{label}**.{share.tsv,inputs.tsv,counts.*.parquet}"]:::of
+        freq_cohort_call["freq_tables cohort (previous version + new shares and masks − old ones)"]
+        freq_cohort["cohorts/**{cohort}**/freq/**{label}**/v**{N}**/ (sites, counts, AN arrays, manifest)"]:::oc
+        freq_mask_call --> freq_mask --> freq_family_call --> freq_family --> freq_cohort_call --> freq_cohort
+        freq_mask --> freq_cohort_call
+    end
+
     subgraph wisecondorx [**WisecondorX**]
         direction TB
         wcx_call["WisecondorX call"]
@@ -226,6 +238,9 @@ flowchart TB
     alignment ==> gqc_units_call
     glnexus_vcf ==> gqc_family_call
     gqc_cohort -.-> dnm_concat
+    dv_vcf ==> freq_mask_call
+    annotation_rare_vcf ==> freq_family_call
+    gqc_cohort -.-> freq_family_call
     cnv_sample -.-> sqc_family_relate
     glnexus_vcf -.-> sqc_family_relate
     glnexus_vcf ==> upd_family_call

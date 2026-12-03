@@ -63,7 +63,7 @@ jobs:
       # samtools makes the simulated CRAMs of modules/denovo/scripts/denovo_tables_test
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq bcftools samtools tabix
       # What modules/cnv/scripts/cnv_coverage runs with in fcliquet/cnv-coverage
-      - run: pip install "numpy>=2,<3" "pandas>=2.2,<3" "pyBigWig>=0.3.22,<0.4"
+      - run: pip install "numpy>=2,<3" "pandas>=2.2,<3" "pyBigWig>=0.3.22,<0.4" "polars>=1.17,<3" "pyarrow>=15" "zstandard>=0.22"
       - run: tests/run_script_tests.sh
 
   script-tests-py36:
