@@ -1,0 +1,253 @@
+#!/usr/bin/env bash
+
+# Self-contained check of freq_tables. Needs python3 with numpy, polars, pyarrow and zstandard
+# (PYTHON to use another interpreter), and bcftools, bgzip and tabix.
+#
+# Asserts that:
+#   - mask: a reference block counts at GQ >= 20 and MIN_DP >= 10, a variant or RefCall record at
+#     GQ >= 20 and DP >= 10 over its REF's span and with no missing allele; touching blocks merge;
+#     chrY is left out;
+#   - family: on a trio (XY father, XX mother, XY son) and its rare split, AC, heterozygotes,
+#     homozygotes and hemizygotes (chrX outside the PARs for XY; inside PAR1 diploid), a no-call
+#     or a GQ under 20 is not called, an_fix is the masks' alleles less the called ones, the
+#     founder columns count the parents only, and a member of unknown sex is not counted on chrX;
+#   - cohort: AN at every variant equals a brute-force count (the masks of the families without a
+#     record, the called genotypes of the family with one), af and n_families; then four updates
+#     (a family added, a family rebuilt with a member left out, a family removed, nothing changed)
+#     each give the same counts, sites and AN arrays as a build from scratch; a mask changed under
+#     a member to subtract makes it a build from scratch; lookup reads one frame.
+
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+script="${here}/freq_tables"
+python=${PYTHON:-python3}
+if ! "${python}" -c 'import numpy, polars, pyarrow, zstandard' 2> /dev/null; then
+    echo "freq_tables_test: ${python} needs numpy, polars, pyarrow and zstandard (pip install numpy polars pyarrow zstandard)" >&2
+    exit 1
+fi
+for tool in bcftools bgzip tabix; do
+    command -v "${tool}" > /dev/null || { echo "freq_tables_test: ${tool} not on PATH" >&2; exit 1; }
+done
+work=$(mktemp -d)
+trap 'rm -rf "${work}"' EXIT
+cd "${work}"
+
+"${python}" - "${script}" "${python}" <<'EOF'
+import json, os, shutil, subprocess, sys
+import importlib.machinery, importlib.util
+import numpy as np
+import polars as pl
+
+script, python = sys.argv[1], sys.argv[2]
+loader = importlib.machinery.SourceFileLoader("freq_tables", script)
+ft = importlib.util.module_from_spec(importlib.util.spec_from_loader("freq_tables", loader))
+loader.exec_module(ft)
+failures = []
+
+
+def check(what, got, want):
+    if got != want:
+        failures.append(f"{what}: got {got!r}, want {want!r}")
+
+
+def run(*args, stdin=None):
+    return subprocess.run([python, script, *args], check=True, capture_output=True, text=True, input=stdin)
+
+
+# --- mask ----------------------------------------------------------------------------------------
+lines = [
+    "chr1\t1\t10\t<*>\t0/0\t30\t.\t12",       # block, callable
+    "chr1\t11\t20\t<*>\t0/0\t30\t.\t12",      # touches the first: merged
+    "chr1\t21\t30\t<*>\t0/0\t10\t.\t12",      # GQ 10: no
+    "chr1\t31\t40\t<*>\t0/0\t30\t.\t5",       # MIN_DP 5: no
+    "chr1\t41\t43\tT\t0/1\t40\t25\t.",         # variant over its REF span (41-43)
+    "chr1\t44\t44\tC\t./.\t40\t25\t.",         # missing allele: no
+    "chr1\t45\t45\tC\t0/0\t25\t11\t.",         # RefCall, callable
+    "chr1\t46\t46\tC\t0/1\t40\t8\t.",          # DP 8: no
+    "chrY\t1\t100\t<*>\t0/0\t50\t.\t20",      # chrY left out
+]
+res = run("mask", stdin="\n".join(lines) + "\n")
+check("mask intervals", res.stdout, "chr1\t0\t20\nchr1\t40\t43\nchr1\t44\t45\n")
+check("mask stats", res.stderr.strip(), "records=9 intervals=3 callable_bp=24")
+
+# --- fixtures --------------------------------------------------------------------------------------
+lengths = {f"chr{i}": 5000 for i in range(1, 23)}
+lengths["chrX"] = 3_000_000                 # PAR1 (10,001-2,781,479) and some non-PAR chrX
+with open("ref.fai", "w") as fh:
+    for c, n in lengths.items():
+        fh.write(f"{c}\t{n}\t0\t60\t61\n")
+
+
+def write_mask(name, intervals):
+    path = f"{name}.callable_gq20dp10.bed.gz"
+    with open(name + ".bed", "w") as fh:
+        for c, s, e in intervals:
+            fh.write(f"{c}\t{s}\t{e}\n")
+    subprocess.run(f"bgzip -c {name}.bed > {path} && tabix -p bed {path}", shell=True, check=True)
+    return path
+
+
+# Masks: everyone callable on chr1:0-4000 and chr2:0-5000, except the gaps below; chrX 0-3,000,000
+base = [("chr1", 0, 4000), ("chr2", 0, 5000), ("chrX", 0, 3_000_000)]
+masks = {
+    "F1": write_mask("F1", base),
+    "M1": write_mask("M1", [("chr1", 0, 150), ("chr1", 160, 4000), ("chr2", 0, 5000), ("chrX", 0, 3_000_000)]),
+    "C1": write_mask("C1", base),
+    "S1": write_mask("S1", [("chr1", 0, 1000), ("chr2", 0, 5000), ("chrX", 0, 3_000_000)]),
+    "U1": write_mask("U1", base),
+}
+
+
+def write_vcf(name, samples, records):
+    header = ["##fileformat=VCFv4.2", '##FORMAT=<ID=GT,Number=1,Type=String,Description="g">',
+              '##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="q">', '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="d">']
+    header += [f"##contig=<ID={c},length={n}>" for c, n in lengths.items()]
+    header.append("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join(samples))
+    with open(name + ".vcf", "w") as fh:
+        fh.write("\n".join(header) + "\n")
+        for c, p, ref, alt, gts in records:
+            fh.write(f"{c}\t{p}\t.\t{ref}\t{alt}\t.\tPASS\t.\tGT:GQ:DP\t" + "\t".join(gts) + "\n")
+    subprocess.run(f"bgzip -c {name}.vcf > {name}.rare.vcf.gz && tabix -p vcf {name}.rare.vcf.gz", shell=True, check=True)
+    return f"{name}.rare.vcf.gz"
+
+
+famA = write_vcf("FAMA", ["F1", "M1", "C1"], [
+    ("chr1", 100, "A", "G", ["0/1:40:30", "0/0:40:30", "0/1:40:30"]),     # transmitted het
+    ("chr1", 155, "C", "T", ["0/0:40:30", "0/0:40:30", "0/1:40:30"]),     # M1 called outside her mask
+    ("chr1", 200, "G", "A", ["0/1:40:30", "0/0:40:30", "./.:0:0"]),       # C1 no-call inside his mask
+    ("chr1", 300, "T", "C", ["0/1:10:30", "0/0:40:30", "0/0:40:30"]),     # F1 GQ 10: not called
+    ("chr2", 50, "A", "AT", ["1/1:40:30", "0/1:40:30", "1/1:40:30"]),
+    ("chrX", 50000, "A", "G", ["0/1:40:30", "0/0:40:30", "0/1:40:30"]),   # PAR1: diploid for XY
+    ("chrX", 2900000, "C", "T", ["1/1:40:30", "0/1:40:30", "1/1:40:30"]), # non-PAR: hemizygous XY
+])
+famB = write_vcf("FAMB", ["S1", "U1"], [
+    ("chr1", 100, "A", "G", ["0/1:40:30", "0/0:40:30"]),                   # the same variant again
+    ("chr1", 500, "G", "T", ["1/1:40:30", "0/1:40:30"]),
+    ("chrX", 2900000, "C", "T", ["0/0:40:30", "1/1:40:30"]),               # U1 of unknown sex: not counted
+])
+
+
+def members(rows, path):
+    with open(path, "w") as fh:
+        fh.write("sample\tmask\tpx\tppar\tfounder\n")
+        for s, px, ppar, founder in rows:
+            fh.write(f"{s}\t{masks[s]}\t{px}\t{ppar}\t{founder}\n")
+    return path
+
+
+os.makedirs("shares", exist_ok=True)
+
+
+def family(fid, vcf, rows):
+    run("family", "--vcf", vcf, "--members", members(rows, f"{fid}.members.tsv"), "--out-prefix", f"shares/{fid}.L")
+    return f"shares/{fid}.L.share.tsv"
+
+
+trio = [("F1", 1, 2, 1), ("M1", 2, 2, 1), ("C1", 1, 2, 0)]
+shareA = family("FAMA", famA, trio)
+share = pl.read_parquet(next(f"shares/{n}" for n in os.listdir("shares") if n.startswith("FAMA.L.counts.")))
+row = {(r["chrom"], r["pos"]): r for r in share.iter_rows(named=True)}
+check("transmitted het", (row["chr1", 100]["ac"], row["chr1", 100]["n_het"], row["chr1", 100]["f_ac"], row["chr1", 100]["an_fix"]),
+      (2, 2, 1, 0))
+check("called outside a mask: an_fix -2", row["chr1", 155]["an_fix"], -2)
+check("a no-call inside a mask: an_fix +2", (row["chr1", 200]["ac"], row["chr1", 200]["an_fix"]), (1, 2))
+check("GQ 10 not called", (row["chr1", 300]["ac"], row["chr1", 300]["an_fix"], row["chr1", 300]["f_an_fix"]), (0, 2, 2))
+check("homozygotes", (row["chr2", 50]["ac"], row["chr2", 50]["n_hom"], row["chr2", 50]["f_n_hom"]), (5, 2, 1))
+check("PAR1 diploid for XY", (row["chrX", 50000]["ac"], row["chrX", 50000]["n_het"], row["chrX", 50000]["n_hemi"]), (2, 2, 0))
+check("non-PAR hemizygous for XY", (row["chrX", 2900000]["ac"], row["chrX", 2900000]["n_hemi"], row["chrX", 2900000]["n_het"]),
+      (3, 2, 1))
+check("carrier", row["chr1", 100]["carrier"], 1)
+with open(shareA) as fh:
+    head = fh.readline().split("\t")
+check("share.tsv names its counts file", head[1].startswith("FAMA.L.counts.") and head[1].endswith(".parquet"), True)
+
+pair = [("S1", 1, 2, 1), ("U1", 0, 0, 1)]
+shareB = family("FAMB", famB, pair)
+
+
+# --- cohort ----------------------------------------------------------------------------------------
+def cohort(out, shares, previous=None, version=1, rebuild=False):
+    args = ["cohort", "--label", "L", "--cohort", "C", "--version", str(version), "--shares", *shares,
+            "--share-dirs", "shares", "--mask-dirs", ".", "--fai", "ref.fai", "--out", out]
+    if previous:
+        args += ["--previous", previous]
+    if rebuild:
+        args.append("--rebuild")
+    return run(*args)
+
+
+def sites(d):
+    return {(r["chrom"], r["pos"], r["ref"], r["alt"]): r for r in pl.read_parquet(f"{d}/sites.parquet").iter_rows(named=True)}
+
+
+def same_version(a, b, what):
+    ca = pl.read_parquet(f"{a}/counts.parquet").sort(["chrom", "pos", "ref", "alt"])
+    cb = pl.read_parquet(f"{b}/counts.parquet").sort(["chrom", "pos", "ref", "alt"])
+    check(f"{what}: counts as from scratch", ca.equals(cb), True)
+    check(f"{what}: sites as from scratch", sites(a) == sites(b), True)
+    same = True
+    # The whole arrays, read with the script's own reader
+    ia, ib = json.load(open(f"{a}/an/index.json")), json.load(open(f"{b}/an/index.json"))
+    for c, n in lengths.items():
+        for value in ("all", "founders"):
+            xa = ft.read_array(f"{a}/an/{c}.{value}.u16.zst", ia[c][value], n)
+            xb = ft.read_array(f"{b}/an/{c}.{value}.u16.zst", ib[c][value], n)
+            same = same and bool(np.array_equal(xa, xb))
+    check(f"{what}: AN arrays as from scratch", same, True)
+
+
+cohort("v1", [shareA])
+s1 = sites("v1")
+# Brute force at chr1:100: FAMA's three called genotypes (2 + 2 + 2)
+check("AN where the family has the record", (s1["chr1", 100, "A", "G"]["an"], s1["chr1", 100, "A", "G"]["ac"]), (6, 2))
+check("af", s1["chr1", 100, "A", "G"]["af"], 2 / 6)
+check("founder AN and AC", (s1["chr1", 100, "A", "G"]["f_an"], s1["chr1", 100, "A", "G"]["f_ac"]), (4, 1))
+check("AN after a no-call", s1["chr1", 200, "G", "A"]["an"], 4)
+check("AN with a genotype called outside its mask", s1["chr1", 155, "C", "T"]["an"], 6)
+check("AN at non-PAR chrX: 1 + 2 + 1", s1["chrX", 2900000, "C", "T"]["an"], 4)
+check("no site without an ALT", ("chr1", 300, "T", "C") in s1, False)
+
+cohort("v2", [shareA, shareB], previous="v1", version=2)
+s2 = sites("v2")
+# chr1:100 now: FAMA 6, FAMB S1 2 + U1 2 = 10; AC 2 + 1
+check("AN summed over families", (s2["chr1", 100, "A", "G"]["an"], s2["chr1", 100, "A", "G"]["ac"],
+                                  s2["chr1", 100, "A", "G"]["n_families"]), (10, 3, 2))
+# chr1:500: FAMB's 4 alleles, and FAMA's masks there (F1 2, M1 2, C1 2) = 10
+check("AN from another family's masks", s2["chr1", 500, "G", "T"]["an"], 10)
+# chr1:155 (FAMA's record): FAMA's called 6, S1 (mask 0-1000) 2, U1 2 = 10
+check("an_fix keeps a family's own genotypes", s2["chr1", 155, "C", "T"]["an"], 10)
+# chrX non-PAR: FAMA 4, S1 1 (XY), U1 unknown sex: 0
+check("a member of unknown sex is not counted on chrX", s2["chrX", 2900000, "C", "T"]["an"], 5)
+cohort("v2s", [shareA, shareB], version=2)
+same_version("v2", "v2s", "a family added")
+check("v2 incremental", json.load(open("v2/freq.json"))["from_scratch"], False)
+
+# FAMA rebuilt without C1 (as if he were a cell line)
+shareA2 = family("FAMA", famA, trio[:2])
+cohort("v3", [shareA2, shareB], previous="v2", version=3)
+cohort("v3s", [shareA2, shareB], version=3)
+same_version("v3", "v3s", "a family rebuilt")
+check("the old share is still on disk", len([n for n in os.listdir("shares") if n.startswith("FAMA.L.counts.")]), 2)
+
+cohort("v4", [shareA2], previous="v3", version=4)
+cohort("v4s", [shareA2], version=4)
+same_version("v4", "v4s", "a family removed")
+
+cohort("v5", [shareA2], previous="v4", version=5)
+same_version("v5", "v4s", "nothing changed")
+
+# A mask changed under a member to subtract: from scratch
+write_mask("M1", [("chr1", 0, 4000), ("chr2", 0, 5000), ("chrX", 0, 3_000_000)])
+res = cohort("v6", [shareB], previous="v5", version=6)
+info = json.load(open("v6/freq.json"))
+check("a changed mask to subtract rebuilds from scratch", (info["from_scratch"], "mask of M1" in (info["why_from_scratch"] or "")), (True, True))
+
+lk = run("lookup", "--version-dir", "v2", "--chrom", "chr1", "100", "1500").stdout.split("\n")
+check("lookup", lk[:2], ["100\t10\t8", "1500\t8\t6"])
+
+if failures:
+    print("\n".join(failures))
+    sys.exit(1)
+print("freq_tables: all checks passed")
+EOF

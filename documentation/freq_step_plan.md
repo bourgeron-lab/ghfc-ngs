@@ -1,0 +1,187 @@
+# Plan: a `freq` step, cohort allele frequencies with denominators
+
+Status: **plan agreed; increment 1 implemented on branch `freq-step`**. Written 2026-12-03 against
+`main` at `36855a8` (#86). The choices of section 8 were made by the user on 2026-12-03.
+
+## Summary
+
+For every rare variant of a cohort, the step counts how many alleles carry it (AC) and how many
+alleles were called with confidence at that position (AN), so the internal allele frequency has a
+true denominator. Joint calling is per family, so a rare site called in one family is unknown, not
+reference, in every other family; `snvs_cohort` turns missing into reference (`--missing-to-ref`).
+This step reads the reference evidence from each sample's gVCF instead.
+
+Two constraints shape it:
+
+- **No cohort-wide VCF.** It would be huge and almost empty.
+- **Adding a family must not redo the cohort.** The cost of an update follows the size of the
+  change, not the size of the cohort.
+
+AC and AN are sums over samples, so the step keeps sums. Each family has a **share**, computed
+once per family build. The cohort keeps **accumulators**, the sum of its families' shares, which a
+run updates by adding the new shares and subtracting the old ones. Nothing ever builds the
+sample × variant matrix.
+
+## 1. Measured on real data (one cohort of 46 genomes, 2026-12-02)
+
+- **Callable masks** (GQ ≥ 20, depth ≥ 10, from the gVCF): 2.79-2.83 Gb callable per genome, but in
+  3.7-17.5 M pieces (median 11.4 M): a small gap every 250 bp. 22-98 MB as bgzipped BED (about
+  6% of the gVCF); 101-458 s to build on one core.
+- **The summed AN track does not stay sparse.** The points where the sum of k masks changes value
+  grow from 24 M (k = 1) to 349 M (k = 46), still 4.6 M per added genome. Long before 2,700
+  genomes there is a change at almost every base, so a run-length AN track would be larger than a
+  plain per-base array. **The AN accumulator is a dense `uint16` array per base**: 6.2 GB raw per
+  value whatever the cohort size, 0.31 GB compressed at 46 genomes.
+- **Adding a mask** to the array: 0.5 s to read it, the rest numpy (19.5 s per mask with a naive
+  cumulative sum per mask; one cumulative sum per chromosome for all the masks of a run brings
+  it down to the reading). Looking up AN at 500,000 positions: 0.04 s.
+- **Rare variants per family** (3-6 members): 0.42-0.52 M sites in the rare split, out of
+  6.7-6.9 M in `norm.bcf`.
+
+**Increment 1 on the same cohort** (10 families, 46 genomes, 2026-12-03, on Maestro in the
+swissknife image):
+
+- `freq_tables mask`: 50-186 s per genome (median 112 s), under 0.1 GB of memory; 2.7 GB of masks
+  in all.
+- `freq_tables family`: 18 s for the 10 families, 12 at a time, 0.65 GB of memory for 5 members;
+  0.18-0.20 M rows and about 1 MB per share.
+- `freq_tables cohort`:
+
+  | Version | What | Time | Peak memory | Size |
+  |---|---|---|---|---|
+  | v1 | from scratch, 10 families | 209 s | 7.5 GB | 554 MB |
+  | v2 | v1 less one family (3 masks) | 51 s | 8.7 GB | 514 MB |
+  | v2s | v2 from scratch | 191 s | 7.5 GB | 514 MB |
+  | v3 | v2 plus the family again | 51 s | 8.7 GB | 554 MB |
+
+  v2 and v2s, and v3 and v1, have the same counts (1.43 M and 1.56 M rows), sites (1.35 M and
+  1.47 M) and AN arrays. An update costs about 40 s of reading and writing the arrays, plus the
+  masks that come or go. Most of the peak is one chromosome's arrays, the same at any cohort size;
+  the counts grow with the cohort.
+
+## 2. Files
+
+`S/` = `samples/{S1}/{S2}/<ID>/`, `F/` = `families/{S1}/{S2}/<FID>/`, `C/` = `cohorts/<cohort>/`,
+`L` = `freq_label`.
+
+| File | Written by | What |
+|---|---|---|
+| `S/deepvariant/<ID>.callable_gq20dp10.bed.gz` (+ `.tbi`) | `FREQ_MASK` | the sample's callable mask: reference blocks of GQ ≥ 20 and MIN_DP ≥ 10, and variant records (RefCall included) of GQ ≥ 20 and DP ≥ 10, merged, 0-based |
+| `F/freq/<FID>.L.counts.<key>.parquet` | `FREQ_FAMILY` | the family's numerator share (columns below); `<key>` is the first 16 hex digits of its SHA-256, so an old share stays on disk when the family is rebuilt and can be subtracted |
+| `F/freq/<FID>.L.share.tsv` | `FREQ_FAMILY` | the share's file name and checksum, and one row per counted member: mask file, mask checksum, chrX ploidy outside and inside the PARs, founder |
+| `F/freq/<FID>.L.inputs.tsv` | `FREQ_FAMILY` | the inputs snapshot (the rerun rule of every family step) |
+| `C/freq/L/v<N>/` | `FREQ_COHORT` | one version of the accumulators (below); a run writes `v<N+1>`, never changes `v<N>` |
+
+**Share columns**, one row per record of the family's rare split (`F/vcfs/<FID>.rare.vcf.gz`) where
+a counted member carries the ALT, or where the family's genotypes and masks disagree:
+`chrom pos ref alt ac n_het n_hom n_hemi an_fix carrier`, and the same counted on founders only
+(`f_ac f_n_het f_n_hom f_n_hemi f_an_fix f_carrier`).
+
+- A member's genotype counts when it is called with GQ ≥ 20 and DP ≥ 10.
+- `an_fix` = the alleles the members' masks give at the position, less the alleles the family's
+  genotypes give there. The AN array counts the masks; subtracting `an_fix` makes AN at the
+  family's own records agree with its genotypes (a no-call or a low-GQ genotype inside the mask,
+  or a confident GLnexus genotype outside it).
+- `carrier` is 1 when the family has an ALT allele there, for `n_families`.
+
+**A version `C/freq/L/v<N>/`**:
+
+| File | What |
+|---|---|
+| `counts.parquet` | the numerator accumulator: the shares' columns summed by `chrom pos ref alt` |
+| `an/<chrom>.all.u16.zst`, `an/<chrom>.founders.u16.zst`, `an/index.json` | the AN accumulator: alleles called per base, chr1-22 and chrX, as zstd frames of 1 Mb of `uint16` each, so a reader decompresses only the megabase it needs; `index.json` gives each frame's offset |
+| `sites.parquet` | what readers join: per variant with an ALT anywhere, `ac an af n_het n_hom n_hemi n_families` and the same for founders. AN is the array at the variant's position less the summed `an_fix` |
+| `manifest.tsv` | one row per counted member of every family in the accumulator: family, share file and checksum, member, mask file and checksum, ploidies, founder |
+| `freq.json` | label, version, date, families and samples counted, the thresholds, whether the version was built from scratch; written last, so a version without it is incomplete |
+
+The current version is the highest `v<N>` with a `freq.json`.
+
+## 3. Who counts
+
+- **The members of the rare split** with a callable mask.
+- **Left out**, read from the cohort's tables on disk when the run is planned (a flag written in
+  this run counts in the next one), each with its reason in the family's snapshot:
+  - `CELL_LINE` in the genome QC samples table (`genomeqc_label`);
+  - `POSSIBLE_CONTAMINATION` of severity high in the sample QC flags table (`sampleqc_label`);
+  - of a pair flagged `DUPLICATE_OR_MZ` or `MZ_TWIN_CANDIDATE`, the sample whose ID sorts last, so
+    a person or a pair of MZ twins counts once, in a family or across families.
+- **Ploidy on chrX** from the karyotype in the family's sample QC table (`sampleqc_label`), else
+  the pedigree sex, else unknown. XX: 2. XY: 1 outside the PARs, 2 in them. X0: 1. Unknown: the
+  member is counted on the autosomes only. chrY and chrM are not counted in increment 1.
+- **Founders**: counted members with no counted parent in the family. Family-based cohorts are
+  full of relatives, so the founder AF and the number of carrier families are the ones to filter
+  on; the all-member AF counts a transmitted variant two or three times.
+
+## 4. Processes
+
+All three in the swissknife image (numpy, polars, pyarrow, zstandard, bcftools 1.25), with one
+script, `modules/freq/scripts/freq_tables` (subcommands `mask`, `family`, `cohort`, `lookup`).
+
+- **`FREQ_MASK`**, per sample: `bcftools query` of the gVCF into `freq_tables mask`, `bgzip`,
+  `tabix`. 1 CPU, about 2 min.
+- **`FREQ_FAMILY`**, per family: `bcftools query` of the rare split for the counted members, and
+  each member's mask on the record's chromosome (`tabix`), into `freq_tables family`. 1 CPU,
+  under a minute.
+- **`FREQ_COHORT`**, per run: `freq_tables cohort` reads the previous version, the current shares,
+  the shares to subtract and the masks of the members that come and go, and writes the next
+  version.
+  - Counts: the previous accumulator, plus the new shares, less the old ones, summed by key.
+  - AN, one chromosome at a time: every mask that comes or goes is added to a difference array
+    (+ploidy at its interval starts, −ploidy at its ends), one cumulative sum per chromosome is
+    added to the previous array. A member whose mask, ploidies and founder status are the same
+    in the old and new share is neither subtracted nor added.
+  - **From scratch** when there is no previous version, with `freq_rebuild: true`, or when a mask
+    or share to subtract is gone or has changed (a re-called gVCF). Then every current mask is
+    added to zero.
+  - 1 CPU; 16 GB, 8 GB more on each retry: one chromosome of int32 arrays at a time, the
+    previous and the new, peaked at 8.7 GB at 46 genomes.
+
+## 5. What reruns (the planner)
+
+- **A mask** when it is missing, older than its gVCF, or the gVCF is made in this run.
+- **A family's share** when its snapshot changes (its pedigree rows, each member's ploidy,
+  founder status, inclusion and the reason, the rare split's file name), when its rare split is
+  made in this run or is newer than the share, or when a counted member's mask is made in this
+  run or is newer than the share.
+- **The cohort's accumulators** when a share is rebuilt, when the set of families or their shares
+  differ from the current version's manifest, when there is no current version, or with
+  `freq_rebuild: true`.
+
+## 6. Reading (increment 2 for the consumers)
+
+- `sites.parquet` joins on `chrom pos ref alt` (Polars) for genetics-viz, pywombat and the cohort
+  Wombat table. Family files never get the frequencies: every new family would change every other
+  family's files.
+- AN at a position nobody carries, and the callable share of a gene: the array, one 1 Mb frame
+  (`freq_tables lookup`).
+- A reader shows a family's numbers **outside the family** by subtracting its own share, which is
+  on disk.
+
+## 7. Limits of increment 1
+
+- AN of an indel is read at its anchor base, not as the minimum over the deleted span.
+- Exact-key matching on `chrom pos ref alt`: a complex variant written differently by two
+  families' GLnexus calls is counted as two variants.
+- chrY and chrM are not counted.
+- Old shares are never deleted: the families tree is shared by the cohorts of a data directory,
+  and another cohort's accumulator may still need one. About a few MB each.
+- Exclusions are read from the tables on disk when the run is planned.
+- One accumulator per cohort, no strata.
+
+## 8. Decisions (user, 2026-12-03)
+
+1. The numerator holds the **rare split** only (`F/vcfs/<FID>.rare.vcf.gz`).
+2. **One accumulator per cohort first** (`C/freq/`). A pooled accumulator over a list of research
+   cohorts comes later; cohorts outside the research pool stay out of it.
+3. **No strata in increment 1**: all counted members and founders. Ancestry region and platform
+   come in increment 2.
+4. This plan and increment 1 in **one PR**.
+
+## 9. Increments
+
+1. **Now**: masks, family shares, per-cohort accumulators with incremental update, `lookup`.
+2. Strata (ancestry region from `ancestry`, platform from `genomeqc`, small groups pooled), the
+   readers (genetics-viz, pywombat, the cohort Wombat table), a sites-only BCF for `bcftools
+   annotate` and tabix lookups.
+3. A pooled accumulator over a list of cohorts; frozen snapshots under a dated label; AN of indels
+   over their span; chrY.

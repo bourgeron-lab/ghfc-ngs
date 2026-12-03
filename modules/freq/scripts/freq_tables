@@ -1,0 +1,652 @@
+#!/usr/bin/env python3
+
+"""Cohort allele frequencies with denominators: AC, and AN from each sample's callable mask.
+
+Four subcommands, for the processes of the freq step (documentation/freq_step_plan.md). Python
+3.10 or newer with numpy, polars, pyarrow and zstandard; bcftools and tabix on the PATH.
+
+mask
+    One sample's callable mask, from `bcftools query -f MASK_FORMAT` of its gVCF on stdin, as a
+    0-based BED on stdout (bgzip and tabix it): the positions whose genotype is known with
+    confidence. A reference block (ALT <*>) counts when its GQ >= MIN_GQ and its MIN_DP >=
+    MIN_DP; any other record (a variant or a RefCall) when its GT has no missing allele, its GQ
+    >= MIN_GQ and its DP >= MIN_DP, over its REF's span. Overlapping and touching intervals are
+    merged. Only chr1-22 and chrX. Prints records, intervals and callable bases to stderr.
+
+family
+    One family's share, from its rare split (--vcf) and its counted members (--members, a TSV of
+    sample, mask, ploidy on chrX outside the PARs, inside them, founder 1/0). Writes
+    <prefix>.counts.<key>.parquet, <key> the first 16 hex digits of its SHA-256, and
+    <prefix>.share.tsv. One row per record where a counted member has the ALT, or where the
+    members' masks and genotypes disagree:
+    - ac, n_het, n_hom, n_hemi: the counted members' ALT alleles, heterozygotes, homozygotes and
+      hemizygotes (ploidy 1: chrX outside the PARs for XY and X0), from genotypes of GQ >= MIN_GQ
+      and DP >= MIN_DP; any other genotype is not called;
+    - an_fix: the alleles the members' masks give at the position, less those of the called
+      genotypes. AN at the record is the cohort's AN array there, less the summed an_fix, so it
+      agrees with the family's own genotypes;
+    - carrier: 1 when ac > 0, for n_families;
+    - f_*: the same, on founders only.
+    A member whose ploidy at the position is 0 (chrX of a member of unknown sex) is not counted.
+
+cohort
+    The next version of a cohort's accumulators, from the current one (--previous, or none),
+    the families' current shares (--shares: share.tsv files, their counts files beside them or in
+    --share-dir) and the masks (--masks). Writes --out (a directory):
+    - counts.parquet: the shares' columns summed by chrom, pos, ref, alt, with n_rows, the shares
+      holding the key;
+    - an/<chrom>.all.u16.zst, an/<chrom>.founders.u16.zst and an/index.json: alleles called per
+      base, as zstd frames of FRAME bases of uint16;
+    - sites.parquet: per variant with ac > 0, ac, an, af, n_het, n_hom, n_hemi, n_families, and
+      the same for founders (an at the variant's position less the summed an_fix; af null when
+      an <= 0);
+    - manifest.tsv: one row per counted member of each family, with its share and mask checksums;
+    - freq.json, last.
+    Incremental when the previous version's label matches: shares that left or changed are
+    subtracted and new ones added; a member's mask is subtracted and added only when its mask,
+    ploidies or founder status changed. From scratch with --rebuild, with no previous version,
+    or when a share or mask to subtract is missing or has another checksum.
+
+lookup
+    AN at positions, from a version directory: one chrom and positions (1-based) on the command
+    line, one line per position on stdout (pos, an all, an founders).
+"""
+
+import argparse
+import datetime
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+
+import numpy as np
+import polars as pl
+import zstandard
+
+MIN_GQ = 20
+MIN_DP = 10
+MASK_NAME = "callable_gq20dp10"
+MASK_FORMAT = r"%CHROM\t%POS\t%END\t%ALT\t[%GT]\t[%GQ]\t[%DP]\t[%MIN_DP]\n"
+CHROMS = [f"chr{i}" for i in range(1, 23)] + ["chrX"]
+# GRCh38 pseudo-autosomal regions on chrX, 0-based half-open
+PARS = [(10000, 2781479), (155701382, 156030895)]
+# AN array frames, in bases
+FRAME = 1_000_000
+ZSTD_LEVEL = 3
+COUNT_COLUMNS = ["ac", "n_het", "n_hom", "n_hemi", "an_fix", "carrier"]
+SHARE_COLUMNS = COUNT_COLUMNS + [f"f_{c}" for c in COUNT_COLUMNS]
+KEYS = ["chrom", "pos", "ref", "alt"]
+VERSION = 1
+
+
+def die(msg):
+    print(f"freq_tables: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def as_int(text):
+    try:
+        return int(text)
+    except (TypeError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------------------------------------
+# mask
+# ---------------------------------------------------------------------------------------------
+
+def callable_record(alt, gt, gq, dp, min_dp):
+    """Whether one gVCF record's genotype is known with confidence."""
+    if as_int(gq) is None or int(gq) < MIN_GQ:
+        return False
+    if alt == "<*>":
+        depth = as_int(min_dp)
+        return depth is not None and depth >= MIN_DP
+    if "." in gt or not gt:
+        return False
+    depth = as_int(dp)
+    return depth is not None and depth >= MIN_DP
+
+
+def cmd_mask(args):
+    chroms = set(CHROMS)
+    records = intervals = callable_bp = 0
+    out = sys.stdout
+    cur_chrom, cur_start, cur_end = None, None, None
+
+    def flush():
+        nonlocal intervals, callable_bp
+        if cur_chrom is not None:
+            out.write(f"{cur_chrom}\t{cur_start}\t{cur_end}\n")
+            intervals += 1
+            callable_bp += cur_end - cur_start
+
+    for line in sys.stdin:
+        f = line.rstrip("\n").split("\t")
+        if len(f) < 8:
+            continue
+        records += 1
+        chrom = f[0]
+        if chrom not in chroms or not callable_record(f[3], f[4], f[5], f[6], f[7]):
+            continue
+        start, end = int(f[1]) - 1, int(f[2])
+        if chrom == cur_chrom and start <= cur_end:
+            cur_end = max(cur_end, end)
+            continue
+        flush()
+        cur_chrom, cur_start, cur_end = chrom, start, end
+    flush()
+    print(f"records={records} intervals={intervals} callable_bp={callable_bp}", file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------------------------
+# Masks on one chromosome
+# ---------------------------------------------------------------------------------------------
+
+def mask_intervals(path, chrom):
+    """Starts and ends (0-based, int64) of a bgzipped, tabix-indexed mask on one chromosome."""
+    res = subprocess.run(["tabix", path, chrom], check=True, capture_output=True)
+    if not res.stdout:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+    df = pl.read_csv(io.BytesIO(res.stdout), separator="\t", has_header=False,
+                     new_columns=["c", "s", "e"], schema_overrides={"c": pl.Utf8, "s": pl.Int64, "e": pl.Int64})
+    return df["s"].to_numpy(), df["e"].to_numpy()
+
+
+def covered(starts, ends, positions0):
+    """Whether each 0-based position lies in one of the sorted, disjoint intervals."""
+    if len(starts) == 0:
+        return np.zeros(len(positions0), dtype=bool)
+    idx = np.searchsorted(starts, positions0, side="right") - 1
+    ok = idx >= 0
+    out = np.zeros(len(positions0), dtype=bool)
+    out[ok] = positions0[ok] < ends[idx[ok]]
+    return out
+
+
+def ploidy_at(chrom, positions0, px, ppar):
+    """A member's ploidy at 0-based positions: 2 on the autosomes; on chrX, px outside the PARs
+    and ppar inside them."""
+    if chrom != "chrX":
+        return np.full(len(positions0), 2, dtype=np.int64)
+    p = np.full(len(positions0), px, dtype=np.int64)
+    for a, b in PARS:
+        p[(positions0 >= a) & (positions0 < b)] = ppar
+    return p
+
+
+# ---------------------------------------------------------------------------------------------
+# family
+# ---------------------------------------------------------------------------------------------
+
+def read_members(path):
+    members = []
+    with open(path) as fh:
+        for line in fh:
+            if not line.strip() or line.startswith("#") or line.startswith("sample\t"):
+                continue
+            sample, mask, px, ppar, founder = line.rstrip("\n").split("\t")[:5]
+            members.append(dict(sample=sample, mask=mask, px=int(px), ppar=int(ppar), founder=founder == "1"))
+    return members
+
+
+def parse_genotype(field):
+    """GT:GQ:DP -> (ALT alleles, called) for a biallelic record. called is False for a missing
+    allele, a GQ under MIN_GQ or a DP under MIN_DP."""
+    parts = field.split(":")
+    gt = parts[0].replace("|", "/")
+    alleles = gt.split("/")
+    if "." in alleles or not gt:
+        return 0, False
+    gq = as_int(parts[1]) if len(parts) > 1 else None
+    dp = as_int(parts[2]) if len(parts) > 2 else None
+    if gq is None or gq < MIN_GQ or dp is None or dp < MIN_DP:
+        return 0, False
+    return sum(1 for a in alleles if a != "0"), True
+
+
+def family_rows(vcf, members):
+    """The share's rows, from the rare split's records of the members, chromosome by chromosome."""
+    samples = ",".join(m["sample"] for m in members)
+    fmt = r"%CHROM\t%POS\t%REF\t%ALT[\t%GT:%GQ:%DP]\n"
+    proc = subprocess.Popen(["bcftools", "query", "-s", samples, "-f", fmt, vcf], stdout=subprocess.PIPE, text=True)
+    by_chrom = {}
+    for line in proc.stdout:
+        f = line.rstrip("\n").split("\t")
+        if f[0] not in CHROMS or "," in f[3] or f[3] in ("*", "."):
+            continue
+        by_chrom.setdefault(f[0], []).append(f)
+    if proc.wait() != 0:
+        die(f"bcftools query failed on {vcf}")
+    rows = []
+    for chrom in CHROMS:
+        records = by_chrom.get(chrom)
+        if not records:
+            continue
+        pos0 = np.array([int(r[1]) - 1 for r in records], dtype=np.int64)
+        n = len(records)
+        acc = {c: np.zeros(n, dtype=np.int64) for c in SHARE_COLUMNS}
+        for j, m in enumerate(members):
+            starts, ends = mask_intervals(m["mask"], chrom)
+            in_mask = covered(starts, ends, pos0)
+            ploidy = ploidy_at(chrom, pos0, m["px"], m["ppar"])
+            for i, r in enumerate(records):
+                p = ploidy[i]
+                if p == 0:
+                    continue
+                k, called = parse_genotype(r[4 + j])
+                fix = (p if in_mask[i] else 0) - (p if called else 0)
+                ac = het = hom = hemi = 0
+                if called and k > 0:
+                    if p == 1:
+                        ac, hemi = 1, 1
+                    else:
+                        ac = min(k, 2)
+                        het, hom = (1, 0) if k == 1 else (0, 1)
+                for prefix in ("", "f_") if m["founder"] else ("",):
+                    acc[f"{prefix}ac"][i] += ac
+                    acc[f"{prefix}n_het"][i] += het
+                    acc[f"{prefix}n_hom"][i] += hom
+                    acc[f"{prefix}n_hemi"][i] += hemi
+                    acc[f"{prefix}an_fix"][i] += fix
+        acc["carrier"] = (acc["ac"] > 0).astype(np.int64)
+        acc["f_carrier"] = (acc["f_ac"] > 0).astype(np.int64)
+        keep = (acc["ac"] > 0) | (acc["an_fix"] != 0) | (acc["f_an_fix"] != 0)
+        for i in np.nonzero(keep)[0]:
+            r = records[i]
+            rows.append([chrom, int(r[1]), r[2], r[3]] + [int(acc[c][i]) for c in SHARE_COLUMNS])
+    return rows
+
+
+def share_frame(rows):
+    schema = {"chrom": pl.Utf8, "pos": pl.Int64, "ref": pl.Utf8, "alt": pl.Utf8}
+    schema.update({c: pl.Int32 for c in SHARE_COLUMNS})
+    df = pl.DataFrame(rows, schema=schema, orient="row")
+    order = {c: i for i, c in enumerate(CHROMS)}
+    return df.with_columns(pl.col("chrom").replace_strict(order, return_dtype=pl.Int32).alias("_o")) \
+             .sort(["_o", "pos", "ref", "alt"]).drop("_o")
+
+
+def cmd_family(args):
+    members = read_members(args.members)
+    # A member the rare split lacks (a family BCF called before the member had a gVCF) is not
+    # counted: its masks would count it, its genotypes could not
+    in_vcf = set(subprocess.run(["bcftools", "query", "-l", args.vcf], check=True, capture_output=True,
+                                text=True).stdout.split())
+    missing = [m["sample"] for m in members if m["sample"] not in in_vcf]
+    if missing:
+        print(f"not in {args.vcf}, not counted: {', '.join(missing)}", file=sys.stderr)
+    members = [m for m in members if m["sample"] in in_vcf]
+    if not members:
+        die(f"no counted member of {args.members} is in {args.vcf}")
+    rows = family_rows(args.vcf, members)
+    tmp = f"{args.out_prefix}.counts.tmp.parquet"
+    share_frame(rows).write_parquet(tmp, row_group_size=50_000, statistics=True)
+    digest = sha256(tmp)
+    name = f"{os.path.basename(args.out_prefix)}.counts.{digest[:16]}.parquet"
+    os.replace(tmp, os.path.join(os.path.dirname(args.out_prefix) or ".", name))
+    with open(f"{args.out_prefix}.share.tsv", "w") as fh:
+        fh.write(f"#share\t{name}\t{digest}\n")
+        fh.write("sample\tmask\tmask_sha256\tpx\tppar\tfounder\n")
+        for m in members:
+            fh.write(f"{m['sample']}\t{os.path.basename(m['mask'])}\t{sha256(m['mask'])}\t{m['px']}\t"
+                     f"{m['ppar']}\t{1 if m['founder'] else 0}\n")
+    print(f"{len(rows)} rows, {len(members)} members ({sum(m['founder'] for m in members)} founders): {name}",
+          file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------------------------
+# AN arrays
+# ---------------------------------------------------------------------------------------------
+
+def write_array(fh, arr):
+    """Writes arr (uint16) as zstd frames of FRAME bases; returns their offsets and lengths."""
+    cctx = zstandard.ZstdCompressor(level=ZSTD_LEVEL)
+    frames = []
+    for i in range(0, len(arr), FRAME):
+        blob = cctx.compress(arr[i:i + FRAME].tobytes())
+        frames.append([fh.tell(), len(blob)])
+        fh.write(blob)
+    return frames
+
+
+def read_array(path, frames, length):
+    dctx = zstandard.ZstdDecompressor()
+    out = np.zeros(length, dtype=np.uint16)
+    with open(path, "rb") as fh:
+        for i, (offset, size) in enumerate(frames):
+            fh.seek(offset)
+            part = np.frombuffer(dctx.decompress(fh.read(size)), dtype=np.uint16)
+            out[i * FRAME:i * FRAME + len(part)] = part
+    return out
+
+
+def read_positions(path, frames, positions0):
+    """The array at 0-based positions, decompressing only the frames they fall in."""
+    dctx = zstandard.ZstdDecompressor()
+    out = np.zeros(len(positions0), dtype=np.int64)
+    by_frame = positions0 // FRAME
+    with open(path, "rb") as fh:
+        for f in np.unique(by_frame):
+            if f >= len(frames):
+                continue
+            offset, size = frames[int(f)]
+            fh.seek(offset)
+            part = np.frombuffer(dctx.decompress(fh.read(size)), dtype=np.uint16)
+            sel = by_frame == f
+            out[sel] = part[positions0[sel] - f * FRAME]
+    return out
+
+
+def add_mask(diff, starts, ends, chrom, weight_out, weight_par):
+    """Adds a mask's intervals to a difference array: weight_out per base, weight_par inside the
+    PARs on chrX."""
+    if len(starts) == 0 or (weight_out == 0 and weight_par == 0):
+        return
+    np.add.at(diff, starts, weight_out)
+    np.add.at(diff, ends, -weight_out)
+    if chrom == "chrX" and weight_par != weight_out:
+        for a, b in PARS:
+            s, e = np.maximum(starts, a), np.minimum(ends, b)
+            ok = s < e
+            np.add.at(diff, s[ok], weight_par - weight_out)
+            np.add.at(diff, e[ok], weight_out - weight_par)
+
+
+# ---------------------------------------------------------------------------------------------
+# cohort
+# ---------------------------------------------------------------------------------------------
+
+def read_share_tsv(path):
+    share = {"members": []}
+    with open(path) as fh:
+        for line in fh:
+            f = line.rstrip("\n").split("\t")
+            if f[0] == "#share":
+                share["file"], share["sha256"] = f[1], f[2]
+            elif f[0] != "sample" and len(f) >= 6:
+                share["members"].append(dict(sample=f[0], mask=f[1], mask_sha256=f[2], px=int(f[3]),
+                                             ppar=int(f[4]), founder=f[5] == "1"))
+    if "file" not in share:
+        die(f"{path}: no #share line")
+    return share
+
+
+def read_manifest(path):
+    """family -> share, from a version's manifest.tsv."""
+    fams = {}
+    with open(path) as fh:
+        header = fh.readline().rstrip("\n").split("\t")
+        for line in fh:
+            r = dict(zip(header, line.rstrip("\n").split("\t")))
+            fam = fams.setdefault(r["family"], {"file": r["share"], "sha256": r["share_sha256"], "members": []})
+            fam["members"].append(dict(sample=r["sample"], mask=r["mask"], mask_sha256=r["mask_sha256"],
+                                       px=int(r["px"]), ppar=int(r["ppar"]), founder=r["founder"] == "1"))
+    return fams
+
+
+def member_key(m):
+    return (m["sample"], m["mask_sha256"], m["px"], m["ppar"], m["founder"])
+
+
+def find(name, dirs):
+    for d in dirs:
+        path = os.path.join(d, name)
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def chrom_lengths(fai):
+    lengths = {}
+    with open(fai) as fh:
+        for line in fh:
+            f = line.split("\t")
+            if f[0] in CHROMS:
+                lengths[f[0]] = int(f[1])
+    missing = [c for c in CHROMS if c not in lengths]
+    if missing:
+        die(f"{fai} lacks {', '.join(missing)}")
+    return lengths
+
+
+def plan_cohort(args, current, previous, prev_info):
+    """What the update adds and subtracts, or None for a rebuild from scratch (and why)."""
+    if args.rebuild:
+        return None, "rebuild asked"
+    if previous is None:
+        return None, "no previous version"
+    if prev_info.get("label") != args.label or prev_info.get("format") != VERSION:
+        return None, f"previous version of another label or format ({prev_info.get('label')})"
+    add_shares, sub_shares, add_members, sub_members = [], [], [], []
+    for fid in sorted(set(current) | set(previous)):
+        new, old = current.get(fid), previous.get(fid)
+        if new and old and new["sha256"] == old["sha256"]:
+            continue
+        if old:
+            sub_shares.append((fid, old))
+        if new:
+            add_shares.append((fid, new))
+        old_members = {member_key(m): m for m in (old or {}).get("members", [])}
+        new_members = {member_key(m): m for m in (new or {}).get("members", [])}
+        sub_members += [m for k, m in old_members.items() if k not in new_members]
+        add_members += [m for k, m in new_members.items() if k not in old_members]
+    # What is subtracted must be what was added: the same share file and the same masks
+    for fid, old in sub_shares:
+        path = find(old["file"], args.share_dirs)
+        if path is None or sha256(path) != old["sha256"]:
+            return None, f"the old share of {fid} is gone or changed"
+    for m in sub_members:
+        path = find(m["mask"], args.mask_dirs)
+        if path is None or sha256(path) != m["mask_sha256"]:
+            return None, f"the old mask of {m['sample']} is gone or changed"
+    return (add_shares, sub_shares, add_members, sub_members), None
+
+
+def summed_counts(parts, chrom):
+    """One chromosome's counts: the (path, sign) parts summed by key, n_rows counting the shares
+    that hold each key; a key no share holds any more is dropped."""
+    frames = []
+    for path, sign in parts:
+        lf = pl.scan_parquet(path).filter(pl.col("chrom") == chrom)
+        if "n_rows" not in lf.collect_schema().names():
+            lf = lf.with_columns(pl.lit(1, dtype=pl.Int32).alias("n_rows"))
+        frames.append(lf.select(KEYS + [(pl.col(c).cast(pl.Int64) * sign).alias(c) for c in SHARE_COLUMNS + ["n_rows"]]))
+    if not frames:
+        return None
+    return pl.concat(frames).group_by(KEYS).agg([pl.col(c).sum().cast(pl.Int32) for c in SHARE_COLUMNS + ["n_rows"]]) \
+        .filter(pl.col("n_rows") != 0).collect().sort(["pos", "ref", "alt"])
+
+
+def cmd_cohort(args):
+    lengths = chrom_lengths(args.fai)
+    current = {}
+    for path in args.shares:
+        fid = os.path.basename(path).split(f".{args.label}.share.tsv")[0]
+        current[fid] = read_share_tsv(path)
+    prev_dir, previous, prev_info = args.previous, None, {}
+    if prev_dir and os.path.exists(os.path.join(prev_dir, "freq.json")):
+        with open(os.path.join(prev_dir, "freq.json")) as fh:
+            prev_info = json.load(fh)
+        previous = read_manifest(os.path.join(prev_dir, "manifest.tsv"))
+    delta, why = plan_cohort(args, current, previous, prev_info)
+    scratch = delta is None
+    if scratch:
+        add_shares = sorted(current.items())
+        sub_shares = []
+        add_members = [m for _, s in add_shares for m in s["members"]]
+        sub_members = []
+        print(f"from scratch: {why}", file=sys.stderr)
+    else:
+        add_shares, sub_shares, add_members, sub_members = delta
+        print(f"incremental on v{prev_info.get('version')}: +{len(add_shares)}/-{len(sub_shares)} shares, "
+              f"+{len(add_members)}/-{len(sub_members)} masks", file=sys.stderr)
+
+    def share_path(s):
+        path = find(s["file"], args.share_dirs)
+        if path is None:
+            die(f"share {s['file']} not found in {', '.join(args.share_dirs)}")
+        return path
+
+    def mask_path(m):
+        path = find(m["mask"], args.mask_dirs)
+        if path is None:
+            die(f"mask {m['mask']} not found in {', '.join(args.mask_dirs)}")
+        return path
+
+    os.makedirs(os.path.join(args.out, "an"), exist_ok=True)
+    count_parts = [(share_path(s), 1) for _, s in add_shares] + [(share_path(s), -1) for _, s in sub_shares]
+    if not scratch:
+        count_parts = [(os.path.join(prev_dir, "counts.parquet"), 1)] + count_parts
+    deltas = [(mask_path(m), m, 1) for m in add_members] + [(mask_path(m), m, -1) for m in sub_members]
+    prev_index = {}
+    if not scratch:
+        with open(os.path.join(prev_dir, "an", "index.json")) as fh:
+            prev_index = json.load(fh)
+
+    index, counts_parts, sites_parts = {}, [], []
+    n_samples = len({m["sample"] for s in current.values() for m in s["members"]})
+    for chrom in CHROMS:
+        length = lengths[chrom]
+        arrays = {}
+        for value in ("all", "founders"):
+            if scratch:
+                arrays[value] = np.zeros(length, dtype=np.int32)
+            else:
+                arrays[value] = read_array(os.path.join(prev_dir, "an", f"{chrom}.{value}.u16.zst"),
+                                           prev_index[chrom][value], length).astype(np.int32)
+        diffs = {"all": np.zeros(length + 1, dtype=np.int32), "founders": np.zeros(length + 1, dtype=np.int32)}
+        for path, m, sign in deltas:
+            starts, ends = mask_intervals(path, chrom)
+            px, ppar = (m["px"], m["ppar"]) if chrom == "chrX" else (2, 2)
+            add_mask(diffs["all"], starts, ends, chrom, sign * px, sign * ppar)
+            if m["founder"]:
+                add_mask(diffs["founders"], starts, ends, chrom, sign * px, sign * ppar)
+        index[chrom] = {"length": length}
+        for value in ("all", "founders"):
+            arr = arrays[value] + np.cumsum(diffs[value], dtype=np.int64)[:-1].astype(np.int32)
+            if arr.min(initial=0) < 0 or arr.max(initial=0) > 65535:
+                die(f"AN out of range on {chrom} ({value}): {arr.min()} to {arr.max()}")
+            arrays[value] = arr.astype(np.uint16)
+            with open(os.path.join(args.out, "an", f"{chrom}.{value}.u16.zst"), "wb") as fh:
+                index[chrom][value] = write_array(fh, arrays[value])
+        counts = summed_counts(count_parts, chrom)
+        if counts is None or counts.height == 0:
+            continue
+        counts_parts.append(counts)
+        sites = counts.filter(pl.col("ac") > 0)
+        pos0 = sites["pos"].to_numpy() - 1
+        an = arrays["all"][pos0].astype(np.int64) - sites["an_fix"].to_numpy()
+        f_an = arrays["founders"][pos0].astype(np.int64) - sites["f_an_fix"].to_numpy()
+        sites = sites.with_columns([pl.Series("an", an, dtype=pl.Int32), pl.Series("f_an", f_an, dtype=pl.Int32)])
+        sites = sites.with_columns([
+            pl.when(pl.col("an") > 0).then(pl.col("ac") / pl.col("an")).otherwise(None).alias("af"),
+            pl.when(pl.col("f_an") > 0).then(pl.col("f_ac") / pl.col("f_an")).otherwise(None).alias("f_af"),
+            pl.col("carrier").alias("n_families"), pl.col("f_carrier").alias("f_n_families"),
+        ])
+        sites_parts.append(sites.select(KEYS + ["ac", "an", "af", "n_het", "n_hom", "n_hemi", "n_families",
+                                                "f_ac", "f_an", "f_af", "f_n_het", "f_n_hom", "f_n_hemi",
+                                                "f_n_families"]))
+        del arrays, diffs
+
+    empty_counts = pl.DataFrame(schema={**{k: pl.Utf8 for k in ("chrom", "ref", "alt")}, "pos": pl.Int64,
+                                        **{c: pl.Int32 for c in SHARE_COLUMNS + ["n_rows"]}}).select(KEYS + SHARE_COLUMNS + ["n_rows"])
+    (pl.concat(counts_parts) if counts_parts else empty_counts).write_parquet(
+        os.path.join(args.out, "counts.parquet"), row_group_size=200_000, statistics=True)
+    sites_all = pl.concat(sites_parts) if sites_parts else None
+    if sites_all is not None:
+        sites_all.write_parquet(os.path.join(args.out, "sites.parquet"), row_group_size=100_000, statistics=True)
+    with open(os.path.join(args.out, "an", "index.json"), "w") as fh:
+        json.dump(index, fh)
+    with open(os.path.join(args.out, "manifest.tsv"), "w") as fh:
+        fh.write("family\tshare\tshare_sha256\tsample\tmask\tmask_sha256\tpx\tppar\tfounder\n")
+        for fid, s in sorted(current.items()):
+            for m in s["members"]:
+                fh.write(f"{fid}\t{s['file']}\t{s['sha256']}\t{m['sample']}\t{m['mask']}\t{m['mask_sha256']}\t"
+                         f"{m['px']}\t{m['ppar']}\t{1 if m['founder'] else 0}\n")
+    info = {
+        "format": VERSION, "label": args.label, "version": args.version, "cohort": args.cohort,
+        "created": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "from_scratch": scratch, "why_from_scratch": why if scratch else None,
+        "previous_version": prev_info.get("version"),
+        "families": len(current), "samples": n_samples,
+        "founders": len({m["sample"] for s in current.values() for m in s["members"] if m["founder"]}),
+        "sites": 0 if sites_all is None else sites_all.height,
+        "mask": MASK_NAME, "min_gq": MIN_GQ, "min_dp": MIN_DP, "frame": FRAME, "chroms": CHROMS,
+    }
+    with open(os.path.join(args.out, "freq.json"), "w") as fh:
+        json.dump(info, fh, indent=1)
+    print(f"v{args.version}: {len(current)} families, {n_samples} samples, {info['sites']} sites", file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------------------------
+# lookup
+# ---------------------------------------------------------------------------------------------
+
+def an_at(version_dir, chrom, positions):
+    """AN (all members, founders) at 1-based positions of one chromosome."""
+    with open(os.path.join(version_dir, "an", "index.json")) as fh:
+        index = json.load(fh)
+    if chrom not in index:
+        return [None] * len(positions), [None] * len(positions)
+    pos0 = np.asarray(positions, dtype=np.int64) - 1
+    out = []
+    for value in ("all", "founders"):
+        out.append(read_positions(os.path.join(version_dir, "an", f"{chrom}.{value}.u16.zst"), index[chrom][value], pos0))
+    return out
+
+
+def cmd_lookup(args):
+    an_all, an_f = an_at(args.version_dir, args.chrom, args.pos)
+    for p, a, f in zip(args.pos, an_all, an_f):
+        print(f"{p}\t{a}\t{f}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("mask")
+    p.set_defaults(func=cmd_mask)
+
+    p = sub.add_parser("family")
+    p.add_argument("--vcf", required=True, help="the family's rare split, indexed")
+    p.add_argument("--members", required=True, help="TSV: sample, mask, px, ppar, founder (1/0)")
+    p.add_argument("--out-prefix", required=True, help="<dir>/<FID>.<label>")
+    p.set_defaults(func=cmd_family)
+
+    p = sub.add_parser("cohort")
+    p.add_argument("--label", required=True)
+    p.add_argument("--cohort", required=True)
+    p.add_argument("--version", type=int, required=True, help="the version written")
+    p.add_argument("--previous", default=None, help="the current version's directory, if any")
+    p.add_argument("--shares", nargs="*", default=[], help="the families' current share.tsv")
+    p.add_argument("--share-dirs", nargs="+", required=True, help="where the counts files are, current and old")
+    p.add_argument("--mask-dirs", nargs="+", required=True, help="where the masks are")
+    p.add_argument("--fai", required=True, help="the reference's .fai, for the chromosome lengths")
+    p.add_argument("--rebuild", action="store_true")
+    p.add_argument("--out", required=True)
+    p.set_defaults(func=cmd_cohort)
+
+    p = sub.add_parser("lookup")
+    p.add_argument("--version-dir", required=True)
+    p.add_argument("--chrom", required=True)
+    p.add_argument("pos", nargs="+", type=int)
+    p.set_defaults(func=cmd_lookup)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

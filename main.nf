@@ -27,6 +27,7 @@ include { MELT } from './workflows/melt'
 include { CNV_COVERAGE } from './workflows/cnv_coverage'
 include { CNV_PANEL } from './workflows/cnv_panel'
 include { SVENGERS } from './workflows/svengers'
+include { FREQ } from './workflows/freq'
 include { SAMPLEQC } from './workflows/sampleqc'
 include { UPD } from './workflows/upd'
 include { DENOVO } from './workflows/denovo'
@@ -141,6 +142,11 @@ def buildCompletionBlock(plan, Integer n_families, Integer n_individuals) {
         // with a child whose parents are both in it
         denovo:             ('denovo' in RunContext.steps)
                                 ? CohortState.progress(plan.denovo.family_existing.size(), plan.denovo.eligible.size())
+                                : null,
+        // Families with their share built from the current snapshot, of the families with a rare
+        // split and a member to count
+        freq:               ('freq' in RunContext.steps)
+                                ? CohortState.progress(plan.freq.family_existing.size(), plan.freq.share_families.size())
                                 : null,
         // One sentinel entry: the panel version directory, complete or not
         cnv_panel:          ('cnv_panel' in RunContext.steps)
@@ -432,11 +438,11 @@ def validateParams() {
 
     if (RunContext.steps.isEmpty()) {
         recordFailedRun("no steps requested")
-        exit 1, "ERROR: --steps parameter is required. Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, melt, cnv_coverage, cnv_panel, svengers, sampleqc, genomeqc, upd, denovo"
+        exit 1, "ERROR: --steps parameter is required. Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, melt, cnv_coverage, cnv_panel, svengers, sampleqc, genomeqc, upd, denovo, freq"
     }
 
     // Validate steps
-    def valid_steps = ['alignment', 'deepvariant_sample', 'deepvariant_family', 'annotation', 'wombat', 'wombat_cohort', 'snvs_cohort', 'wisecondorx', 'extractor', 'ancestry', 'roh', 'expansionhunter', 'melt', 'cnv_coverage', 'cnv_panel', 'svengers', 'sampleqc', 'genomeqc', 'upd', 'denovo']
+    def valid_steps = ['alignment', 'deepvariant_sample', 'deepvariant_family', 'annotation', 'wombat', 'wombat_cohort', 'snvs_cohort', 'wisecondorx', 'extractor', 'ancestry', 'roh', 'expansionhunter', 'melt', 'cnv_coverage', 'cnv_panel', 'svengers', 'sampleqc', 'genomeqc', 'upd', 'denovo', 'freq']
     def invalid_steps = RunContext.steps - valid_steps
     if (invalid_steps) {
         recordFailedRun("invalid steps requested: ${invalid_steps.join(', ')}")
@@ -727,6 +733,24 @@ def validateParams() {
         }
     }
 
+    // The cohort frequency step names every file after freq_label, and reads the reference's
+    // index for the chromosome lengths of the AN arrays
+    if ('freq' in RunContext.steps) {
+        def missing_freq_params = ['freq_label', 'ref'].findAll { key -> !params[key] }
+        if (missing_freq_params) {
+            recordFailedRun("freq step is missing ${missing_freq_params.join(', ')}")
+            exit 1, "ERROR: the 'freq' step requires ${missing_freq_params.join(', ')} to be set"
+        }
+        if (!(params.freq_label.toString() ==~ /[A-Za-z0-9_.-]+/)) {
+            recordFailedRun("invalid freq_label")
+            exit 1, "ERROR: freq_label '${params.freq_label}' may only hold letters, digits, '.', '_' and '-': it is part of every frequency file name"
+        }
+        if (!new File("${params.ref}.fai").isFile()) {
+            recordFailedRun("freq reference index not found")
+            exit 1, "ERROR: the 'freq' step cannot find the reference index ${params.ref}.fai"
+        }
+    }
+
     // The annotation step's engine: VEP with its LOFTEE plugin, or fastVEP then loftee (FASTVEP_LOFTEE),
     // which reads a compiled transcript cache, the GFF3 and GTF it came from, VEP's cache directory
     // for the known variants, and LOFTEE's data files
@@ -972,6 +996,7 @@ workflow {
     
     // Run annotation (gnomAD annotation, filtering, VEP) if needed and allowed
     annotation_common_bcfs_output = Channel.empty()
+    annotation_rare_vcfs_output = Channel.empty()
     if (analysis_plan.annotation.needed.size() > 0 && 'annotation' in RunContext.steps) {
         log.info "Running annotation for ${analysis_plan.annotation.needed.size()} families..."
         
@@ -996,6 +1021,7 @@ workflow {
         ANNOTATION(annotation_bcfs, annotation_pedigrees)
         annotation_common_bcfs_output = ANNOTATION.out.filtered_common_bcfs
         annotation_annotated_bcfs_output = ANNOTATION.out.fully_annotated_bcfs
+        annotation_rare_vcfs_output = ANNOTATION.out.rare_vcfs
     } else {
         annotation_annotated_bcfs_output = Channel.empty()
     }
@@ -1472,6 +1498,29 @@ workflow {
             analysis_plan.denovo
         )
     }
+
+    // Run the cohort frequency step if needed and allowed. It reads the gVCFs, existing and newly
+    // called, and the families' rare splits, on disk or made by this run's annotation
+    def fq_plan = analysis_plan.freq
+    if ((fq_plan.mask_needed.size() > 0 || fq_plan.need_family.size() > 0 || fq_plan.need_cohort) && 'freq' in RunContext.steps) {
+        def fq_tasks = []
+        if (fq_plan.mask_needed.size() > 0) {
+            fq_tasks.add("callable masks of ${fq_plan.mask_needed.size()} individuals")
+        }
+        if (fq_plan.need_family.size() > 0) {
+            fq_tasks.add("shares of ${fq_plan.need_family.size()} families")
+        }
+        if (fq_plan.need_cohort) {
+            fq_tasks.add("accumulators v${fq_plan.next_version}")
+        }
+        log.info "Running cohort frequencies: ${fq_tasks.join(', ')}..."
+
+        FREQ(
+            all_available_gvcfs,
+            annotation_rare_vcfs_output,
+            fq_plan
+        )
+    }
 }
 
 /*
@@ -1772,6 +1821,20 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         // sampleqc_flags: the cohort's sampleqc flags table on disk, null without one;
         // sampleqc_from_run: whether this run's sampleqc step writes it. genomeqc_samples and
         // genomeqc_from_run: the same for the genome QC samples table (seq_class, CELL_LINE).
+        // mask_needed/mask_existing/no_gvcf are samples, by their callable mask; need_family,
+        // family_existing and edited are families with a share, as for denovo; no_rare: families
+        // with no rare split on disk or made in this run, no_counted: those with no member to
+        // count. counted: family -> its counted members ([sample, px, ppar, founder]);
+        // mask_families: sample -> the families counting it; share_families: the families the next
+        // version holds; share_files: family -> its share.tsv and counts file on disk;
+        // old_share_files: the counts files the current version's manifest names, on disk;
+        // cohort_masks: every sample whose mask the cohort pass may read; previous: the current
+        // version's directory, null for none; excluded: sample -> why it is not counted.
+        freq: [mask_needed: planBucket(), mask_existing: planBucket(), no_gvcf: planBucket(),
+               need_family: planBucket(), family_existing: planBucket(), edited: planBucket(), no_rare: planBucket(),
+               no_counted: planBucket(), rare_from_run: planBucket(), counted: [:], mask_families: [:], snapshots: [:],
+               share_families: planBucket(), share_files: [:], old_share_files: planBucket(), cohort_masks: planBucket(),
+               previous: null, next_version: 1, need_cohort: false, excluded: [:]],
         denovo: [eligible: planBucket(), need_family: planBucket(), family_existing: planBucket(), edited: planBucket(), waiting: planBucket(),
                  need_cohort: false, cohort_edited: false, wombat_from_run: planBucket(), crams: [:], bedgraphs: [:],
                  crams_from_run: planBucket(), bedgraphs_from_run: planBucket(),
@@ -2954,6 +3017,201 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         }
     }
 
+
+    // The cohort frequency step (documentation/freq_step_plan.md): each sample's callable mask
+    // from its gVCF, each family's share of its rare split, and the cohort's accumulators. A mask
+    // is made when missing, older than its gVCF or its gVCF is called in this run. A family is
+    // counted when its rare split exists or is made in this run; a member when it has a gVCF and
+    // is not left out by the cohort's QC tables on disk (CELL_LINE; POSSIBLE_CONTAMINATION high;
+    // of a DUPLICATE_OR_MZ or MZ_TWIN_CANDIDATE pair, the ID that sorts last). Ploidy on chrX
+    // from the family's sample QC karyotype, else the pedigree sex. Founders: counted members
+    // with no counted parent. Planned after the annotation and the QC steps.
+    if ('freq' in RunContext.steps) {
+        def fq = plan.freq
+        def label = params.freq_label.toString()
+        def mask_name = 'callable_gq20dp10'
+        def calling = 'deepvariant_sample' in RunContext.steps
+        individuals.each { barcode ->
+            def smp_dir = Sharding.getSampleDir(params.data, barcode)
+            def gvcf = new File("${smp_dir}/deepvariant/${barcode}.g.vcf.gz")
+            def mask = new File("${smp_dir}/deepvariant/${barcode}.${mask_name}.bed.gz")
+            if (calling && barcode in plan.deepvariant_sample.needed) {
+                fq.mask_needed.add(barcode)
+            } else if (gvcf.exists() && new File("${gvcf}.tbi").exists()) {
+                if (mask.length() > 0 && new File("${mask}.tbi").exists() && mask.lastModified() >= gvcf.lastModified()) {
+                    fq.mask_existing.add(barcode)
+                } else {
+                    fq.mask_needed.add(barcode)
+                }
+            } else {
+                fq.no_gvcf.add(barcode)
+            }
+        }
+
+        // Exclusions, from the cohort's QC tables on disk
+        def cohort_qc = "${params.data}/cohorts/${params.cohort_name}/qc/${params.cohort_name}"
+        def excluded = [:]
+        def read_tsv = { String path ->
+            def f = new File(path)
+            if (!f.isFile()) return []
+            def lines = f.readLines().findAll { line -> line.trim() }
+            if (!lines) return []
+            def header = lines[0].split('\t', -1) as List
+            return lines.drop(1).collect { line -> [header, line.split('\t', -1) as List].transpose().collectEntries() }
+        }
+        if (params.genomeqc_label) {
+            read_tsv("${cohort_qc}.${params.genomeqc_label}.samples.tsv").each { row ->
+                if ((row.flags ?: '').split(',').contains('CELL_LINE')) excluded[row.sample] = 'cell_line'
+            }
+        }
+        if (params.sampleqc_label) {
+            read_tsv("${cohort_qc}.${params.sampleqc_label}.flags.tsv").each { row ->
+                if (row.flag == 'POSSIBLE_CONTAMINATION' && row.severity == 'high') {
+                    excluded[row.sample_a] = excluded[row.sample_a] ?: 'contamination'
+                } else if (row.flag in ['DUPLICATE_OR_MZ', 'MZ_TWIN_CANDIDATE'] && row.sample_b && row.sample_b != '.') {
+                    def later = [row.sample_a, row.sample_b].max()
+                    excluded[later] = excluded[later] ?: 'duplicate_or_mz'
+                }
+            }
+        }
+        fq.excluded = excluded
+
+        def rows_by_family = [:]
+        InputsSnapshot.pedigreeRows(new File(RunContext.state.pedigree_file.toString()).readLines()).each { row ->
+            rows_by_family.get(row[0], []) << row
+        }
+        def real = { barcode -> barcode && barcode != '0' && !DummyMember.isDummy(barcode) }
+        def annotating = 'annotation' in RunContext.steps
+        families.each { fid ->
+            def fam_dir = Sharding.getFamilyDir(params.data, fid)
+            def rare = new File("${fam_dir}/vcfs/${fid}.rare.vcf.gz")
+            def rare_from_run = annotating && fid in plan.annotation.needed
+            if (!rare_from_run && !(rare.exists() && new File("${rare}.tbi").exists())) {
+                fq.no_rare.add(fid)
+                return
+            }
+            def rows = rows_by_family[fid] ?: []
+            // Ploidy on chrX from the family's sample QC karyotype, else the pedigree sex
+            def karyotypes = [:]
+            if (params.sampleqc_label) {
+                read_tsv("${fam_dir}/qc/${fid}.${params.sampleqc_label}.samples.tsv").each { r -> karyotypes[r.sample] = r.karyotype }
+            }
+            def ploidy = { row ->
+                def k = (karyotypes[row[1]] ?: '').toUpperCase()
+                if (k ==~ /X+Y*|X0/) {
+                    def nx = k == 'X0' ? 1 : k.count('X')
+                    def ny = k.count('Y')
+                    return [Math.min(nx, 2), Math.min(nx + ny, 2), "karyotype ${k}"]
+                }
+                if (row[4] == '1') return [1, 2, 'pedigree male']
+                if (row[4] == '2') return [2, 2, 'pedigree female']
+                return [0, 0, 'unknown sex']
+            }
+            def reason = { barcode ->
+                if (!(barcode in fq.mask_needed || barcode in fq.mask_existing)) return 'no_gvcf'
+                return excluded[barcode]
+            }
+            def counted_ids = rows.collect { row -> row[1] }.findAll { barcode -> real.call(barcode) && !reason.call(barcode) } as Set
+            def counted = []
+            def snapshot_rows = rows.findAll { row -> real.call(row[1]) }.collect { row ->
+                def why = reason.call(row[1])
+                def sex = ploidy.call(row)
+                def px = sex[0]
+                def ppar = sex[1]
+                def source = sex[2]
+                def founder = !(row[2] in counted_ids) && !(row[3] in counted_ids)
+                if (!why) counted << [sample: row[1], px: px, ppar: ppar, founder: founder]
+                // The phenotype (row[5]) is left out: it does not change what is counted
+                row.take(5) + [why ? 'no' : 'yes', why ?: '.', px.toString(), ppar.toString(), source, founder ? 'yes' : 'no']
+            }
+            if (!counted) {
+                fq.no_counted.add(fid)
+                return
+            }
+            def snapshot = InputsSnapshot.render([step: 'freq', label: label, family: fid.toString(), mask: mask_name,
+                                                  rare: rare.name], snapshot_rows)
+            fq.snapshots[fid] = snapshot
+            fq.counted[fid] = counted
+            fq.share_families.add(fid)
+            counted.each { member -> fq.mask_families.get(member.sample, []) << fid }
+            if (rare_from_run) fq.rare_from_run.add(fid)
+
+            def prefix = "${fam_dir}/freq/${fid}.${label}"
+            def share_tsv = new File("${prefix}.share.tsv")
+            def counts_name = share_tsv.isFile() ? (share_tsv.readLines().find { line -> line.startsWith('#share\t') }?.split('\t')?.getAt(1)) : null
+            def counts = counts_name ? new File("${fam_dir}/freq/${counts_name}") : null
+            def share_exists = counts != null && counts.length() > 0
+            def same_inputs = InputsSnapshot.matches("${prefix}.inputs.tsv", snapshot)
+            def newer = share_exists && (rare.lastModified() > share_tsv.lastModified() ||
+                counted.any { member -> new File("${Sharding.getSampleDir(params.data, member.sample)}/deepvariant/${member.sample}.${mask_name}.bed.gz").lastModified() > share_tsv.lastModified() })
+            def remade = rare_from_run || newer || counted.any { member -> member.sample in fq.mask_needed }
+            if (fid in held) {
+                if (share_exists) {
+                    fq.family_existing.add(fid)
+                    fq.share_files[fid] = [share_tsv.path, counts.path]
+                } else {
+                    fq.share_families.remove(fid)
+                }
+                return
+            }
+            if (share_exists && same_inputs && !remade) {
+                fq.family_existing.add(fid)
+                fq.share_files[fid] = [share_tsv.path, counts.path]
+            } else {
+                fq.need_family.add(fid)
+                if (share_exists && new File("${prefix}.inputs.tsv").exists() && !same_inputs) {
+                    fq.edited.add(fid)
+                }
+            }
+        }
+
+        // The current version: the highest v<N> with a freq.json
+        def versions_dir = new File("${params.data}/cohorts/${params.cohort_name}/freq/${label}")
+        def versions = (versions_dir.listFiles() ?: []).findAll { f -> f.isDirectory() && f.name ==~ /v\d+/ && new File(f, 'freq.json').isFile() }
+            .collect { f -> f.name.substring(1) as int }.sort()
+        def previous_manifest = [:]
+        if (versions) {
+            def current_dir = new File(versions_dir, "v${versions.last()}")
+            fq.previous = current_dir.path
+            fq.next_version = versions.last() + 1
+            read_tsv(new File(current_dir, 'manifest.tsv').path).each { row ->
+                def entry = previous_manifest.get(row.family, [share: row.share, sha256: row.share_sha256, samples: []])
+                if (real.call(row.sample) && row.sample != '.') entry.samples << row.sample
+            }
+        } else {
+            fq.next_version = 1
+        }
+        // Old shares and masks, for what the update subtracts
+        previous_manifest.each { fid, entry ->
+            def counts = new File("${Sharding.getFamilyDir(params.data, fid)}/freq/${entry.share}")
+            if (counts.isFile()) fq.old_share_files.add(counts.path)
+            entry.samples.each { barcode -> fq.cohort_masks.add(barcode) }
+        }
+        fq.share_families.each { fid ->
+            if (fid in fq.need_family) {
+                fq.counted[fid].each { member -> fq.cohort_masks.add(member.sample) }
+            } else {
+                // share.tsv's first line is the #share line; its table starts on the second
+                new File(fq.share_files[fid][0]).readLines().drop(2).each { line ->
+                    def sample = line.split('\t')[0]
+                    if (sample) fq.cohort_masks.add(sample)
+                }
+            }
+        }
+        // Masks that are neither on disk nor made in this run cannot be staged
+        fq.cohort_masks = (fq.cohort_masks.findAll { barcode ->
+            barcode in fq.mask_needed || new File("${Sharding.getSampleDir(params.data, barcode)}/deepvariant/${barcode}.${mask_name}.bed.gz").isFile()
+        }) as Set
+
+        def same_set = (previous_manifest.keySet() as Set) == (fq.share_families as Set)
+        def same_shares = fq.family_existing.every { fid ->
+            def line = new File(fq.share_files[fid][0]).readLines().find { l -> l.startsWith('#share\t') }
+            previous_manifest[fid]?.sha256 == line?.split('\t')?.getAt(2)
+        }
+        fq.need_cohort = fq.share_families.size() > 0 &&
+            (!versions || params.freq_rebuild || fq.need_family.size() > 0 || !same_set || !same_shares)
+    }
+
     return plan
 }
 
@@ -2998,6 +3256,8 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
     UPD: ${'upd' in RunContext.steps ? "${analysis_plan.upd.family_existing.size()} families done and ${analysis_plan.upd.need_family.size()} to do (${analysis_plan.upd.edited.size()} with changed inputs, ${analysis_plan.upd.roh_families.size()} with ROH tables for their members without a parent), cohort tables: ${analysis_plan.upd.need_cohort ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
     == De novo ==
     DENOVO: ${'denovo' in RunContext.steps ? "${analysis_plan.denovo.family_existing.size()} families done and ${analysis_plan.denovo.need_family.size()} to do (${analysis_plan.denovo.edited.size()} with changed inputs, ${analysis_plan.denovo.waiting.size()} waiting for their Wombat table), cohort tables: ${analysis_plan.denovo.need_cohort ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
+    == Cohort frequencies ==
+    FREQ: ${'freq' in RunContext.steps ? "${analysis_plan.freq.mask_existing.size()} masks done and ${analysis_plan.freq.mask_needed.size()} to make (${analysis_plan.freq.no_gvcf.size()} with no gVCF), ${analysis_plan.freq.family_existing.size()} family shares done and ${analysis_plan.freq.need_family.size()} to do (${analysis_plan.freq.edited.size()} with changed inputs, ${analysis_plan.freq.no_rare.size()} families with no rare split, ${analysis_plan.freq.excluded.size()} samples left out by QC), accumulators: ${analysis_plan.freq.need_cohort ? "v${analysis_plan.freq.next_version}${params.freq_rebuild ? ' from scratch' : ''}" : 'current'}" : 'Skipped (step not requested)'}
     == Ancestry / PGS ==
     ANCESTRY: ${'ancestry' in RunContext.steps ? "${analysis_plan.ancestry.existing.size()} families done and ${analysis_plan.ancestry.needed.size()} to do (${analysis_plan.ancestry.need_extract.size()} samples needing panel extraction)" : 'Skipped (step not requested)'}
     ROH: ${'roh' in RunContext.steps ? "${analysis_plan.roh.existing.size()} families done and ${analysis_plan.roh.needed.size()} to do (${analysis_plan.roh.from_ancestry.size()} waiting on this run's ancestry)" : 'Skipped (step not requested)'}
@@ -3057,6 +3317,13 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
     if (analysis_plan.cnv_coverage.no_cram) {
         // Not an error, as for melt: a gVCF-only sample has nothing to measure coverage from
         log.warn "${analysis_plan.cnv_coverage.no_cram.size()} individuals have no ${params.ref_name} CRAM and no CNV coverage, and are left out of the cohort's fit and panel: ${analysis_plan.cnv_coverage.no_cram.take(50).join(', ')}${analysis_plan.cnv_coverage.no_cram.size() > 50 ? ' and others' : ''}"
+    }
+    if (analysis_plan.freq.no_rare) {
+        // Not an error: the accumulators hold the families with a rare split, and freq.json says how many
+        log.warn "${analysis_plan.freq.no_rare.size()} families have no rare split (the annotation step makes it) and are left out of the cohort frequencies: ${analysis_plan.freq.no_rare.take(50).join(', ')}${analysis_plan.freq.no_rare.size() > 50 ? ' and others' : ''}"
+    }
+    if (analysis_plan.freq.excluded) {
+        log.info "Samples left out of the cohort frequencies by the QC tables: ${analysis_plan.freq.excluded.collect { barcode, why -> "${barcode} (${why})" }.take(50).join(', ')}${analysis_plan.freq.excluded.size() > 50 ? ' and others' : ''}"
     }
     if (analysis_plan.svengers.needed) {
         log.info "Individuals needing SVengers: ${analysis_plan.svengers.needed.join(', ')}"
@@ -3465,7 +3732,7 @@ def validateStepsAvailability(analysis_plan, resolved_inputs, family_members) {
         ${errors.join('\n        ')}
         
         Please add the required steps to your parameters or ensure all required files exist.
-        Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, melt, cnv_coverage, cnv_panel, svengers, sampleqc, genomeqc, upd, denovo
+        Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, melt, cnv_coverage, cnv_panel, svengers, sampleqc, genomeqc, upd, denovo, freq
         ========================================================================================
         """
         recordFailedRun("${errors.size()} unmet step requirement${errors.size() == 1 ? '' : 's'}")
