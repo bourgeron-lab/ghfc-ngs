@@ -61,10 +61,8 @@ lookup
     line, one line per position on stdout (pos, an all, an founders), in the total or one
     --stratum.
 
-wombat
-    A cohort Wombat table with the frequencies of a version: the table, left-joined on #CHROM POS
-    REF ALT with its sites.parquet, gets WOMBAT_COLUMNS as freq_<column> at the end; its own
-    columns are written back as read. Writes --out and --out-json (the version joined, the rows).
+The cohort Wombat tables with the frequencies are made by pywombat (wombat freq, FREQ_WOMBAT),
+which reads the version directories written here.
 """
 
 import argparse
@@ -834,40 +832,6 @@ def cmd_lookup(args):
         print(f"{p}\t{a}\t{f}")
 
 
-# ---------------------------------------------------------------------------------------------
-# wombat
-# ---------------------------------------------------------------------------------------------
-
-# The sites columns a cohort Wombat table gets, as freq_<column>
-WOMBAT_COLUMNS = ["ac", "an", "af", "n_families", "f_ac", "f_an", "f_af", "f_n_families",
-                  "grpmax", "grpmax_af", "f_grpmax", "f_grpmax_af"]
-WOMBAT_KEYS = ["#CHROM", "POS", "REF", "ALT"]
-
-
-def cmd_wombat(args):
-    with open(args.info) as fh:
-        info = json.load(fh)
-    # Every column as text, so that the table's own columns are written back as they were read
-    table = pl.read_csv(args.table, separator="\t", infer_schema=False, quote_char=None)
-    missing = [k for k in WOMBAT_KEYS if k not in table.columns]
-    if missing:
-        die(f"{args.table} lacks {', '.join(missing)}")
-    sites = pl.read_parquet(args.sites, columns=KEYS + WOMBAT_COLUMNS).rename(
-        {**dict(zip(KEYS, ["_chrom", "_pos", "_ref", "_alt"])), **{c: f"freq_{c}" for c in WOMBAT_COLUMNS}})
-    joined = table.with_row_index("_row") \
-        .with_columns(pl.col("POS").cast(pl.Int64, strict=False).alias("_pos")) \
-        .join(sites, left_on=["#CHROM", "_pos", "REF", "ALT"], right_on=["_chrom", "_pos", "_ref", "_alt"], how="left") \
-        .sort("_row")
-    matched = joined.filter(pl.col("freq_ac").is_not_null()).height
-    joined.select(table.columns + [f"freq_{c}" for c in WOMBAT_COLUMNS]) \
-        .write_csv(args.out, separator="\t", quote_style="never", null_value="", float_precision=6)
-    with open(args.out_json, "w") as fh:
-        json.dump({"label": info.get("label"), "version": info.get("version"), "cohort": info.get("cohort"),
-                   "format": info.get("format"), "table": os.path.basename(args.table), "rows": table.height,
-                   "rows_with_frequencies": matched}, fh, indent=1)
-    print(f"{table.height} rows, {matched} with frequencies (v{info.get('version')})", file=sys.stderr)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -900,14 +864,6 @@ def main():
     p.add_argument("--stratum", default=None, help="one of STRATA; the total when absent")
     p.add_argument("pos", nargs="+", type=int)
     p.set_defaults(func=cmd_lookup)
-
-    p = sub.add_parser("wombat")
-    p.add_argument("--table", required=True, help="a cohort Wombat table (TSV with #CHROM POS REF ALT)")
-    p.add_argument("--sites", required=True, help="a version's sites.parquet")
-    p.add_argument("--info", required=True, help="the same version's freq.json")
-    p.add_argument("--out", required=True)
-    p.add_argument("--out-json", required=True)
-    p.set_defaults(func=cmd_wombat)
 
     args = parser.parse_args()
     args.func(args)

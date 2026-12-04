@@ -751,7 +751,7 @@ Allele counts with true denominators for every rare variant of the cohort (`work
 1. **Masks** - from each gVCF, the positions whose genotype is known with confidence (GQ ≥ 20, depth ≥ 10), as a BED
 2. **Family shares** - from the rare split, the counted members' AC, heterozygotes, homozygotes and hemizygotes, all members and founders, and `an_fix`, where the family's genotypes and masks disagree. Cell lines, contaminated samples and the second of a duplicate or MZ pair are left out
 3. **Accumulators** - a new version under `cohorts/<cohort>/freq/<label>/v<N>/`: the shares summed, a `uint16` AN array per base summed over the counted members' masks, `sites.parquet` (AC, AN, AF, carrier families, the ancestry group maximum) and `sites.bcf` for `bcftools annotate`. All members and founders, in total and per stratum: ancestry (EUR, AFR, AMR, MAGHREB, other) and platform (HiSeq X, NovaSeq 6000, NovaSeq X, other). The current version is updated by the shares and masks that came, left or changed; from scratch when there is none, under a new label or format, with `freq_rebuild`, or when something to subtract has changed. When the run ends, `current` names it, and versions older than the one before are deleted
-4. **Cohort Wombat tables** - each cohort Wombat table, with the current version's frequencies added at the end of every row, under `cohorts/<cohort>/freq/<label>/wombat/`
+4. **Cohort Wombat tables** - each cohort Wombat table, with the current version's frequencies added at the end of every row by pywombat (`wombat freq`, the same join as `wombat filter --freq`), under `cohorts/<cohort>/freq/<label>/wombat/`. A counted variant with no ALT in the cohort gets AC 0 and its AN; a variant the accumulators do not count (chrY, chrM, multi-allelic) gets nothing
 
 #### De novo Workflow
 
@@ -1421,7 +1421,7 @@ The pipeline uses the following containers by default:
 - **Sample QC**: `fcliquet/sampleqc:1.0.0` (somalier 0.3.5, bcftools 1.24, python3; see `containers/sampleqc/Dockerfile`)
 - **Genome QC**: `fcliquet/genomeqc:1.0.0` (samtools, bcftools and htslib 1.24, python3; see `containers/genomeqc/Dockerfile`)
 - **UPD**: `fcliquet/sampleqc:1.0.0`, for its bcftools 1.24 and python3
-- **Cohort frequencies**: the default swissknife image, for numpy, polars, pyarrow, zstandard and bcftools
+- **Cohort frequencies**: the default swissknife image, for numpy, polars, pyarrow, zstandard, bcftools and pywombat (>= 1.8.0, `wombat freq`)
 
 ### Container Profiles
 

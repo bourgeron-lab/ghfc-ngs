@@ -258,15 +258,28 @@ platforms'); the readers compute it, at the sites they show.
 ### The cohort Wombat tables with the frequencies
 
 A new process, `FREQ_WOMBAT`, per Wombat config: the cohort table
-`C/wombat/<cohort>.rare.<vep>.annotated.<config>.results.tsv`, left-joined on `#CHROM POS REF
-ALT` with the current version's `sites.parquet`, into
-`C/freq/<label>/wombat/<cohort>.rare.<vep>.annotated.<config>.results.<label>.tsv`. Added
+`C/wombat/<cohort>.rare.<vep>.annotated.<config>.results.tsv`, annotated with the current version
+into `C/freq/<label>/wombat/<cohort>.rare.<vep>.annotated.<config>.results.<label>.tsv`. Added
 columns, at the end: `freq_ac freq_an freq_af freq_n_families freq_f_ac freq_f_an freq_f_af
 freq_f_n_families freq_grpmax freq_grpmax_af freq_f_grpmax freq_f_grpmax_af`. The counts include
 the row's own family. A JSON beside it names the version it was joined with.
 
+- **Made by pywombat** (`wombat freq <table> --freq <version dir>`, pywombat >= 1.8.0 in the
+  swissknife image), the one implementation of the join, the same code as `wombat filter --freq`;
+  the version directory is staged whole (`sites.parquet`, `an/`, `counts.parquet`, `freq.json`).
+  Decided by the user on 2026-12-04; `freq_tables wombat`, which did the join until then, is gone.
+- A row whose variant has a site gets the site's columns (left join on `#CHROM POS REF ALT`). A
+  counted variant (chr1-22, chrX, biallelic) with no site gets AC 0, AN from the AN arrays at POS
+  less the `an_fix` of `counts.parquet` at that exact key, AF 0 where AN > 0, no group maximum, and
+  `grpmax_af` 0 where a named ancestry group has an AN: a true denominator where the cohort has no
+  ALT. A variant the accumulators do not count (chrY, chrM, other contigs, multi-allelic) gets
+  nothing. So empty means "not counted", 0 means "counted and absent".
+- The JSON is pywombat's: `label`, `version`, `cohort`, `format`, `rows`, `rows_with_frequencies`
+  (rows with AC > 0) and the variants found in the sites (`keys_with_site`), filled from the AN
+  arrays (`keys_from_an`) and not counted (`keys_not_counted`).
 - Kept out of `C/wombat/`, so the cohort Wombat tables and what reads them are unchanged.
-- Remade when it is missing, when its JSON names another version than `current`, when the cohort
+- Remade when it is missing, when its JSON names another version than `current`, when its JSON
+  has no `keys_from_an` (joined by `freq_tables wombat`, without the AN fill), when the cohort
   table is newer, or when the cohort table or the accumulators are made in this run.
 
 ### Format
@@ -292,6 +305,6 @@ computed; the worst case for a cohort of mixed labels.
 - Memory is below increment 1's 8.7 GB: the cumulative sums are taken in int32.
 - The jobs ran on different nodes than increment 1's, so the times compare only roughly with
   section 1's; the 20 arrays cost about 3 times the total's alone.
-- `freq_tables wombat` on a cohort table of 391 rows: 2 s, 1.1 GB; every row found its site,
-  and the table's own columns came out unchanged.
+- `freq_tables wombat` (since replaced by pywombat's `wombat freq`) on a cohort table of 391 rows:
+  2 s, 1.1 GB; every row found its site, and the table's own columns came out unchanged.
 - `sites.parquet` 20 MB, `sites.bcf` 15 MB, `counts.parquet` 12 MB at 1.47 M sites.

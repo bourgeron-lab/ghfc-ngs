@@ -3240,7 +3240,9 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
 
         // The cohort Wombat tables with the frequencies, one per Wombat config: remade when
         // missing, joined with another version than the current one, older than the cohort
-        // table, or when the cohort table or the accumulators are made in this run
+        // table, joined by freq_tables wombat (its JSON has no keys_from_an: no AN on counted
+        // variants without a site; pywombat's wombat freq fills it), or when the cohort table or
+        // the accumulators are made in this run
         def merging = 'wombat_cohort' in RunContext.steps && plan.wombat_cohort.needed
         (params.wombat_config_list ?: []).each { config_file ->
             def config_name = config_file.replaceAll(/\.ya?ml$/, '')
@@ -3251,8 +3253,9 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             if (!fq.need_cohort && fq.current_version == null) return
             def joined = new File(versions_dir, "wombat/${base}.${label}.tsv")
             def meta = new File(versions_dir, "wombat/${base}.${label}.json")
-            def joined_version = meta.isFile() ? new groovy.json.JsonSlurper().parse(meta)?.version : null
-            def stale = !joined.isFile() || joined_version != fq.current_version ||
+            def joined_meta = meta.isFile() ? new groovy.json.JsonSlurper().parse(meta) : null
+            def stale = !joined.isFile() || joined_meta?.version != fq.current_version ||
+                joined_meta?.keys_from_an == null ||
                 (table.isFile() && table.lastModified() > joined.lastModified())
             if (table_from_run || fq.need_cohort || stale) {
                 fq.wombat_needed.add(config_name)

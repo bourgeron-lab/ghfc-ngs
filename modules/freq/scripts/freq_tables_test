@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
-# Self-contained check of freq_tables. Needs python3 with numpy, polars, pyarrow and zstandard
-# (PYTHON to use another interpreter), and bcftools, bgzip and tabix.
+# Self-contained check of freq_tables. Needs python3 with numpy, polars, pyarrow, zstandard and
+# pywombat >= 1.8.0 (PYTHON to use another interpreter), and bcftools, bgzip and tabix.
 #
 # Asserts that:
 #   - mask: a reference block counts at GQ >= 20 and MIN_DP >= 10, a variant or RefCall record at
@@ -21,16 +21,19 @@
 #     strata summing to the total when everyone is labelled, the group maximum, lookup in a
 #     stratum; a label changed updates incrementally to what a build from scratch gives;
 #   - the sites BCF carries the total, the founders and the group maximum;
-#   - wombat: a cohort Wombat table gets the freq_ columns in its own row order, with its own
-#     columns as they were and nothing where a variant is not counted.
+#   - wombat freq (pywombat, what FREQ_WOMBAT runs) on a version written here: a cohort Wombat
+#     table gets the freq_ columns in its own row order, with its own columns as they were; a site
+#     as sites.parquet has it, a counted variant with no site AC 0 and its AN from the AN arrays
+#     less an_fix, nothing where a variant is not counted (chrY, multi-allelic); the JSON names
+#     the version and has keys_from_an, the planner's mark of a table with the AN filled.
 
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 script="${here}/freq_tables"
 python=${PYTHON:-python3}
-if ! "${python}" -c 'import numpy, polars, pyarrow, zstandard' 2> /dev/null; then
-    echo "freq_tables_test: ${python} needs numpy, polars, pyarrow and zstandard (pip install numpy polars pyarrow zstandard)" >&2
+if ! "${python}" -c 'import numpy, polars, pyarrow, zstandard, pywombat.freq' 2> /dev/null; then
+    echo "freq_tables_test: ${python} needs numpy, polars, pyarrow, zstandard and pywombat >= 1.8.0 (pip install numpy polars pyarrow zstandard 'pywombat>=1.8.0')" >&2
     exit 1
 fi
 for tool in bcftools bgzip tabix; do
@@ -318,26 +321,61 @@ check("a label changed: the strata follow", (v8["chr1", 100, "A", "G"]["anc_magh
       (0, 2))
 check("a label changed: the incremental update", json.load(open("v8/freq.json"))["from_scratch"], False)
 
-# wombat: a cohort table, its own columns as they were, freq_ columns in its row order
+# The columns FREQ_WOMBAT adds, as freq_<column>
+WOMBAT_COLUMNS = ["ac", "an", "af", "n_families", "f_ac", "f_an", "f_af", "f_n_families",
+                  "grpmax", "grpmax_af", "f_grpmax", "f_grpmax_af"]
+
+# wombat freq (pywombat, FREQ_WOMBAT) on a version written here: a cohort table, its own columns
+# as they were, freq_ columns in its row order; a site's columns as sites.parquet has them, a
+# counted variant with no site AC 0 and the AN arrays' value less counts.parquet's an_fix, and
+# nothing where the variant is not counted
 with open("cohort.results.tsv", "w") as fh:
     fh.write("#CHROM\tPOS\tREF\tALT\tsample\tscore\n")
     fh.write("chr1\t500\tG\tT\tS1\t007\n")
     fh.write("chr1\t100\tA\tG\tC1\t1.50\n")
     fh.write("chr1\t300\tT\tC\tF1\t\n")
-run("wombat", "--table", "cohort.results.tsv", "--sites", "v2/sites.parquet", "--info", "v2/freq.json",
-    "--out", "cohort.results.freq.tsv", "--out-json", "cohort.results.freq.json")
-out = open("cohort.results.freq.tsv").read().split("\n")
+    fh.write("chrY\t3000000\tA\tG\tS1\t\n")
+    fh.write("chr1\t100\tA\tG,T\tC1\t\n")
+wombat = subprocess.run([python, "-c", "from pywombat.cli import cli; cli()", "freq", "cohort.results.tsv",
+                         "--freq", "v2", "-o", "cohort.results.freq.tsv", "--out-json", "cohort.results.freq.json"],
+                        capture_output=True, text=True)
+check("wombat freq: runs", (wombat.returncode, wombat.stderr if wombat.returncode else ""), (0, ""))
+out = open("cohort.results.freq.tsv").read().rstrip("\n").split("\n")
 head = out[0].split("\t")
-check("wombat: the table's columns, then the frequencies", head[:6] + head[6:8],
-      ["#CHROM", "POS", "REF", "ALT", "sample", "score", "freq_ac", "freq_an"])
-check("wombat: row order and own columns kept", [r.split("\t")[:6] for r in out[1:4]],
+rows = [dict(zip(head, r.split("\t"))) for r in out[1:]]
+check("wombat freq: the table's columns, then the frequencies", head,
+      ["#CHROM", "POS", "REF", "ALT", "sample", "score"] + [f"freq_{c}" for c in WOMBAT_COLUMNS])
+check("wombat freq: row order and own columns kept", [r.split("\t")[:6] for r in out[1:4]],
       [["chr1", "500", "G", "T", "S1", "007"], ["chr1", "100", "A", "G", "C1", "1.50"], ["chr1", "300", "T", "C", "F1", ""]])
-row100 = dict(zip(head, out[2].split("\t")))
-check("wombat: the frequencies", (row100["freq_ac"], row100["freq_an"], row100["freq_n_families"], row100["freq_grpmax"]),
-      ("3", "10", "2", "eur"))
-check("wombat: nothing where the variant is not counted", dict(zip(head, out[3].split("\t")))["freq_ac"], "")
-check("wombat: the JSON names the version", {k: json.load(open("cohort.results.freq.json"))[k] for k in ("version", "rows", "rows_with_frequencies")},
-      {"version": 2, "rows": 3, "rows_with_frequencies": 2})
+v2 = sites("v2")
+for r in rows[:3]:
+    key = (r["#CHROM"], int(r["POS"]), r["REF"], r["ALT"])
+    if key in v2:
+        want = {f"freq_{c}": "" if v2[key][c] is None else
+                (f"{v2[key][c]:.6f}".rstrip("0").rstrip(".") if isinstance(v2[key][c], float) else str(v2[key][c]))
+                for c in WOMBAT_COLUMNS}
+        got = {c: r[c] for c in want}
+        got = {c: (f"{float(v):.6f}".rstrip("0").rstrip(".") if c.endswith("af") and v else v) for c, v in got.items()}
+        check(f"wombat freq: the site {key[1]} as sites.parquet has it", got, want)
+    else:
+        an_all, an_f = ft.an_at("v2", key[0], [key[1]])
+        fix = pl.read_parquet("v2/counts.parquet").filter(
+            (pl.col("chrom") == key[0]) & (pl.col("pos") == key[1]) & (pl.col("ref") == key[2]) & (pl.col("alt") == key[3]))
+        fix_all = int(fix["an_fix"].sum()) if fix.height else 0
+        fix_f = int(fix["f_an_fix"].sum()) if fix.height else 0
+        an, f_an = int(an_all[0]) - fix_all, int(an_f[0]) - fix_f
+        check(f"wombat freq: counted with no site at {key[1]}",
+              (r["freq_ac"], r["freq_an"], r["freq_af"], r["freq_f_ac"], r["freq_f_an"], r["freq_n_families"], r["freq_grpmax"]),
+              ("0", str(an), "0.000000" if an > 0 else "", "0", str(f_an), "0", ""))
+check("wombat freq: a site and a counted variant with no site among the rows",
+      sorted((r["#CHROM"], int(r["POS"]), r["REF"], r["ALT"]) in v2 for r in rows[:3]), [False, True, True])
+for r in rows[3:]:
+    check(f"wombat freq: nothing where the variant is not counted ({r['#CHROM']} {r['ALT']})",
+          {r[f"freq_{c}"] for c in WOMBAT_COLUMNS}, {""})
+info = json.load(open("cohort.results.freq.json"))
+check("wombat freq: the JSON names the version", {k: info.get(k) for k in ("label", "version", "rows", "rows_with_frequencies")},
+      {"label": json.load(open("v2/freq.json"))["label"], "version": 2, "rows": 5, "rows_with_frequencies": 2})
+check("wombat freq: the JSON says the AN was filled (the planner's mark)", info.get("keys_from_an"), 1)
 
 if failures:
     print("\n".join(failures))
