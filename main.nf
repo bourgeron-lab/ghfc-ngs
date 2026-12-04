@@ -745,6 +745,24 @@ def validateParams() {
             recordFailedRun("invalid freq_label")
             exit 1, "ERROR: freq_label '${params.freq_label}' may only hold letters, digits, '.', '_' and '-': it is part of every frequency file name"
         }
+        if (params.freq_snapshot) {
+            if (!(params.freq_snapshot.toString() ==~ /[A-Za-z0-9_.-]+/)) {
+                recordFailedRun("invalid freq_snapshot")
+                exit 1, "ERROR: freq_snapshot '${params.freq_snapshot}' may only hold letters, digits, '.', '_' and '-': it names a directory"
+            }
+            def snapshot_dir = new File("${params.data}/cohorts/${params.cohort_name}/freq/${params.freq_label}/snapshots/${params.freq_snapshot}")
+            if (snapshot_dir.exists()) {
+                recordFailedRun("freq_snapshot exists")
+                exit 1, "ERROR: freq_snapshot '${params.freq_snapshot}' exists (${snapshot_dir}): a snapshot is never replaced; choose another name, or delete it first"
+            }
+        }
+        if (params.freq_exclude) {
+            def problem = freqReadExclude(params.freq_exclude.toString())[1]
+            if (problem) {
+                recordFailedRun("invalid freq_exclude")
+                exit 1, "ERROR: freq_exclude ${params.freq_exclude}: ${problem}"
+            }
+        }
         if (!new File("${params.ref}.fai").isFile()) {
             recordFailedRun("freq reference index not found")
             exit 1, "ERROR: the 'freq' step cannot find the reference index ${params.ref}.fai"
@@ -1836,13 +1854,15 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         // version holds; share_files: family -> its share.tsv and counts file on disk;
         // old_share_files: the counts files the current version's manifest names, on disk;
         // cohort_masks: every sample whose mask the cohort pass may read; previous: the current
-        // version's directory, null for none; excluded: sample -> why it is not counted.
+        // version's directory, null for none; excluded: sample -> why the QC tables leave it out;
+        // manual: [family, sample, reason] left out by freq_exclude; policy: the rules and every
+        // member not counted, with why, for the version's excluded.tsv and freq.json.
         freq: [mask_needed: planBucket(), mask_existing: planBucket(), no_gvcf: planBucket(),
                need_family: planBucket(), family_existing: planBucket(), edited: planBucket(), no_rare: planBucket(),
                no_counted: planBucket(), rare_from_run: planBucket(), counted: [:], mask_families: [:], snapshots: [:],
                share_families: planBucket(), share_files: [:], old_share_files: planBucket(), cohort_masks: planBucket(),
                previous: null, current_version: null, next_version: 1, need_cohort: false, excluded: [:],
-               wombat_needed: planBucket(), wombat_existing: planBucket(), wombat_tables: [:]],
+               manual: [], policy: '', wombat_needed: planBucket(), wombat_existing: planBucket(), wombat_tables: [:]],
         denovo: [eligible: planBucket(), need_family: planBucket(), family_existing: planBucket(), edited: planBucket(), waiting: planBucket(),
                  need_cohort: false, cohort_edited: false, wombat_from_run: planBucket(), crams: [:], bedgraphs: [:],
                  crams_from_run: planBucket(), bedgraphs_from_run: planBucket(),
@@ -3030,8 +3050,10 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
     // from its gVCF, each family's share of its rare split, and the cohort's accumulators. A mask
     // is made when missing, older than its gVCF or its gVCF is called in this run. A family is
     // counted when its rare split exists or is made in this run; a member when it has a gVCF and
-    // is not left out by the cohort's QC tables on disk (CELL_LINE; POSSIBLE_CONTAMINATION high;
-    // of a DUPLICATE_OR_MZ or MZ_TWIN_CANDIDATE pair, the ID that sorts last). Ploidy on chrX
+    // is not left out by freq_exclude (a sample, or every member of a family) or by the cohort's QC
+    // tables on disk (CELL_LINE; POSSIBLE_CONTAMINATION high; of a DUPLICATE_OR_MZ or
+    // MZ_TWIN_CANDIDATE pair, the ID that sorts last). Left out of the counts only: the member
+    // stays in the cohort and in every other step. Ploidy on chrX
     // from the family's sample QC karyotype, else the pedigree sex. Founders: counted members
     // with no counted parent. Planned after the annotation and the QC steps.
     if ('freq' in RunContext.steps) {
@@ -3087,6 +3109,16 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             }
         }
         fq.excluded = excluded
+        // Left out by hand (freq_exclude): a sample, or every member of a family
+        def manual_samples = [:]
+        def manual_families = [:]
+        if (params.freq_exclude) {
+            freqReadExclude(params.freq_exclude.toString())[0].each { r ->
+                if (r.sample) manual_samples[r.sample] = r.reason
+                else manual_families[r.family] = r.reason
+            }
+        }
+        def not_counted = []
 
         def rows_by_family = [:]
         InputsSnapshot.pedigreeRows(new File(RunContext.state.pedigree_file.toString()).readLines()).each { row ->
@@ -3121,6 +3153,8 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             }
             def reason = { barcode ->
                 if (!(barcode in fq.mask_needed || barcode in fq.mask_existing)) return 'no_gvcf'
+                def manual = manual_samples[barcode] ?: manual_families[fid]
+                if (manual) return "manual: ${manual}".toString()
                 return excluded[barcode]
             }
             def regions = [:]
@@ -3141,6 +3175,7 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
                 def ancestry = (regions[row[1]] ?: '.').toString()
                 def platform = (platforms[row[1]] ?: '.').toString()
                 if (!why) counted << [sample: row[1], px: px, ppar: ppar, founder: founder, ancestry: ancestry, platform: platform]
+                else not_counted << [fid.toString(), row[1].toString(), why.toString()]
                 // The phenotype (row[5]) is left out: it does not change what is counted
                 row.take(5) + [why ? 'no' : 'yes', why ?: '.', px.toString(), ppar.toString(), source, founder ? 'yes' : 'no',
                                ancestry, platform]
@@ -3186,6 +3221,21 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
                 }
             }
         }
+        fq.manual = not_counted.findAll { r -> r[2].startsWith('manual: ') }
+        // The policy the next version is built under: the rules in force and every member of a
+        // family with a rare split that is not counted, with why
+        def rules = []
+        if (params.freq_exclude) {
+            rules << ['manual', "freq_exclude ${params.freq_exclude} (sha256 ${freqSha256(new File(params.freq_exclude.toString()))})"]
+        }
+        if (params.genomeqc_label) rules << ['cell_line', "genome QC flag CELL_LINE (${params.genomeqc_label})"]
+        if (params.sampleqc_label) {
+            rules << ['contamination', "sample QC flag POSSIBLE_CONTAMINATION of severity high (${params.sampleqc_label})"]
+            rules << ['duplicate_or_mz', "sample QC flag DUPLICATE_OR_MZ or MZ_TWIN_CANDIDATE: the sample ID that sorts last (${params.sampleqc_label})"]
+        }
+        rules << ['no_gvcf', 'no gVCF']
+        fq.policy = (rules.collect { r -> "#rule\t${r[0]}\t${r[1]}" } + ['family\tsample\treason'] +
+                     not_counted.sort().collect { r -> r.join('\t') }).join('\n') + '\n'
 
         // The current version: the one the `current` pointer names (written when a run ends,
         // after publishing), else the highest v<N> with a freq.json. A new version is numbered
@@ -3375,6 +3425,10 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
     if (analysis_plan.freq.no_rare) {
         // Not an error: the accumulators hold the families with a rare split, and freq.json says how many
         log.warn "${analysis_plan.freq.no_rare.size()} families have no rare split (the annotation step makes it) and are left out of the cohort frequencies: ${analysis_plan.freq.no_rare.take(50).join(', ')}${analysis_plan.freq.no_rare.size() > 50 ? ' and others' : ''}"
+    }
+    if (analysis_plan.freq.manual) {
+        def manual = analysis_plan.freq.manual
+        log.info "Left out of the cohort frequencies by freq_exclude: ${manual.size()} samples of ${manual.collect { r -> r[0] }.unique().size()} families: ${manual.collect { r -> r[1] }.take(50).join(', ')}${manual.size() > 50 ? ' and others' : ''}"
     }
     if (analysis_plan.freq.excluded) {
         log.info "Samples left out of the cohort frequencies by the QC tables: ${analysis_plan.freq.excluded.collect { barcode, why -> "${barcode} (${why})" }.take(50).join(', ')}${analysis_plan.freq.excluded.size() > 50 ? ' and others' : ''}"
@@ -4192,11 +4246,94 @@ def freqSettleVersions() {
     tmp.text = "v${current}\n"
     java.nio.file.Files.move(tmp.toPath(), pointer.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING,
                              java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+    // A snapshot: the current version under a name, with the cohort Wombat tables joined with it
+    if (params.freq_snapshot) {
+        freqWriteSnapshot(dir, params.freq_snapshot.toString(), current)
+    }
     def below = complete.findAll { n -> n < current }
-    def keep = [current] + (below ? [below.max()] : [])
+    def keep = [current] + (below ? [below.max()] : []) + freqSnapshotVersions(dir)
     def gone = version_dirs.findAll { f -> !((f.name.substring(1) as int) in keep) }
     gone.each { f -> f.deleteDir() }
     if (gone) log.info "Cohort frequencies: current v${current}; deleted ${gone.collect { f -> f.name }.sort().join(', ')}"
+}
+
+// The versions named by the snapshots under a label's directory: never pruned
+def freqSnapshotVersions(File dir) {
+    def snapshots = new File(dir, 'snapshots')
+    if (!snapshots.isDirectory()) return []
+    return (snapshots.listFiles() ?: []).collect { s -> new File(s, 'version') }.findAll { f -> f.isFile() }
+        .collect { f -> f.text.trim() }.findAll { v -> v ==~ /v\d+/ }.collect { v -> v.substring(1) as int }
+}
+
+// snapshots/<name>/: `version` (v<N>, which pruning keeps), `snapshot.json`, and a copy of each cohort
+// Wombat table with the frequencies that was joined with that version. Written once: a name that
+// exists is left as it is.
+def freqWriteSnapshot(File dir, String name, int version) {
+    def snap = new File(dir, "snapshots/${name}")
+    if (snap.exists()) {
+        log.warn "Cohort frequencies: snapshot ${name} exists, left as it is"
+        return
+    }
+    def tmp = new File(dir, "snapshots/.${name}.tmp")
+    if (tmp.exists()) tmp.deleteDir()
+    new File(tmp, 'wombat').mkdirs()
+    def copied = []
+    def slurper = new groovy.json.JsonSlurper()
+    def wombat = new File(dir, 'wombat')
+    (wombat.listFiles() ?: []).findAll { f -> f.name.endsWith('.json') }.sort { f -> f.name }.each { meta ->
+        def table = new File(wombat, meta.name.replaceAll(/\.json$/, '.tsv'))
+        def joined = null
+        try { joined = slurper.parse(meta) } catch (Exception ignored) { return }
+        if (table.isFile() && joined?.version == version) {
+            [meta, table].each { f ->
+                java.nio.file.Files.copy(f.toPath(), new File(tmp, "wombat/${f.name}").toPath())
+            }
+            copied << table.name
+        }
+    }
+    new File(tmp, 'version').text = "v${version}\n"
+    new File(tmp, 'snapshot.json').text = groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson([
+        name: name, label: params.freq_label.toString(), cohort: params.cohort_name.toString(), version: version,
+        created: new Date().format("yyyy-MM-dd'T'HH:mm:ssXXX"), pipeline_commit: workflow.commitId ?: null,
+        wombat_tables: copied])) + '\n'
+    java.nio.file.Files.move(tmp.toPath(), snap.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+    log.info "Cohort frequencies: snapshot ${name} = v${version}, with ${copied.size()} cohort Wombat tables"
+}
+
+// freq_exclude: a TSV with the columns family, sample and reason (others ignored; # lines are
+// comments). A row with a sample leaves that sample out of the cohort frequencies; a row whose
+// sample is empty or '.' leaves out every member of the family. Returns [rows, problem]: rows of
+// [family, sample, reason] (sample null for a family), problem null when the file is sound.
+def freqReadExclude(String path) {
+    def f = new File(path)
+    if (!f.isFile()) return [[], 'not found']
+    def lines = f.readLines().findAll { line -> line.trim() && !line.startsWith('#') }
+    if (!lines) return [[], 'no header line (family, sample, reason)']
+    def header = lines[0].split('\t', -1).collect { c -> c.trim() }
+    def missing = ['family', 'sample', 'reason'].findAll { c -> !(c in header) }
+    if (missing) return [[], "no ${missing.join(', ')} column (the header is: ${header.join(', ')})"]
+    def rows = []
+    def problems = []
+    lines.drop(1).eachWithIndex { line, i ->
+        def cells = line.split('\t', -1)
+        def at = { name ->
+            def j = header.indexOf(name)
+            def value = j < cells.size() ? cells[j].trim() : ''
+            return value == '.' ? '' : value
+        }
+        def family = at.call('family')
+        def sample = at.call('sample')
+        def reason = at.call('reason')
+        if (!family && !sample) problems << "line ${i + 2}: neither a family nor a sample"
+        else if (!reason) problems << "line ${i + 2}: no reason"
+        else rows << [family: family ?: null, sample: sample ?: null, reason: reason]
+    }
+    return [rows, problems ? problems.take(5).join('; ') : null]
+}
+
+// A small file's SHA-256, read whole
+def freqSha256(File f) {
+    return java.security.MessageDigest.getInstance('SHA-256').digest(f.bytes).collect { b -> String.format('%02x', b) }.join()
 }
 
 // The body of the workflow.onComplete handler, which the entry workflow registers. A function

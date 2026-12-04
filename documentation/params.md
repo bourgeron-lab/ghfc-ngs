@@ -48,7 +48,7 @@ The example files are full of `""`, and it means three different things:
 
 ## Every key, A to Z
 
-97 keys are read by the code; 20 more are in circulation and do nothing. Everything either
+99 keys are read by the code; 20 more are in circulation and do nothing. Everything either
 program can see is in this table. A key that is not here is not read by anything.
 
 📄 marks a key whose value becomes part of output filenames — see
@@ -99,8 +99,10 @@ program can see is in this table. A key that is not here is not read by anything
 | `expansionhunter_thresholds` | `expansionhunter` | [ExpansionHunter](#expansionhunter) |
 | `extractor_tsvs_list` | `extractor` | [Extractor](#extractor) |
 | `fastq_pattern` | `alignment` | [Input discovery](#input-discovery) |
+| `freq_exclude` | `freq` | [Cohort frequencies](#cohort-frequencies) |
 | `freq_label` 📄 | `freq` — **required** | [Cohort frequencies](#cohort-frequencies) |
 | `freq_rebuild` | `freq` | [Cohort frequencies](#cohort-frequencies) |
+| `freq_snapshot` | `freq` | [Cohort frequencies](#cohort-frequencies) |
 | `fastvep_cache_dir` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) |
 | `fastvep_fasta` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) |
 | `fastvep_gff3` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) |
@@ -1072,8 +1074,10 @@ family and cohort tasks run in the sample QC image; parent of origin in `fclique
 
 | Key | Type | Default | Description |
 |---|---|---|---|
+| `freq_exclude` | file | `""` | A TSV with the columns `family`, `sample` and `reason` (`#` lines are comments): a row with a `sample` leaves that sample out of the cohort frequencies, a row whose `sample` is empty or `.` every member of the `family`. For decisions the QC tables do not make (a side project, a batch); the samples stay in the cohort and in every other step. The reason is recorded with each version; a row without one is refused. |
 | `freq_label` 📄 | string | `"freq_v1"` | Label in the share and accumulator file names: `families/.../freq/<FID>.<label>.*` and `cohorts/<cohort>/freq/<label>/`. Letters, digits, `.`, `_` and `-` only. A new label starts the accumulators from scratch. |
 | `freq_rebuild` | boolean | `false` | Build the next accumulator version from scratch rather than update the current one. |
+| `freq_snapshot` | string | `""` | When the run ends successfully, name a snapshot of the current version: `cohorts/<cohort>/freq/<label>/snapshots/<name>/`, a version that pruning keeps, for numbers that must not move (a paper, a data freeze). A date is a good name. Letters, digits, `.`, `_` and `-` only; a name that exists is refused. |
 
 Also read: `ref` (**required**, its `.fai` gives the chromosome lengths), `sampleqc_label` and
 `genomeqc_label` (the cohort's QC tables, for who is left out and each sample's platform, and
@@ -1095,9 +1099,12 @@ Wombat tables to join). The plan, measurements and limits are in
   agrees with its genotypes. `<key>` is the counts file's checksum, so a rebuilt family's old
   share stays on disk for the cohort to subtract; `share.tsv` names the current one and lists
   the counted members with their mask checksums, ploidies and founder status.
-- **Who counts.** The rare split's members with a mask, less, from the cohort's tables on disk
-  when the run is planned: `CELL_LINE` (genome QC), `POSSIBLE_CONTAMINATION` of severity high
-  (sample QC), and of a `DUPLICATE_OR_MZ` or `MZ_TWIN_CANDIDATE` pair the ID that sorts last.
+- **Who counts.** The rare split's members with a mask, less those `freq_exclude` lists (by
+  sample or by family) and, from the cohort's tables on disk when the run is planned:
+  `CELL_LINE` (genome QC), `POSSIBLE_CONTAMINATION` of severity high (sample QC), and of a
+  `DUPLICATE_OR_MZ` or `MZ_TWIN_CANDIDATE` pair the ID that sorts last. Left out of the counts
+  only: such a sample stays in the cohort, and a contaminated parent still serves its child's
+  de novo calls. A family with no member left is left out of the accumulators.
   chrX ploidy from the family's sample QC karyotype, else the pedigree sex (XY and X0: 1 outside
   the PARs; unknown: not counted on chrX). chrY and chrM are not counted. **Founders**: counted
   members with no counted parent; filter on the founder AF and the carrier families, since the
@@ -1125,17 +1132,35 @@ Wombat tables to join). The plan, measurements and limits are in
     chrX (`all`, `founders`, and `<stratum>.all`, `<stratum>.founders`), as zstd frames of 1 Mb
     of `uint16`, so a reader decompresses only the megabase it needs;
   - `manifest.tsv` (one row per counted member of each family, with the share and mask
-    checksums and its raw labels) and `freq.json` (label, format, version, families, samples,
-    founders, samples per stratum, sites, whether built from scratch and why), written last.
+    checksums and its raw labels), `excluded.tsv` (`family sample reason` of every member of a
+    counted family's pedigree who is not counted: `manual: <reason>` for `freq_exclude`,
+    `cell_line`, `contamination`, `duplicate_or_mz`, `no_gvcf`) and `freq.json` (label, format,
+    version, families, samples, founders, samples per stratum, sites, whether built from scratch
+    and why, and `policy`: the rules in force, with the `freq_exclude` file's path and checksum,
+    and how many members each reason left out), written last.
 - **Versions.** `current` is written when a run ends, after publishing has finished; then every
   version but the current one and the one before it is deleted, as is a copy a killed run left
   incomplete. Readers follow `current`.
+- **Snapshots.** With `freq_snapshot: <name>`, a successful run ends by writing
+  `cohorts/<cohort>/freq/<label>/snapshots/<name>/`: `version` (`v<N>`, the current one),
+  `snapshot.json` (name, label, cohort, version, date, pipeline commit) and `wombat/`, a copy of
+  each cohort Wombat table with the frequencies joined with that version. The version named by
+  any snapshot is never pruned. A snapshot is never replaced; delete its directory to release its
+  version, which the next run then prunes.
+- **A cohort of cohorts.** The accumulators of a cohort whose pedigree lists the families of
+  several cohorts (for example a `GHFC-ALL` grown family by family once their QC passes) pool
+  them: the families tree, masks and shares are shared, so such a cohort only adds its own
+  accumulators, and a family listed in two cohorts counts once in it. Its exclusions and
+  platforms come from its own QC tables (`cohorts/<cohort>/qc/`), so run `sampleqc` and
+  `genomeqc` on it too: sample QC then finds duplicates across the cohorts it pools.
 - **Cohort Wombat tables with the frequencies:**
   `cohorts/<cohort>/freq/<label>/wombat/<cohort>.rare.<vep>.annotated.<config>.results.<label>.tsv`,
   one per Wombat config: the cohort table with `freq_ac freq_an freq_af freq_n_families`, the same
   for founders (`freq_f_*`) and the group maximum (`freq_grpmax freq_grpmax_af freq_f_grpmax
   freq_f_grpmax_af`) added at the end of every row, its own columns unchanged. The counts include
-  the row's own family. A `.json` beside it names the version joined.
+  the row's own family. A counted variant (chr1-22 or chrX, biallelic) with no site gets AC 0 and
+  its AN from the AN arrays. Joined by pywombat's `wombat freq`. A `.json` beside it names the
+  version joined.
 - **Updates.** A new version adds the shares and masks that are new and subtracts those that left
   or changed, without reading the other families; an AN array whose stratum has nobody coming or
   going is copied as it is. From scratch with `freq_rebuild`, with no current version, under a

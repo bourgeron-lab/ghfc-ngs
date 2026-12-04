@@ -1,8 +1,8 @@
 # Plan: a `freq` step, cohort allele frequencies with denominators
 
-Status: **increment 1 merged (#89, 2026-12-03); increment 2 (section 10) on branch
-`freq-increment-2`**. Written 2026-12-03 against `main` at `36855a8` (#86). The choices of
-sections 8 and 10 were made by the user on 2026-12-03.
+Status: **increments 1 and 2 merged (#89, #90; pywombat's `wombat freq` in #91); increment 3
+(section 11) on branch `freq-increment-3`**. Written 2026-12-03 against `main` at `36855a8` (#86).
+The choices of sections 8, 10 and 11 were made by the user on 2026-12-03 and 2026-12-04.
 
 ## Summary
 
@@ -100,8 +100,9 @@ The current version is the highest `v<N>` with a `freq.json`.
 ## 3. Who counts
 
 - **The members of the rare split** with a callable mask.
-- **Left out**, read from the cohort's tables on disk when the run is planned (a flag written in
-  this run counts in the next one), each with its reason in the family's snapshot:
+- **Left out**, by `freq_exclude` (section 11) or read from the cohort's tables on disk when the
+  run is planned (a flag written in this run counts in the next one), each with its reason in the
+  family's snapshot:
   - `CELL_LINE` in the genome QC samples table (`genomeqc_label`);
   - `POSSIBLE_CONTAMINATION` of severity high in the sample QC flags table (`sampleqc_label`);
   - of a pair flagged `DUPLICATE_OR_MZ` or `MZ_TWIN_CANDIDATE`, the sample whose ID sorts last, so
@@ -186,8 +187,10 @@ script, `modules/freq/scripts/freq_tables` (subcommands `mask`, `family`, `cohor
    `genomeqc`, in fixed groups), a sites-only BCF for `bcftools annotate`, sites sorted for
    readers, a `current` pointer and pruned old versions, the cohort Wombat tables with the
    frequencies. Then, each in its own repository: the genetics-viz and pywombat readers.
-3. A pooled accumulator over a list of cohorts; frozen snapshots under a dated label; AN of indels
-   over their span; chrY.
+3. **Section 11**: no pooled accumulator, a super-cohort `GHFC-ALL` instead, and the cohort build
+   made to scale to it; named snapshots of a version; exclusions by hand and the policy recorded
+   with each version. AN of indels over their span and chrY stay
+   for later.
 
 ## 10. Increment 2: strata and readers, pipeline side
 
@@ -308,3 +311,96 @@ computed; the worst case for a cohort of mixed labels.
 - `freq_tables wombat` (since replaced by pywombat's `wombat freq`) on a cohort table of 391 rows:
   2 s, 1.1 GB; every row found its site, and the table's own columns came out unchanged.
 - `sites.parquet` 20 MB, `sites.bcf` 15 MB, `counts.parquet` 12 MB at 1.47 M sites.
+
+## 11. Increment 3: GHFC-ALL and snapshots
+
+Decided by the user on 2026-12-04: no pooled accumulator over a list of cohorts. The pool is a
+cohort of its own, `GHFC-ALL`, whose pedigree grows family by family as each one's QC is checked,
+so only data that passed QC enters it. Its frequencies are that cohort's accumulators. Snapshots
+come in this increment; AN of indels over their span and chrY do not.
+
+### GHFC-ALL needs no new mechanism
+
+The families tree, the masks and the shares are per family and shared by every cohort of a data
+directory, so a cohort listing the families of several cohorts reuses them: its build only adds
+its own accumulators, and a family listed in two cohorts is one family in it. What it does need:
+
+- its own sample QC and genome QC tables (`cohorts/GHFC-ALL/qc/`), for the exclusions and
+  platforms; sample QC then also finds duplicates across the cohorts it pools;
+- a cohort build that fits in memory at its size, which increment 2's did not (below).
+
+On Maestro, 2026-12-04: 2,128 families over the cohorts of the data directory, 485 of them in
+more than one cohort.
+
+### Snapshots
+
+`freq_snapshot: <name>` makes a successful run end by writing `C/freq/<label>/snapshots/<name>/`
+after `current` moves: `version` (`v<N>`), `snapshot.json` (name, label, cohort, version, date,
+pipeline commit, the Wombat tables copied) and `wombat/`, a copy of each cohort Wombat table whose
+JSON names that version. Written in a hidden directory and moved into place.
+
+- The version a snapshot names is never pruned; deleting the snapshot's directory releases it, and
+  the next run prunes it.
+- A snapshot is never replaced: a name that exists, or one with characters other than letters,
+  digits, `.`, `_` and `-`, is refused when the run is planned.
+- The stub tests take one on the second version, check that later runs keep that version, and
+  check both refusals.
+
+### Exclusions by hand and the policy
+
+QC flags leave samples out of the counts, not out of the cohort; some decisions are not QC's (a
+side project, a batch the user decides to drop). Decided by the user on 2026-12-04: a list by
+hand, `freq_exclude`, and the policy recorded with each version.
+
+- `freq_exclude`: a TSV of `family`, `sample` and `reason`; a sample, or every member of a family
+  when `sample` is empty or `.`. Read when the run is planned and checked when it starts (a
+  missing file, column or reason is refused). The reason goes into the family's inputs snapshot
+  as `manual: <reason>`, so an edit rebuilds that family's share and the next version subtracts
+  or adds it; a family with no member left leaves the accumulators.
+- Each version holds `excluded.tsv`, every member of a counted family's pedigree who is not
+  counted and why, and `freq.json` a `policy`: the rules in force (with the list's path and
+  checksum) and the count per reason. A snapshot keeps its version, so it keeps both.
+- The QC rules stay as they were: `CELL_LINE` (1 EBV genome per cell or more), CHARR 0.05 or
+  more, one of each duplicate or MZ pair. Kept in, by the user's decision: CHARR 0.02-0.05, EBV
+  traces, low depth (the masks take a weak genome out of AN where it is weak), the 100 bp
+  PCR-free genomes, and the 42 PCR genomes (150 bp), to be revisited if their private rare
+  indels turn out in excess.
+- The stub tests leave a family and a sample out by hand and check `excluded.tsv`, the manifest
+  and that no other step reruns; the unit test checks `excluded.tsv` and `freq.json`.
+
+### Scaling the cohort build
+
+Measured on Maestro (2026-12-04, families of one cohort added in a fixed order, distinct
+`chrom pos ref alt` keys over their rare splits, whole genome):
+
+| Families | 10 | 25 | 50 | 100 | 200 |
+|---|---|---|---|---|---|
+| Distinct keys | 1.7 M | 4.9 M | 8.5 M | 15.4 M | 25.0 M |
+
+Doubling from 100 to 200 families multiplied the keys by 1.6; if that keeps falling slowly, 2,000
+families hold about 100 to 125 M keys, 8 to 10 M of them on chr1.
+
+Increment 2 summed a chromosome's counts with one Polars group-by over every share: about 5 times
+the result's size in memory. On 500 synthetic chr1 shares (4.56 M keys, a 2.27 GB result) that
+peaked at 14.6 GB; summing 64 shares at a time into an int32 running total brought it to 12 GB;
+at 8 to 10 M keys it would pass the step's 16 GB. Now:
+
+- **Two passes.** The distinct keys first (64 parts at a time, keys only), sorted; then each
+  part's columns added into one int32 array per column, at the rows its keys hold in the sorted
+  keys, found by a 64-bit hash of `pos ref alt` (a seed under which two keys collide is
+  replaced). Memory holds about the result and one part. A column all zero in a part is skipped.
+- **A part read in pieces.** A million rows at a time, from the row groups whose `chrom`
+  statistics may hold the chromosome; `counts.parquet` is written one chromosome at a time, so an
+  update reads only that chromosome's rows of the previous version.
+- **Written per chromosome.** `counts.parquet`, `sites.parquet` and `sites.bcf` are streamed
+  chromosome by chromosome, never the whole genome in memory; the sites table is the counts table
+  itself, not a copy, when every key has AC > 0.
+
+On the same 500 synthetic shares: the same table as before, 5 s, a 2.89 GB peak. On random
+multi-chromosome parts with indels, families taken out and a previous `counts.parquet` read
+back, the two summings gave identical tables.
+
+Expected for about 2,000 families: 6 to 7 GB for chr1's counts, plus the AN arrays of one
+stratum and up to 4 GB of cached masks, so the current 16 GB (24 GB on a retry) holds. A build
+from scratch computes about 6,000 masks' AN; scaled from section 10's 46 genomes, 4 to 11 hours
+on one core within the 24 h limit. An update adds or removes a few families and takes minutes.
