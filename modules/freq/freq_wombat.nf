@@ -2,7 +2,7 @@
 
 /*
  * Cohort frequencies: a cohort Wombat table with the frequencies
- * The cohort table, left-joined with the current version's sites table
+ * The cohort table, annotated by pywombat (wombat freq) with the current version's accumulators
  */
 
 nextflow.enable.dsl=2
@@ -10,10 +10,13 @@ nextflow.enable.dsl=2
 process FREQ_WOMBAT {
   /*
   Write a copy of one cohort Wombat table with the frequencies of one version of the cohort's
-  accumulators (freq_tables wombat): freq_ac, freq_an, freq_af, freq_n_families, the same for
-  founders, and the ancestry group maximum, at the end of every row. The table's own columns
-  are written back as they were read. A JSON beside it names the version joined, so the planner
-  remakes the copy when the current version changes.
+  accumulators, through pywombat's wombat freq (the one implementation of the join, also behind
+  wombat filter --freq): freq_ac, freq_an, freq_af, freq_n_families, the same for founders, and
+  the ancestry group maximum, at the end of every row. A row with a site in sites.parquet gets its
+  columns; a counted variant (chr1-22, chrX, biallelic) with no site gets AC 0 and its AN from the
+  AN arrays (less the an_fix of counts.parquet); a variant the accumulators do not count gets
+  nothing. The table's own columns are written back as they were read. A JSON beside it names the
+  version joined, so the planner remakes the copy when the current version changes.
 
   Parameters
   ----------
@@ -23,14 +26,10 @@ process FREQ_WOMBAT {
     Wombat config name
   table : path
     The cohort Wombat table (<cohort>.rare.<vep>.annotated.<config>.results.tsv)
-  sites : path
-    The version's sites.parquet
-  info : path
-    The version's freq.json
+  version_dir : path
+    The version directory (v<N>: sites.parquet, an/, counts.parquet, freq.json), staged whole
   label : val
     freq_label
-  tables_script : path
-    freq_tables
 
   Returns
   -------
@@ -46,8 +45,7 @@ process FREQ_WOMBAT {
   label 'freq_wombat'
 
   input:
-  tuple val(cohort), val(config), path(table), path(sites, stageAs: 'freq/sites.parquet'),
-        path(info, stageAs: 'freq/freq.json'), val(label), path(tables_script)
+  tuple val(cohort), val(config), path(table), path(version_dir), val(label)
 
   output:
   tuple val(config), path("*.${label}.tsv"), path("*.${label}.json"), emit: table
@@ -57,19 +55,18 @@ process FREQ_WOMBAT {
   """
   set -euo pipefail
 
-  python3 ${tables_script} wombat \\
-      --table ${table} \\
-      --sites freq/sites.parquet \\
-      --info freq/freq.json \\
-      --out ${base}.${label}.tsv \\
-      --out-json ${base}.${label}.json
+  wombat freq ${table} \\
+      --freq ${version_dir} \\
+      -o ${base}.${label}.tsv \\
+      --out-json ${base}.${label}.json \\
+      -v
   """
 
   stub:
   def base = table.name.replaceAll(/\.tsv$/, '')
   """
-  version=\$(sed -n 's/.*"version": *\\([0-9][0-9]*\\).*/\\1/p' freq/freq.json | head -n 1)
+  version=\$(sed -n 's/.*"version": *\\([0-9][0-9]*\\).*/\\1/p' ${version_dir}/freq.json | head -n 1)
   head -n 1 ${table} > ${base}.${label}.tsv
-  printf '{"label": "${label}", "version": %s}\\n' "\${version}" > ${base}.${label}.json
+  printf '{"label": "${label}", "version": %s, "keys_from_an": 0}\\n' "\${version}" > ${base}.${label}.json
   """
 }

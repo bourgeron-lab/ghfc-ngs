@@ -158,14 +158,16 @@ workflow FREQ {
                 .filter { _cohort, config, output_name, _tsv -> config in fq.wombat_needed && !fq.wombat_tables[config] && output_name == 'results' }
                 .map { _cohort, config, _output_name, tsv -> tuple(config, tsv) })
         // The version: this run's, or the current one on disk
+        // The version directory, staged whole: wombat freq reads sites.parquet, an/, counts.parquet
+        // and freq.json
         if (fq.need_cohort) {
-            wombat_version = cohort_output.map { _cohort, dir -> tuple(dir.resolve('sites.parquet'), dir.resolve('freq.json')) }
+            wombat_version = cohort_output.map { _cohort, dir -> dir }
         } else {
-            wombat_version = channel.value(tuple(file("${fq.previous}/sites.parquet"), file("${fq.previous}/freq.json")))
+            wombat_version = channel.value(file(fq.previous))
         }
         FREQ_WOMBAT(wombat_tables
             .combine(wombat_version)
-            .map { config, table, sites, info -> tuple(params.cohort_name, config, table, sites, info, label, tables_script) })
+            .map { config, table, version_dir -> tuple(params.cohort_name, config, table, version_dir, label) })
         wombat_output = FREQ_WOMBAT.out.table
     } else {
         wombat_output = channel.empty()
