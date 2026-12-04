@@ -214,9 +214,12 @@ flowchart TB
         freq_family_call["freq_tables family (AC, an_fix; all members and founders)"]
         freq_family["families/**{FID}**/freq/**{FID}**.**{label}**.{share.tsv,inputs.tsv,counts.*.parquet}"]:::of
         freq_cohort_call["freq_tables cohort (previous version + new shares and masks − old ones)"]
-        freq_cohort["cohorts/**{cohort}**/freq/**{label}**/v**{N}**/ (sites, counts, AN arrays, manifest)"]:::oc
+        freq_cohort["cohorts/**{cohort}**/freq/**{label}**/v**{N}**/ (sites.parquet, sites.bcf, counts, AN arrays per stratum, manifest) + current"]:::oc
+        freq_wombat_call["freq_tables wombat (cohort Wombat table ⟕ sites)"]
+        freq_wombat["cohorts/**{cohort}**/freq/**{label}**/wombat/**{table}**.**{label}**.tsv"]:::oc
         freq_mask_call --> freq_mask --> freq_family_call --> freq_family --> freq_cohort_call --> freq_cohort
         freq_mask --> freq_cohort_call
+        freq_cohort --> freq_wombat_call --> freq_wombat
     end
 
     subgraph wisecondorx [**WisecondorX**]
@@ -241,6 +244,8 @@ flowchart TB
     dv_vcf ==> freq_mask_call
     annotation_rare_vcf ==> freq_family_call
     gqc_cohort -.-> freq_family_call
+    anc_family_tsv -.-> freq_family_call
+    annotation_rare_file -.-> freq_wombat_call
     cnv_sample -.-> sqc_family_relate
     glnexus_vcf -.-> sqc_family_relate
     glnexus_vcf ==> upd_family_call

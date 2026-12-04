@@ -1,7 +1,8 @@
 # Plan: a `freq` step, cohort allele frequencies with denominators
 
-Status: **plan agreed; increment 1 implemented on branch `freq-step`**. Written 2026-12-03 against
-`main` at `36855a8` (#86). The choices of section 8 were made by the user on 2026-12-03.
+Status: **increment 1 merged (#89, 2026-12-03); increment 2 (section 10) on branch
+`freq-increment-2`**. Written 2026-12-03 against `main` at `36855a8` (#86). The choices of
+sections 8 and 10 were made by the user on 2026-12-03.
 
 ## Summary
 
@@ -179,9 +180,118 @@ script, `modules/freq/scripts/freq_tables` (subcommands `mask`, `family`, `cohor
 
 ## 9. Increments
 
-1. **Now**: masks, family shares, per-cohort accumulators with incremental update, `lookup`.
-2. Strata (ancestry region from `ancestry`, platform from `genomeqc`, small groups pooled), the
-   readers (genetics-viz, pywombat, the cohort Wombat table), a sites-only BCF for `bcftools
-   annotate` and tabix lookups.
+1. **Done (#89)**: masks, family shares, per-cohort accumulators with incremental update,
+   `lookup`.
+2. **Pipeline side now** (section 10): strata (ancestry region from `ancestry`, platform from
+   `genomeqc`, in fixed groups), a sites-only BCF for `bcftools annotate`, sites sorted for
+   readers, a `current` pointer and pruned old versions, the cohort Wombat tables with the
+   frequencies. Then, each in its own repository: the genetics-viz and pywombat readers.
 3. A pooled accumulator over a list of cohorts; frozen snapshots under a dated label; AN of indels
    over their span; chrY.
+
+## 10. Increment 2: strata and readers, pipeline side
+
+Decided by the user on 2026-12-03: the pipeline side in one PR (the genetics-viz and pywombat
+readers later, in their repositories); two partitions, ancestry and platform; all members and
+founders in each stratum; the current and the previous version kept, older ones deleted.
+
+### Strata
+
+Two partitions, each a set of **fixed groups**, so a stratum does not change as a cohort grows:
+
+| Partition | Label read from | Groups |
+|---|---|---|
+| ancestry | `region` of the family's `F/ancestry/<FID>.<ancestry_panel_name>.ancestry.tsv` | `anc_eur`, `anc_afr`, `anc_amr`, `anc_maghreb`, `anc_other` (MID, CSA, EAS, OCE, outliers: about 180 of 3,900 genomes, too few each for an AF) |
+| platform | `platform` of the cohort's `C/qc/<cohort>.<genomeqc_label>.samples.tsv` | `plat_hiseq_x`, `plat_novaseq_6000`, `plat_novaseq_x`, `plat_other` (HiSeq 2000/2500, DNBSEQ, mixed) |
+
+- A member with no label (no table, `unknown`, `NA`) is in no group of that partition: it counts in
+  the total only, so a partition's groups sum to its labelled members.
+- Labels are read when the run is planned, like the exclusions; each member's two raw labels are
+  in the family's snapshot, so a new label rebuilds the share, and the update subtracts the old
+  share and adds the new one.
+- The groups are constants of `freq_tables` (the accumulator format): changing them is a new
+  format, so the next version is built from scratch.
+
+**Counts.** Each stratum has the share's columns, for all its members and its founders:
+`anc_eur_ac`, `anc_eur_f_ac`, ... `anc_eur_carrier` counts the families with an ALT in that
+stratum. A share row is kept when any count set has an ALT or a non-zero `an_fix`.
+
+**AN.** One array per stratum and count set: `an/<chrom>.<stratum>.all.u16.zst` and
+`.founders.u16.zst`, 18 arrays more than increment 1. The update works one stratum at a time on
+each chromosome (the total, then each group): it reads the masks of the stratum's members that
+come or go, adds them to two difference arrays, and adds their cumulative sums to the previous
+arrays. Memory stays that of increment 1 (one stratum's arrays at a time), plus the masks read on
+the chromosome, kept for the strata that follow, up to 4 GB (int32 starts and ends, about 10 MB
+per genome on chr1): an update reads each mask once; a build from scratch of more than a few
+hundred genomes reads again the ones past 4 GB, up to three times (total, ancestry, platform).
+
+- A count set nobody is in (a group with no member in this version) gets an empty file and an
+  empty frame list in `an/index.json`: it reads as zeros, with no array to sum or compress.
+- A count set with the same members as one already written on that chromosome (a cohort of one
+  ancestry, a stratum where every member is a founder) gets a copy of that file.
+- Without these two and the mask cache, the first real-data build took 1,220 s on a cohort of one
+  ancestry and no platform labels: 20 arrays of cumulative sums and compression per chromosome,
+  where 2 carry information, and each mask read twice.
+
+**Sites.** Per stratum and count set: `<s>_ac <s>_an <s>_af <s>_n_hom <s>_n_hemi <s>_n_families`
+(and `<s>_f_...`). And a **group maximum** over the four named ancestry groups (not `anc_other`),
+as gnomAD's `grpmax`: `grpmax` (the group) and `grpmax_af`, and `f_grpmax`, `f_grpmax_af` on
+founders. A variant at 1% in one group is not a candidate for a dominant disorder even when rare
+overall. The platform groups are for the batch-artefact check (an AF far above the other
+platforms'); the readers compute it, at the sites they show.
+
+### Outputs for readers
+
+- `sites.parquet` is sorted by chromosome (chr1-22, chrX) and position, in row groups of 20,000
+  rows, so a reader that filters on `chrom` and `pos` reads only the row groups it needs.
+- `sites.bcf` and `sites.bcf.csi`: a sites-only BCF of the same variants, for `bcftools annotate`
+  and region lookups. INFO: `AC AN AF NHET NHOM NHEMI NFAM`, the same with `F_` for founders, and
+  `GRPMAX GRPMAX_AF F_GRPMAX F_GRPMAX_AF`. The strata stay in `sites.parquet`.
+- `C/freq/<label>/current`: one line, the name of the current version (`v<N>`). Written when the
+  run ends, after publishing has finished, so it never names a version that is still being
+  copied. Readers and the planner follow it; without it (a tree of increment 1), the highest
+  `v<N>` with a `freq.json`.
+- **Old versions.** When a run ends, every version but `current` and the highest complete one
+  below it is deleted, and so is any incomplete one (a copy that a killed run left). A new
+  version is numbered after the highest directory on disk, never over one.
+
+### The cohort Wombat tables with the frequencies
+
+A new process, `FREQ_WOMBAT`, per Wombat config: the cohort table
+`C/wombat/<cohort>.rare.<vep>.annotated.<config>.results.tsv`, left-joined on `#CHROM POS REF
+ALT` with the current version's `sites.parquet`, into
+`C/freq/<label>/wombat/<cohort>.rare.<vep>.annotated.<config>.results.<label>.tsv`. Added
+columns, at the end: `freq_ac freq_an freq_af freq_n_families freq_f_ac freq_f_an freq_f_af
+freq_f_n_families freq_grpmax freq_grpmax_af freq_f_grpmax freq_f_grpmax_af`. The counts include
+the row's own family. A JSON beside it names the version it was joined with.
+
+- Kept out of `C/wombat/`, so the cohort Wombat tables and what reads them are unchanged.
+- Remade when it is missing, when its JSON names another version than `current`, when the cohort
+  table is newer, or when the cohort table or the accumulators are made in this run.
+
+### Format
+
+The accumulators and shares go to format 2. A share of format 1 has no strata columns; the
+format is in the family snapshot, so every share is rebuilt once, and the next version is built
+from scratch (the previous version's format differs).
+
+### Measured on real data (the cohort of section 1, 2026-12-04)
+
+On Maestro in the swissknife image, one core. "Real labels": the cohort's own, one ancestry group
+(EUR) and no platform (its genome QC table predates the `platform` column), so only the total's
+arrays are computed. "Every group": synthetic labels, the families spread over the five ancestry
+groups and the members over the four platform groups and unlabelled, so all 20 arrays are
+computed; the worst case for a cohort of mixed labels.
+
+| Labels | v1 (scratch) | v2 (update, -1 family) | v2s (scratch) | v3 (update, +1 family) | Peak memory | AN size |
+|---|---|---|---|---|---|---|
+| Real | 105 s | 39 s | 95 s | 39 s | 4.4 GB | 1.1 GB |
+| Every group | 307 s | 129 s | 295 s | 133 s | 4.6 GB | 2.4 GB |
+
+- In both, v2 and v2s, and v3 and v1, have the same counts, sites and all 460 AN arrays.
+- Memory is below increment 1's 8.7 GB: the cumulative sums are taken in int32.
+- The jobs ran on different nodes than increment 1's, so the times compare only roughly with
+  section 1's; the 20 arrays cost about 3 times the total's alone.
+- `freq_tables wombat` on a cohort table of 391 rows: 2 s, 1.1 GB; every row found its site,
+  and the table's own columns came out unchanged.
+- `sites.parquet` 20 MB, `sites.bcf` 15 MB, `counts.parquet` 12 MB at 1.47 M sites.

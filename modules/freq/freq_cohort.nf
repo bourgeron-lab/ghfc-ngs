@@ -10,8 +10,9 @@ nextflow.enable.dsl=2
 process FREQ_COHORT {
   /*
   Write the next version of the cohort's accumulators (freq_tables cohort): the counts summed over
-  the families' shares, the AN arrays summed over their counted members' masks, and the sites
-  table readers join. Incremental on the current version: the shares and masks that left or
+  the families' shares, the AN arrays summed over their counted members' masks, in the total and
+  in each stratum (ancestry and platform groups), the sites table readers join, and its sites-only
+  BCF. Incremental on the current version: the shares and masks that left or
   changed are subtracted and the new ones added. From scratch with freq_rebuild, with no current
   version, or when a share or mask to subtract is gone or has changed.
 
@@ -79,11 +80,15 @@ process FREQ_COHORT {
   stub:
   """
   mkdir -p v${version}/an
-  printf 'family\\tshare\\tshare_sha256\\tsample\\tmask\\tmask_sha256\\tpx\\tppar\\tfounder\\n' > v${version}/manifest.tsv
+  printf 'family\\tshare\\tshare_sha256\\tsample\\tmask\\tmask_sha256\\tpx\\tppar\\tfounder\\tancestry\\tplatform\\n' > v${version}/manifest.tsv
   for name in ${share_tsvs.join(' ')}; do
     fid=\${name%.${label}.share.tsv}
-    awk -F'\\t' -v fid="\${fid}" '\$1 == "#share" { print fid "\\t" \$2 "\\t" \$3 "\\t.\\t.\\t.\\t0\\t0\\t0" }' "shares/\${name}" >> v${version}/manifest.tsv
+    awk -F'\\t' -v fid="\${fid}" '\$1 == "#share" { print fid "\\t" \$2 "\\t" \$3 "\\t.\\t.\\t.\\t0\\t0\\t0\\t.\\t." }' "shares/\${name}" >> v${version}/manifest.tsv
   done
-  printf '{"format": 1, "label": "${label}", "version": ${version}}\\n' > v${version}/freq.json
+  printf stub > v${version}/counts.parquet
+  printf stub > v${version}/sites.parquet
+  printf stub > v${version}/sites.bcf
+  touch v${version}/sites.bcf.csi
+  printf '{"format": 2, "label": "${label}", "version": ${version}}\\n' > v${version}/freq.json
   """
 }

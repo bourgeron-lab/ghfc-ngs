@@ -15,7 +15,14 @@
 #     record, the called genotypes of the family with one), af and n_families; then four updates
 #     (a family added, a family rebuilt with a member left out, a family removed, nothing changed)
 #     each give the same counts, sites and AN arrays as a build from scratch; a mask changed under
-#     a member to subtract makes it a build from scratch; lookup reads one frame.
+#     a member to subtract makes it a build from scratch; lookup reads one frame;
+#   - strata: each member's ancestry and platform give its groups (an unlabelled member is in
+#     none; CSA and DNBSEQ pool into the other groups); a stratum's AC and AN, the ancestry
+#     strata summing to the total when everyone is labelled, the group maximum, lookup in a
+#     stratum; a label changed updates incrementally to what a build from scratch gives;
+#   - the sites BCF carries the total, the founders and the group maximum;
+#   - wombat: a cohort Wombat table gets the freq_ columns in its own row order, with its own
+#     columns as they were and nothing where a variant is not counted.
 
 set -euo pipefail
 
@@ -124,15 +131,21 @@ famA = write_vcf("FAMA", ["F1", "M1", "C1"], [
 famB = write_vcf("FAMB", ["S1", "U1"], [
     ("chr1", 100, "A", "G", ["0/1:40:30", "0/0:40:30"]),                   # the same variant again
     ("chr1", 500, "G", "T", ["1/1:40:30", "0/1:40:30"]),
+    ("chr2", 3000, "C", "A", ["0/0:40:30", "0/1:40:30"]),                  # only U1 (CSA: anc_other) carries
     ("chrX", 2900000, "C", "T", ["0/0:40:30", "1/1:40:30"]),               # U1 of unknown sex: not counted
 ])
 
 
+# Raw labels: ancestry region and platform; "unknown" is no label
+labels = {"F1": ("EUR", "novaseq_x"), "M1": ("MAGHREB", "hiseq_x"), "C1": ("EUR", "unknown"),
+          "S1": ("AFR", "novaseq_6000"), "U1": ("CSA", "mgi_dnbseq")}
+
+
 def members(rows, path):
     with open(path, "w") as fh:
-        fh.write("sample\tmask\tpx\tppar\tfounder\n")
+        fh.write("sample\tmask\tpx\tppar\tfounder\tancestry\tplatform\n")
         for s, px, ppar, founder in rows:
-            fh.write(f"{s}\t{masks[s]}\t{px}\t{ppar}\t{founder}\n")
+            fh.write(f"{s}\t{masks[s]}\t{px}\t{ppar}\t{founder}\t{labels[s][0]}\t{labels[s][1]}\n")
     return path
 
 
@@ -158,6 +171,14 @@ check("PAR1 diploid for XY", (row["chrX", 50000]["ac"], row["chrX", 50000]["n_he
 check("non-PAR hemizygous for XY", (row["chrX", 2900000]["ac"], row["chrX", 2900000]["n_hemi"], row["chrX", 2900000]["n_het"]),
       (3, 2, 1))
 check("carrier", row["chr1", 100]["carrier"], 1)
+check("strata of the transmitted het: EUR F1 and C1, founder F1; NovaSeq X F1; no platform for C1",
+      (row["chr1", 100]["anc_eur_ac"], row["chr1", 100]["anc_eur_f_ac"], row["chr1", 100]["anc_maghreb_ac"],
+       row["chr1", 100]["plat_novaseq_x_ac"], row["chr1", 100]["plat_hiseq_x_ac"], row["chr1", 100]["plat_other_ac"]),
+      (2, 1, 0, 1, 0, 0))
+check("an_fix in a stratum: M1 called outside her mask", (row["chr1", 155]["anc_maghreb_an_fix"], row["chr1", 155]["anc_eur_an_fix"]),
+      (-2, 0))
+check("strata of the members", [ft.strata_of(*labels[x]) for x in ("F1", "C1", "U1")],
+      [["anc_eur", "plat_novaseq_x"], ["anc_eur"], ["anc_other", "plat_other"]])
 with open(shareA) as fh:
     head = fh.readline().split("\t")
 check("share.tsv names its counts file", head[1].startswith("FAMA.L.counts.") and head[1].endswith(".parquet"), True)
@@ -187,12 +208,14 @@ def same_version(a, b, what):
     check(f"{what}: counts as from scratch", ca.equals(cb), True)
     check(f"{what}: sites as from scratch", sites(a) == sites(b), True)
     same = True
-    # The whole arrays, read with the script's own reader
+    # The whole arrays, the strata's too, read with the script's own reader
     ia, ib = json.load(open(f"{a}/an/index.json")), json.load(open(f"{b}/an/index.json"))
     for c, n in lengths.items():
-        for value in ("all", "founders"):
-            xa = ft.read_array(f"{a}/an/{c}.{value}.u16.zst", ia[c][value], n)
-            xb = ft.read_array(f"{b}/an/{c}.{value}.u16.zst", ib[c][value], n)
+        names = [name for _, name, _, _ in ft.COUNT_SETS]
+        check(f"{what}: every array indexed on {c}", sorted(ia[c]) == sorted(ib[c]) == sorted(names + ["length"]), True)
+        for name in names:
+            xa = ft.read_array(f"{a}/an/{c}.{name}.u16.zst", ia[c][name], n)
+            xb = ft.read_array(f"{b}/an/{c}.{name}.u16.zst", ib[c][name], n)
             same = same and bool(np.array_equal(xa, xb))
     check(f"{what}: AN arrays as from scratch", same, True)
 
@@ -223,6 +246,37 @@ cohort("v2s", [shareA, shareB], version=2)
 same_version("v2", "v2s", "a family added")
 check("v2 incremental", json.load(open("v2/freq.json"))["from_scratch"], False)
 
+# Strata at chr1:100: EUR F1 and C1 (4 alleles, 2 ALT), AFR S1 (2, 1), MAGHREB M1 (2, 0), other U1
+v = s2["chr1", 100, "A", "G"]
+check("ancestry strata at chr1:100", (v["anc_eur_ac"], v["anc_eur_an"], v["anc_afr_ac"], v["anc_afr_an"],
+                                      v["anc_maghreb_an"], v["anc_other_an"], v["anc_amr_an"], v["anc_amr_af"]),
+      (2, 4, 1, 2, 2, 2, 0, None))
+check("founders of a stratum", (v["anc_eur_f_ac"], v["anc_eur_f_an"]), (1, 2))
+check("platform strata: C1 has none", (v["plat_novaseq_x_an"], v["plat_hiseq_x_an"], v["plat_novaseq_6000_ac"],
+                                      v["plat_other_an"]), (2, 2, 1, 2))
+check("group maximum at chr1:100: EUR and AFR at 0.5, the first wins", (v["grpmax"], v["grpmax_af"], v["f_grpmax"]),
+      ("eur", 0.5, "eur"))
+v = s2["chr1", 500, "G", "T"]
+check("group maximum where only AFR carries", (v["grpmax"], v["grpmax_af"], v["anc_eur_an"], v["anc_eur_ac"]),
+      ("afr", 1.0, 4, 0))
+v = s2["chr2", 3000, "C", "A"]
+check("no group maximum where no named group carries", (v["grpmax"], v["grpmax_af"], v["anc_other_ac"]), (None, 0.0, 1))
+everyone = all(sum(r[f"{x}_an"] for x in ft.ANCESTRY_STRATA) == r["an"] for r in s2.values())
+check("everyone has an ancestry: its strata sum to the total AN", everyone, True)
+info2 = json.load(open("v2/freq.json"))
+check("freq.json strata", (info2["format"], info2["strata"]["anc_eur"], info2["strata"]["plat_other"]),
+      (2, {"samples": 2, "founders": 1}, {"samples": 1, "founders": 1}))
+
+# The sites BCF
+q = subprocess.run(["bcftools", "query", "-r", "chr1:100", "-f", "%CHROM\t%POS\t%AC\t%AN\t%F_AC\t%NFAM\t%GRPMAX\t%GRPMAX_AF\n",
+                    "v2/sites.bcf"], check=True, capture_output=True, text=True).stdout
+check("sites.bcf at chr1:100", q, "chr1\t100\t3\t10\t2\t2\teur\t0.5\n")
+n_bcf = subprocess.run(["bcftools", "view", "-H", "v2/sites.bcf"], check=True, capture_output=True, text=True).stdout.count("\n")
+check("sites.bcf has every site", n_bcf, len(s2))
+check("sites.parquet sorted", pl.read_parquet("v2/sites.parquet").select(["chrom", "pos"]).rows()
+      == sorted(pl.read_parquet("v2/sites.parquet").select(["chrom", "pos"]).rows(),
+                key=lambda r: (ft.CHROMS.index(r[0]), r[1])), True)
+
 # FAMA rebuilt without C1 (as if he were a cell line)
 shareA2 = family("FAMA", famA, trio[:2])
 cohort("v3", [shareA2, shareB], previous="v2", version=3)
@@ -245,6 +299,45 @@ check("a changed mask to subtract rebuilds from scratch", (info["from_scratch"],
 
 lk = run("lookup", "--version-dir", "v2", "--chrom", "chr1", "100", "1500").stdout.split("\n")
 check("lookup", lk[:2], ["100\t10\t8", "1500\t8\t6"])
+# EUR at chr1:1500: F1 and C1 (C1 not a founder); AFR: S1's mask ends at 1000
+lk = run("lookup", "--version-dir", "v2", "--chrom", "chr1", "--stratum", "anc_eur", "1500").stdout.split("\n")
+check("lookup in a stratum", lk[0], "1500\t4\t2")
+lk = run("lookup", "--version-dir", "v2", "--chrom", "chr1", "--stratum", "anc_afr", "500", "1500").stdout.split("\n")
+check("lookup in a stratum, out of a mask", lk[:2], ["500\t2\t2", "1500\t0\t0"])
+
+# A label changed: M1 is now AMR. Her share is rebuilt; the update moves her mask between strata.
+# (From a version built after M1's mask changed above.)
+cohort("v7", [family("FAMA", famA, trio), shareB], version=7)
+labels["M1"] = ("AMR", "hiseq_x")
+shareA3 = family("FAMA", famA, trio)
+cohort("v8", [shareA3, shareB], previous="v7", version=8)
+cohort("v8s", [shareA3, shareB], version=8)
+same_version("v8", "v8s", "a label changed")
+v8 = sites("v8")
+check("a label changed: the strata follow", (v8["chr1", 100, "A", "G"]["anc_maghreb_an"], v8["chr1", 100, "A", "G"]["anc_amr_an"]),
+      (0, 2))
+check("a label changed: the incremental update", json.load(open("v8/freq.json"))["from_scratch"], False)
+
+# wombat: a cohort table, its own columns as they were, freq_ columns in its row order
+with open("cohort.results.tsv", "w") as fh:
+    fh.write("#CHROM\tPOS\tREF\tALT\tsample\tscore\n")
+    fh.write("chr1\t500\tG\tT\tS1\t007\n")
+    fh.write("chr1\t100\tA\tG\tC1\t1.50\n")
+    fh.write("chr1\t300\tT\tC\tF1\t\n")
+run("wombat", "--table", "cohort.results.tsv", "--sites", "v2/sites.parquet", "--info", "v2/freq.json",
+    "--out", "cohort.results.freq.tsv", "--out-json", "cohort.results.freq.json")
+out = open("cohort.results.freq.tsv").read().split("\n")
+head = out[0].split("\t")
+check("wombat: the table's columns, then the frequencies", head[:6] + head[6:8],
+      ["#CHROM", "POS", "REF", "ALT", "sample", "score", "freq_ac", "freq_an"])
+check("wombat: row order and own columns kept", [r.split("\t")[:6] for r in out[1:4]],
+      [["chr1", "500", "G", "T", "S1", "007"], ["chr1", "100", "A", "G", "C1", "1.50"], ["chr1", "300", "T", "C", "F1", ""]])
+row100 = dict(zip(head, out[2].split("\t")))
+check("wombat: the frequencies", (row100["freq_ac"], row100["freq_an"], row100["freq_n_families"], row100["freq_grpmax"]),
+      ("3", "10", "2", "eur"))
+check("wombat: nothing where the variant is not counted", dict(zip(head, out[3].split("\t")))["freq_ac"], "")
+check("wombat: the JSON names the version", {k: json.load(open("cohort.results.freq.json"))[k] for k in ("version", "rows", "rows_with_frequencies")},
+      {"version": 2, "rows": 3, "rows_with_frequencies": 2})
 
 if failures:
     print("\n".join(failures))
