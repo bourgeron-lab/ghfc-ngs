@@ -77,6 +77,7 @@ import sys
 
 import numpy as np
 import polars as pl
+import pyarrow.parquet as pq
 import zstandard
 
 MIN_GQ = 20
@@ -89,6 +90,7 @@ PARS = [(10000, 2781479), (155701382, 156030895)]
 # AN array frames, in bases
 FRAME = 1_000_000
 ZSTD_LEVEL = 3
+SUM_BATCH = 64  # shares summed at a time into a chromosome's running total
 MASK_CACHE_BYTES = 4 * 1024 ** 3  # masks kept in memory per chromosome (int32 starts and ends)
 COUNT_COLUMNS = ["ac", "n_het", "n_hom", "n_hemi", "an_fix", "carrier"]
 KEYS = ["chrom", "pos", "ref", "alt"]
@@ -527,19 +529,84 @@ def plan_cohort(args, current, previous, prev_info):
     return (add_shares, sub_shares, add_members, sub_members), None
 
 
-def summed_counts(parts, chrom):
+def part_frames(path, chrom, columns):
+    """A part's rows on one chromosome, those of the columns it has, a million rows at a time. Only
+    the row groups whose chrom statistics may hold the chromosome are read (a counts.parquet is
+    written one chromosome at a time), so a large part is never read whole."""
+    pf = pq.ParquetFile(path)
+    names = pf.schema_arrow.names
+    ci = names.index("chrom")
+    groups = []
+    for g in range(pf.num_row_groups):
+        st = pf.metadata.row_group(g).column(ci).statistics
+        if st is None or not st.has_min_max or st.min <= chrom <= st.max:
+            groups.append(g)
+    if not groups:
+        return
+    cols = ["chrom"] + [c for c in columns if c in names and c != "chrom"]
+    for batch in pf.iter_batches(batch_size=1_000_000, row_groups=groups, columns=cols):
+        df = pl.from_arrow(batch).filter(pl.col("chrom") == chrom)
+        if df.height:
+            yield df
+
+
+def key_hash(df, seed):
+    """A uint64 hash of each row's pos, ref and alt."""
+    return df.select(pl.struct(pl.col("pos").cast(pl.Int64), pl.col("ref").cast(pl.Utf8), pl.col("alt").cast(pl.Utf8))
+                     .hash(seed)).to_series().to_numpy()
+
+
+def summed_counts(parts, chrom, batch=None):
     """One chromosome's counts: the (path, sign) parts summed by key, n_rows counting the shares
-    that hold each key; a key no share holds any more is dropped."""
-    frames = []
+    that hold each key; a key no share holds any more is dropped.
+
+    Two passes, so that memory holds about the result and one part, not a group-by of every
+    share (a cohort of thousands of genomes): the distinct keys first (SUM_BATCH parts at a
+    time), then each part's columns added into one int32 array per column, at the rows its keys
+    have in the sorted keys (found by a hash of the key; a seed that collides is replaced)."""
+    batch = batch or SUM_BATCH
+    keys = ["pos", "ref", "alt"]
+    cols = SHARE_COLUMNS + ["n_rows"]
+    universe = None
+    for i in range(0, len(parts), batch):
+        frames = [] if universe is None else [universe]
+        frames += [df.select(pl.col("pos").cast(pl.Int64), pl.col("ref").cast(pl.Utf8), pl.col("alt").cast(pl.Utf8))
+                   for path, _ in parts[i:i + batch] for df in part_frames(path, chrom, keys)]
+        if frames:
+            universe = pl.concat(frames).unique()
+    if universe is None:
+        if not parts:
+            return None
+        universe = pl.DataFrame(schema={"pos": pl.Int64, "ref": pl.Utf8, "alt": pl.Utf8})
+    universe = universe.sort(keys)
+    for seed in range(8):
+        h = key_hash(universe, seed)
+        order = np.argsort(h, kind="stable")
+        hs = h[order]
+        del h
+        if not (hs[1:] == hs[:-1]).any():
+            break
+    else:
+        die(f"key hash collisions on {chrom} with every seed")
+    acc = [np.zeros(universe.height, dtype=np.int32) for _ in cols]
     for path, sign in parts:
-        lf = pl.scan_parquet(path).filter(pl.col("chrom") == chrom)
-        if "n_rows" not in lf.collect_schema().names():
-            lf = lf.with_columns(pl.lit(1, dtype=pl.Int32).alias("n_rows"))
-        frames.append(lf.select(KEYS + [(pl.col(c).cast(pl.Int64) * sign).alias(c) for c in SHARE_COLUMNS + ["n_rows"]]))
-    if not frames:
-        return None
-    return pl.concat(frames).group_by(KEYS).agg([pl.col(c).sum().cast(pl.Int32) for c in SHARE_COLUMNS + ["n_rows"]]) \
-        .filter(pl.col("n_rows") != 0).collect().sort(["pos", "ref", "alt"])
+        for df in part_frames(path, chrom, keys + cols):
+            at = order[np.searchsorted(hs, key_hash(df, seed))]
+            for c, arr in zip(cols, acc):
+                v = df[c].cast(pl.Int32).to_numpy() if c in df.columns else np.ones(df.height, dtype=np.int32)
+                if not v.any():
+                    continue
+                if sign > 0:
+                    arr[at] += v
+                else:
+                    arr[at] -= v
+            del df, at
+    del order, hs
+    keep = acc[-1] != 0
+    # Column by column, each array freed as its kept rows are taken
+    series = [pl.Series(c, acc.pop(0)[keep]) for c in cols]
+    return universe.filter(pl.Series(keep)).select(pl.lit(chrom, dtype=pl.Utf8).alias("chrom"), *keys) \
+                   .with_columns(series)
 
 
 def cmd_cohort(args):
@@ -598,12 +665,21 @@ def cmd_cohort(args):
     def an_file(chrom, name, d=None):
         return os.path.join(d or args.out, "an", f"{chrom}.{name}.u16.zst")
 
-    index, counts_parts, sites_parts = {}, [], []
+    # Written one chromosome at a time, so memory never holds the whole genome's counts or sites
+    counts_out = ParquetChunks(os.path.join(args.out, "counts.parquet"), 200_000)
+    # Sorted by chromosome and position, in small row groups: a reader filtering on chrom and pos
+    # reads only the row groups it needs
+    sites_out = ParquetChunks(os.path.join(args.out, "sites.parquet"), SITES_ROW_GROUP)
+    bcf_out = SitesBcf(lengths, os.path.join(args.out, "sites.bcf"))
+    index, n_sites = {}, 0
     for chrom in CHROMS:
         length = lengths[chrom]
         index[chrom] = {"length": length}
         counts = summed_counts(count_parts, chrom)
-        sites = counts.filter(pl.col("ac") > 0) if counts is not None and counts.height else None
+        sites = None
+        if counts is not None and counts.height:
+            # Usually every row: no copy then
+            sites = counts if (counts["ac"] > 0).all() else counts.filter(pl.col("ac") > 0)
         pos0 = sites["pos"].to_numpy() - 1 if sites is not None else np.zeros(0, dtype=np.int64)
         an_values, written, aliases = {}, {}, []
         # A mask is read once per chromosome and kept for the strata that follow, up to
@@ -673,21 +749,19 @@ def cmd_cohort(args):
             index[chrom][name] = index[chrom][src_name]
             an_values[prefix] = an_values[src_prefix]
         if sites is not None:
-            counts_parts.append(counts)
-            sites_parts.append(site_table(sites, an_values))
+            counts_out.write(counts)
+            table = site_table(sites, an_values)
+            sites_out.write(table)
+            bcf_out.write(table)
+            n_sites += table.height
+            del table
+        del counts, sites, an_values
 
     empty_counts = pl.DataFrame(schema={**{k: pl.Utf8 for k in ("chrom", "ref", "alt")}, "pos": pl.Int64,
                                         **{c: pl.Int32 for c in SHARE_COLUMNS + ["n_rows"]}}).select(KEYS + SHARE_COLUMNS + ["n_rows"])
-    (pl.concat(counts_parts) if counts_parts else empty_counts).write_parquet(
-        os.path.join(args.out, "counts.parquet"), row_group_size=200_000, statistics=True)
-    if sites_parts:
-        sites_all = pl.concat(sites_parts)
-    else:
-        sites_all = site_table(empty_counts, {prefix: np.zeros(0, dtype=np.int64) for prefix, _, _, _ in COUNT_SETS})
-    # Sorted by chromosome and position, in small row groups: a reader filtering on chrom and pos
-    # reads only the row groups it needs
-    sites_all.write_parquet(os.path.join(args.out, "sites.parquet"), row_group_size=SITES_ROW_GROUP, statistics=True)
-    write_sites_bcf(sites_all, lengths, os.path.join(args.out, "sites.bcf"))
+    counts_out.close(empty_counts)
+    sites_out.close(site_table(empty_counts, {prefix: np.zeros(0, dtype=np.int64) for prefix, _, _, _ in COUNT_SETS}))
+    bcf_out.close()
     with open(os.path.join(args.out, "an", "index.json"), "w") as fh:
         json.dump(index, fh)
     members = [m for s in current.values() for m in s["members"]]
@@ -698,6 +772,12 @@ def cmd_cohort(args):
                 fh.write(f"{fid}\t{s['file']}\t{s['sha256']}\t{m['sample']}\t{m['mask']}\t{m['mask_sha256']}\t"
                          f"{m['px']}\t{m['ppar']}\t{1 if m['founder'] else 0}\t{m['ancestry']}\t{m['platform']}\n")
     n_samples = len({m["sample"] for m in members})
+    policy = read_policy(args.policy) if args.policy else None
+    if policy is not None:
+        with open(os.path.join(args.out, "excluded.tsv"), "w") as fh:
+            fh.write("family\tsample\treason\n")
+            for row in policy["excluded"]:
+                fh.write("\t".join(row) + "\n")
     info = {
         "format": VERSION, "label": args.label, "version": args.version, "cohort": args.cohort,
         "created": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
@@ -705,16 +785,41 @@ def cmd_cohort(args):
         "previous_version": prev_info.get("version"),
         "families": len(current), "samples": n_samples,
         "founders": len({m["sample"] for m in members if m["founder"]}),
-        "sites": sites_all.height,
+        "sites": n_sites,
         "strata": {s: {"samples": len({m["sample"] for m in members if s in m["strata"]}),
                        "founders": len({m["sample"] for m in members if s in m["strata"] and m["founder"]})}
                    for s in STRATA},
         "ancestry_groups": ANCESTRY_GROUPS, "platform_groups": PLATFORM_GROUPS, "grpmax_strata": GRPMAX_STRATA,
         "mask": MASK_NAME, "min_gq": MIN_GQ, "min_dp": MIN_DP, "frame": FRAME, "chroms": CHROMS,
     }
+    if policy is not None:
+        # The rules in force, and how many members each reason left out (each one in excluded.tsv)
+        reasons = {}
+        for _, _, why in policy["excluded"]:
+            reasons[why] = reasons.get(why, 0) + 1
+        info["policy"] = {"rules": policy["rules"], "not_counted": dict(sorted(reasons.items()))}
     with open(os.path.join(args.out, "freq.json"), "w") as fh:
         json.dump(info, fh, indent=1)
     print(f"v{args.version}: {len(current)} families, {n_samples} samples, {info['sites']} sites", file=sys.stderr)
+
+
+def read_policy(path):
+    """The planner's exclusion policy: {"rules": {name: description}, "excluded": [[family,
+    sample, reason], ...]}."""
+    rules, excluded = {}, []
+    with open(path) as fh:
+        for line in fh:
+            line = line.rstrip("\n")
+            if not line:
+                continue
+            cells = line.split("\t")
+            if cells[0] == "#rule":
+                rules[cells[1]] = cells[2] if len(cells) > 2 else ""
+            elif not line.startswith("#") and cells[:3] != ["family", "sample", "reason"]:
+                if len(cells) < 3:
+                    die(f"policy {path}: a row without family, sample and reason: {line!r}")
+                excluded.append(cells[:3])
+    return {"rules": rules, "excluded": excluded}
 
 
 # Sites table columns: for the total and the founders, and for each stratum
@@ -780,29 +885,55 @@ for _p, _id, _who in (("", "", "counted members"), ("f_", "F_", "counted founder
     ]
 
 
-def write_sites_bcf(sites, lengths, path):
+class ParquetChunks:
+    """A Parquet file written one table (a chromosome) at a time, in row groups of row_group rows,
+    with statistics. close(empty) writes the empty table if nothing was written."""
+
+    def __init__(self, path, row_group):
+        self.path, self.row_group, self.writer = path, row_group, None
+
+    def write(self, df):
+        table = df.to_arrow()
+        if self.writer is None:
+            self.writer = pq.ParquetWriter(self.path, table.schema, compression="zstd", write_statistics=True)
+        self.writer.write_table(table, row_group_size=self.row_group)
+
+    def close(self, empty):
+        if self.writer is None:
+            self.write(empty)
+        self.writer.close()
+
+
+class SitesBcf:
     """A sites-only BCF of the sites table (the total, the founders and the group maximum), with
-    its CSI index, through bcftools."""
-    header = ["##fileformat=VCFv4.2", f"##freq_tables_format={VERSION}"]
-    header += [f"##contig=<ID={c},length={lengths[c]}>" for c in CHROMS]
-    header += [f'##INFO=<ID={i},Number={n},Type={t},Description="{d}">' for i, _, n, t, d in BCF_INFO]
-    header.append("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO")
-    pieces = []
-    for i, col, _, t, _ in BCF_INFO:
-        e = pl.col(col)
-        if t == "Float":
-            e = e.round(6)
-        pieces.append(pl.concat_str([pl.lit(f"{i}="), e.cast(pl.Utf8).fill_null(".")]))
-    body = sites.select([pl.col("chrom"), pl.col("pos"), pl.lit(".").alias("id"), pl.col("ref"), pl.col("alt"),
-                         pl.lit(".").alias("qual"), pl.lit(".").alias("filter"),
-                         pl.concat_str(pieces, separator=";").alias("info")])
-    proc = subprocess.Popen(["bcftools", "view", "--no-version", "-Ob", "-o", path, "--write-index"],
-                            stdin=subprocess.PIPE)
-    proc.stdin.write(("\n".join(header) + "\n").encode())
-    body.write_csv(proc.stdin, separator="\t", include_header=False, quote_style="never")
-    proc.stdin.close()
-    if proc.wait() != 0:
-        die(f"bcftools view failed writing {path}")
+    its CSI index, through bcftools, fed one chromosome at a time."""
+
+    def __init__(self, lengths, path):
+        self.path = path
+        header = ["##fileformat=VCFv4.2", f"##freq_tables_format={VERSION}"]
+        header += [f"##contig=<ID={c},length={lengths[c]}>" for c in CHROMS]
+        header += [f'##INFO=<ID={i},Number={n},Type={t},Description="{d}">' for i, _, n, t, d in BCF_INFO]
+        header.append("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO")
+        self.proc = subprocess.Popen(["bcftools", "view", "--no-version", "-Ob", "-o", path, "--write-index"],
+                                     stdin=subprocess.PIPE)
+        self.proc.stdin.write(("\n".join(header) + "\n").encode())
+
+    def write(self, sites):
+        pieces = []
+        for i, col, _, t, _ in BCF_INFO:
+            e = pl.col(col)
+            if t == "Float":
+                e = e.round(6)
+            pieces.append(pl.concat_str([pl.lit(f"{i}="), e.cast(pl.Utf8).fill_null(".")]))
+        body = sites.select([pl.col("chrom"), pl.col("pos"), pl.lit(".").alias("id"), pl.col("ref"), pl.col("alt"),
+                             pl.lit(".").alias("qual"), pl.lit(".").alias("filter"),
+                             pl.concat_str(pieces, separator=";").alias("info")])
+        body.write_csv(self.proc.stdin, separator="\t", include_header=False, quote_style="never")
+
+    def close(self):
+        self.proc.stdin.close()
+        if self.proc.wait() != 0:
+            die(f"bcftools view failed writing {self.path}")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -855,6 +986,8 @@ def main():
     p.add_argument("--mask-dirs", nargs="+", required=True, help="where the masks are")
     p.add_argument("--fai", required=True, help="the reference's .fai, for the chromosome lengths")
     p.add_argument("--rebuild", action="store_true")
+    p.add_argument("--policy", help="the exclusion policy: '#rule<TAB>name<TAB>description' lines, then "
+                                    "family, sample and reason of every member not counted")
     p.add_argument("--out", required=True)
     p.set_defaults(func=cmd_cohort)
 

@@ -36,6 +36,9 @@ process FREQ_COHORT {
     freq_rebuild
   label : val
     freq_label
+  policy : val
+    The exclusion policy: '#rule<TAB>name<TAB>description' lines, then family, sample and reason
+    of every member not counted (the version's excluded.tsv; freq.json records the rules)
   tables_script : path
     freq_tables
 
@@ -54,7 +57,7 @@ process FREQ_COHORT {
 
   input:
   tuple val(cohort), val(version), path(previous, stageAs: 'previous/*'), path(shares, stageAs: 'shares/*'),
-        path(masks, stageAs: 'masks/*'), val(share_tsvs), path(ref_fai), val(rebuild), val(label), path(tables_script)
+        path(masks, stageAs: 'masks/*'), val(share_tsvs), path(ref_fai), val(rebuild), val(label), val(policy), path(tables_script)
 
   output:
   tuple val(cohort), path("v${version}"), emit: version
@@ -63,6 +66,9 @@ process FREQ_COHORT {
   def prev = previous instanceof List ? previous : (previous ? [previous] : [])
   """
   set -euo pipefail
+
+  cat > policy.tsv << 'GHFC_FREQ_POLICY'
+${policy}GHFC_FREQ_POLICY
 
   python3 ${tables_script} cohort \\
       --label ${label} \\
@@ -74,12 +80,16 @@ process FREQ_COHORT {
       --mask-dirs masks \\
       --fai ${ref_fai} \\
       ${rebuild ? '--rebuild' : ''} \\
+      --policy policy.tsv \\
       --out v${version}
   """
 
   stub:
   """
   mkdir -p v${version}/an
+  cat > policy.tsv << 'GHFC_FREQ_POLICY'
+${policy}GHFC_FREQ_POLICY
+  grep -v '^#' policy.tsv > v${version}/excluded.tsv
   printf 'family\\tshare\\tshare_sha256\\tsample\\tmask\\tmask_sha256\\tpx\\tppar\\tfounder\\tancestry\\tplatform\\n' > v${version}/manifest.tsv
   for name in ${share_tsvs.join(' ')}; do
     fid=\${name%.${label}.share.tsv}

@@ -191,9 +191,11 @@ shareB = family("FAMB", famB, pair)
 
 
 # --- cohort ----------------------------------------------------------------------------------------
-def cohort(out, shares, previous=None, version=1, rebuild=False):
+def cohort(out, shares, previous=None, version=1, rebuild=False, policy=None):
     args = ["cohort", "--label", "L", "--cohort", "C", "--version", str(version), "--shares", *shares,
             "--share-dirs", "shares", "--mask-dirs", ".", "--fai", "ref.fai", "--out", out]
+    if policy:
+        args += ["--policy", policy]
     if previous:
         args += ["--previous", previous]
     if rebuild:
@@ -233,6 +235,23 @@ check("AN after a no-call", s1["chr1", 200, "G", "A"]["an"], 4)
 check("AN with a genotype called outside its mask", s1["chr1", 155, "C", "T"]["an"], 6)
 check("AN at non-PAR chrX: 1 + 2 + 1", s1["chrX", 2900000, "C", "T"]["an"], 4)
 check("no site without an ALT", ("chr1", 300, "T", "C") in s1, False)
+
+# The exclusion policy: excluded.tsv holds every member not counted, freq.json the rules and the
+# count per reason; the counts are those of the same build without it
+with open("policy.tsv", "w") as fh:
+    fh.write("#rule\tmanual\tfreq_exclude list.tsv (sha256 00)\n#rule\tno_gvcf\tno gVCF\n"
+             "family\tsample\treason\nFAMX\tX1\tmanual: direct-to-consumer\nFAMX\tX2\tmanual: direct-to-consumer\n"
+             "FAMY\tY1\tno_gvcf\n")
+cohort("vp", [shareA], policy="policy.tsv")
+info = json.load(open("vp/freq.json"))
+check("policy rules in freq.json", info["policy"]["rules"],
+      {"manual": "freq_exclude list.tsv (sha256 00)", "no_gvcf": "no gVCF"})
+check("members not counted, per reason", info["policy"]["not_counted"], {"manual: direct-to-consumer": 2, "no_gvcf": 1})
+check("excluded.tsv", open("vp/excluded.tsv").read(),
+      "family\tsample\treason\nFAMX\tX1\tmanual: direct-to-consumer\nFAMX\tX2\tmanual: direct-to-consumer\n"
+      "FAMY\tY1\tno_gvcf\n")
+check("no policy, no policy key", "policy" in json.load(open("v1/freq.json")), False)
+check("the policy does not change the counts", sites("vp") == s1, True)
 
 cohort("v2", [shareA, shareB], previous="v1", version=2)
 s2 = sites("v2")

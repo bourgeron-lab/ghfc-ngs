@@ -137,7 +137,7 @@ workflow FREQ {
                 def masks = rows.findAll { row -> row[0] == 'mask' }.collectMany { row -> row[2] } + disk_masks
                 tuple(params.cohort_name, fq.next_version, previous, files.unique { f -> f.name },
                       masks.unique { f -> f.name }, share_tsvs, ref_fai, params.freq_rebuild ? true : false,
-                      label, tables_script)
+                      label, fq.policy, tables_script)
             }
 
         FREQ_COHORT(cohort_input)
