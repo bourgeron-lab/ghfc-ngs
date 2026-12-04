@@ -10,19 +10,22 @@
  * each member's ploidy and founder status, the rare split's name - is not the one on disk, or when
  * its rare split or a counted member's mask is made in this run or is newer than the share. The
  * cohort's accumulators get a new version when a share changes, a family comes or goes, there is
- * no current version, or freq_rebuild is set.
+ * no current version, or freq_rebuild is set. Each cohort Wombat table gets a copy with the
+ * frequencies of the current version, remade when either changes.
  */
 
 // Include modules
 include { FREQ_MASK } from '../modules/freq/freq_mask'
 include { FREQ_FAMILY } from '../modules/freq/freq_family'
 include { FREQ_COHORT } from '../modules/freq/freq_cohort'
+include { FREQ_WOMBAT } from '../modules/freq/freq_wombat'
 
 workflow FREQ {
 
     take:
     gvcfs             // channel: [barcode, gvcf, tbi] - existing and newly called gVCFs
     new_rare          // channel: [fid, vcf, tbi] - rare splits made in this run
+    new_wombat        // channel: [cohort, wombat config, output name, tsv] - cohort Wombat tables made in this run
     fq                // map: the plan's freq entry; see createAnalysisPlan
 
     main:
@@ -143,10 +146,36 @@ workflow FREQ {
         cohort_output = channel.empty()
     }
 
+    // =====================================================================
+    // Step 4: The cohort Wombat tables with the frequencies
+    // =====================================================================
+    if (fq.wombat_needed) {
+        // Each table from disk, or from this run's cohort merge
+        def from_disk = fq.wombat_needed.findAll { config -> fq.wombat_tables[config] }
+            .collect { config -> tuple(config, file(fq.wombat_tables[config])) }
+        wombat_tables = channel.fromList(from_disk)
+            .mix(new_wombat
+                .filter { _cohort, config, output_name, _tsv -> config in fq.wombat_needed && !fq.wombat_tables[config] && output_name == 'results' }
+                .map { _cohort, config, _output_name, tsv -> tuple(config, tsv) })
+        // The version: this run's, or the current one on disk
+        if (fq.need_cohort) {
+            wombat_version = cohort_output.map { _cohort, dir -> tuple(dir.resolve('sites.parquet'), dir.resolve('freq.json')) }
+        } else {
+            wombat_version = channel.value(tuple(file("${fq.previous}/sites.parquet"), file("${fq.previous}/freq.json")))
+        }
+        FREQ_WOMBAT(wombat_tables
+            .combine(wombat_version)
+            .map { config, table, sites, info -> tuple(params.cohort_name, config, table, sites, info, label, tables_script) })
+        wombat_output = FREQ_WOMBAT.out.table
+    } else {
+        wombat_output = channel.empty()
+    }
+
     emit:
     masks = new_masks
     shares = new_shares
     cohort = cohort_output
+    wombat = wombat_output
 }
 
 // Read from their sharded paths, never globbed
@@ -168,9 +197,9 @@ def freqFilesOf(kinds, payloads, kind) {
 }
 
 // The members table freq_tables family reads: sample, mask file, chrX ploidy outside and inside
-// the PARs, founder
+// the PARs, founder, and the raw ancestry and platform labels that give the strata
 def freqMembersTsv(counted) {
-    return (['sample\tmask\tpx\tppar\tfounder'] + counted.collect { member ->
-        "${member.sample}\t${member.sample}.callable_gq20dp10.bed.gz\t${member.px}\t${member.ppar}\t${member.founder ? 1 : 0}".toString()
+    return (['sample\tmask\tpx\tppar\tfounder\tancestry\tplatform'] + counted.collect { member ->
+        "${member.sample}\t${member.sample}.callable_gq20dp10.bed.gz\t${member.px}\t${member.ppar}\t${member.founder ? 1 : 0}\t${member.ancestry}\t${member.platform}".toString()
     }).join('\n') + '\n'
 }

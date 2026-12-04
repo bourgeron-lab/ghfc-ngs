@@ -2,7 +2,7 @@
 
 """Cohort allele frequencies with denominators: AC, and AN from each sample's callable mask.
 
-Four subcommands, for the processes of the freq step (documentation/freq_step_plan.md). Python
+Five subcommands, for the processes of the freq step (documentation/freq_step_plan.md). Python
 3.10 or newer with numpy, polars, pyarrow and zstandard; bcftools and tabix on the PATH.
 
 mask
@@ -15,7 +15,8 @@ mask
 
 family
     One family's share, from its rare split (--vcf) and its counted members (--members, a TSV of
-    sample, mask, ploidy on chrX outside the PARs, inside them, founder 1/0). Writes
+    sample, mask, ploidy on chrX outside the PARs, inside them, founder 1/0, and optionally the
+    raw ancestry and platform labels, which give the member's strata (STRATA)). Writes
     <prefix>.counts.<key>.parquet, <key> the first 16 hex digits of its SHA-256, and
     <prefix>.share.tsv. One row per record where a counted member has the ALT, or where the
     members' masks and genotypes disagree:
@@ -26,7 +27,8 @@ family
       genotypes. AN at the record is the cohort's AN array there, less the summed an_fix, so it
       agrees with the family's own genotypes;
     - carrier: 1 when ac > 0, for n_families;
-    - f_*: the same, on founders only.
+    - f_*: the same, on founders only; <stratum>_* and <stratum>_f_*: the same, on the members
+      and the founders of each stratum.
     A member whose ploidy at the position is 0 (chrX of a member of unknown sex) is not counted.
 
 cohort
@@ -35,21 +37,34 @@ cohort
     --share-dir) and the masks (--masks). Writes --out (a directory):
     - counts.parquet: the shares' columns summed by chrom, pos, ref, alt, with n_rows, the shares
       holding the key;
-    - an/<chrom>.all.u16.zst, an/<chrom>.founders.u16.zst and an/index.json: alleles called per
-      base, as zstd frames of FRAME bases of uint16;
-    - sites.parquet: per variant with ac > 0, ac, an, af, n_het, n_hom, n_hemi, n_families, and
-      the same for founders (an at the variant's position less the summed an_fix; af null when
-      an <= 0);
-    - manifest.tsv: one row per counted member of each family, with its share and mask checksums;
+    - an/<chrom>.<set>.u16.zst and an/index.json: alleles called per base, as zstd frames of
+      FRAME bases of uint16, for all members, founders, and each stratum's (<stratum>.all,
+      <stratum>.founders); a set nobody is in has an empty file and an empty frame list (zeros);
+    - sites.parquet: per variant with ac > 0, sorted, in row groups of SITES_ROW_GROUP: ac, an,
+      af, n_het, n_hom, n_hemi, n_families, the same for founders, the group maximum over the
+      named ancestry groups (grpmax, grpmax_af, f_grpmax, f_grpmax_af), and per stratum ac, an,
+      af, n_hom, n_hemi, n_families for members and founders (an at the variant's position less
+      the summed an_fix; af null when an <= 0);
+    - sites.bcf and sites.bcf.csi: the same variants, sites only, with the total, the founders and
+      the group maximum in INFO;
+    - manifest.tsv: one row per counted member of each family, with its share and mask checksums
+      and its raw labels;
     - freq.json, last.
     Incremental when the previous version's label matches: shares that left or changed are
     subtracted and new ones added; a member's mask is subtracted and added only when its mask,
-    ploidies or founder status changed. From scratch with --rebuild, with no previous version,
-    or when a share or mask to subtract is missing or has another checksum.
+    ploidies, founder status or strata changed. An AN array whose stratum has no member coming or
+    going is copied as it is. From scratch with --rebuild, with no previous version or one of
+    another format, or when a share or mask to subtract is missing or has another checksum.
 
 lookup
     AN at positions, from a version directory: one chrom and positions (1-based) on the command
-    line, one line per position on stdout (pos, an all, an founders).
+    line, one line per position on stdout (pos, an all, an founders), in the total or one
+    --stratum.
+
+wombat
+    A cohort Wombat table with the frequencies of a version: the table, left-joined on #CHROM POS
+    REF ALT with its sites.parquet, gets WOMBAT_COLUMNS as freq_<column> at the end; its own
+    columns are written back as read. Writes --out and --out-json (the version joined, the rows).
 """
 
 import argparse
@@ -58,6 +73,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 
@@ -75,10 +91,47 @@ PARS = [(10000, 2781479), (155701382, 156030895)]
 # AN array frames, in bases
 FRAME = 1_000_000
 ZSTD_LEVEL = 3
+MASK_CACHE_BYTES = 4 * 1024 ** 3  # masks kept in memory per chromosome (int32 starts and ends)
 COUNT_COLUMNS = ["ac", "n_het", "n_hom", "n_hemi", "an_fix", "carrier"]
-SHARE_COLUMNS = COUNT_COLUMNS + [f"f_{c}" for c in COUNT_COLUMNS]
 KEYS = ["chrom", "pos", "ref", "alt"]
-VERSION = 1
+# Format 2: strata
+VERSION = 2
+
+# Strata: two partitions of fixed groups, so that a stratum does not change as a cohort grows. A
+# member with no label is in no group of that partition, and counts in the total only.
+ANCESTRY_GROUPS = ["EUR", "AFR", "AMR", "MAGHREB"]
+PLATFORM_GROUPS = ["hiseq_x", "novaseq_6000", "novaseq_x"]
+UNLABELLED = {"", ".", "na", "nan", "none", "unknown"}
+ANCESTRY_STRATA = [f"anc_{g.lower()}" for g in ANCESTRY_GROUPS] + ["anc_other"]
+PLATFORM_STRATA = [f"plat_{g}" for g in PLATFORM_GROUPS] + ["plat_other"]
+STRATA = ANCESTRY_STRATA + PLATFORM_STRATA
+# The groups of the group maximum: the named ancestry groups, not anc_other
+GRPMAX_STRATA = ANCESTRY_STRATA[:len(ANCESTRY_GROUPS)]
+
+# Count sets: (column prefix, AN array name, stratum or None for the total, founders only)
+COUNT_SETS = [("", "all", None, False), ("f_", "founders", None, True)]
+for _s in STRATA:
+    COUNT_SETS += [(f"{_s}_", f"{_s}.all", _s, False), (f"{_s}_f_", f"{_s}.founders", _s, True)]
+SHARE_COLUMNS = [prefix + c for prefix, _, _, _ in COUNT_SETS for c in COUNT_COLUMNS]
+AN_FIX_COLUMNS = [prefix + "an_fix" for prefix, _, _, _ in COUNT_SETS]
+
+
+def strata_of(ancestry, platform):
+    """The strata of a member with these raw labels: at most one per partition."""
+    out = []
+    a = (ancestry or "").strip()
+    if a.lower() not in UNLABELLED:
+        out.append(f"anc_{a.lower()}" if a.upper() in ANCESTRY_GROUPS else "anc_other")
+    p = (platform or "").strip().lower()
+    if p not in UNLABELLED:
+        out.append(f"plat_{p}" if p in PLATFORM_GROUPS else "plat_other")
+    return out
+
+
+def member_sets(m):
+    """The count-set prefixes a member adds to."""
+    return [prefix for prefix, _, stratum, founders in COUNT_SETS
+            if (stratum is None or stratum in m["strata"]) and (m["founder"] or not founders)]
 
 
 def die(msg):
@@ -190,13 +243,18 @@ def ploidy_at(chrom, positions0, px, ppar):
 # ---------------------------------------------------------------------------------------------
 
 def read_members(path):
+    """The members table: sample, mask, px, ppar, founder (1/0), and optionally ancestry and
+    platform, the raw labels."""
     members = []
     with open(path) as fh:
         for line in fh:
             if not line.strip() or line.startswith("#") or line.startswith("sample\t"):
                 continue
-            sample, mask, px, ppar, founder = line.rstrip("\n").split("\t")[:5]
-            members.append(dict(sample=sample, mask=mask, px=int(px), ppar=int(ppar), founder=founder == "1"))
+            f = line.rstrip("\n").split("\t") + ["", ""]
+            sample, mask, px, ppar, founder, ancestry, platform = f[:7]
+            members.append(dict(sample=sample, mask=mask, px=int(px), ppar=int(ppar), founder=founder == "1",
+                                ancestry=ancestry or ".", platform=platform or ".",
+                                strata=strata_of(ancestry, platform)))
     return members
 
 
@@ -240,28 +298,26 @@ def family_rows(vcf, members):
             starts, ends = mask_intervals(m["mask"], chrom)
             in_mask = covered(starts, ends, pos0)
             ploidy = ploidy_at(chrom, pos0, m["px"], m["ppar"])
-            for i, r in enumerate(records):
-                p = ploidy[i]
-                if p == 0:
-                    continue
-                k, called = parse_genotype(r[4 + j])
-                fix = (p if in_mask[i] else 0) - (p if called else 0)
-                ac = het = hom = hemi = 0
-                if called and k > 0:
-                    if p == 1:
-                        ac, hemi = 1, 1
-                    else:
-                        ac = min(k, 2)
-                        het, hom = (1, 0) if k == 1 else (0, 1)
-                for prefix in ("", "f_") if m["founder"] else ("",):
-                    acc[f"{prefix}ac"][i] += ac
-                    acc[f"{prefix}n_het"][i] += het
-                    acc[f"{prefix}n_hom"][i] += hom
-                    acc[f"{prefix}n_hemi"][i] += hemi
-                    acc[f"{prefix}an_fix"][i] += fix
-        acc["carrier"] = (acc["ac"] > 0).astype(np.int64)
-        acc["f_carrier"] = (acc["f_ac"] > 0).astype(np.int64)
-        keep = (acc["ac"] > 0) | (acc["an_fix"] != 0) | (acc["f_an_fix"] != 0)
+            parsed = [parse_genotype(r[4 + j]) for r in records]
+            k = np.array([a for a, _ in parsed], dtype=np.int64)
+            called = np.array([c for _, c in parsed], dtype=bool)
+            # A ploidy of 0 (chrX of a member of unknown sex): not counted
+            counted = ploidy > 0
+            fix = np.where(counted, ploidy * in_mask - ploidy * called, 0)
+            alt = counted & called & (k > 0)
+            hemi = alt & (ploidy == 1)
+            dip = alt & (ploidy != 1)
+            values = {"ac": hemi + dip * np.minimum(k, 2), "n_het": dip & (k == 1), "n_hom": dip & (k >= 2),
+                      "n_hemi": hemi, "an_fix": fix}
+            for prefix in member_sets(m):
+                for c, v in values.items():
+                    acc[prefix + c] += v
+        for prefix, _, _, _ in COUNT_SETS:
+            acc[prefix + "carrier"] = (acc[prefix + "ac"] > 0).astype(np.int64)
+        # A stratum's ALT is the total's; an an_fix of the total can be 0 where a stratum's is not
+        keep = acc["ac"] > 0
+        for c in AN_FIX_COLUMNS:
+            keep |= acc[c] != 0
         for i in np.nonzero(keep)[0]:
             r = records[i]
             rows.append([chrom, int(r[1]), r[2], r[3]] + [int(acc[c][i]) for c in SHARE_COLUMNS])
@@ -297,10 +353,10 @@ def cmd_family(args):
     os.replace(tmp, os.path.join(os.path.dirname(args.out_prefix) or ".", name))
     with open(f"{args.out_prefix}.share.tsv", "w") as fh:
         fh.write(f"#share\t{name}\t{digest}\n")
-        fh.write("sample\tmask\tmask_sha256\tpx\tppar\tfounder\n")
+        fh.write("sample\tmask\tmask_sha256\tpx\tppar\tfounder\tancestry\tplatform\n")
         for m in members:
             fh.write(f"{m['sample']}\t{os.path.basename(m['mask'])}\t{sha256(m['mask'])}\t{m['px']}\t"
-                     f"{m['ppar']}\t{1 if m['founder'] else 0}\n")
+                     f"{m['ppar']}\t{1 if m['founder'] else 0}\t{m['ancestry']}\t{m['platform']}\n")
     print(f"{len(rows)} rows, {len(members)} members ({sum(m['founder'] for m in members)} founders): {name}",
           file=sys.stderr)
 
@@ -348,35 +404,56 @@ def read_positions(path, frames, positions0):
     return out
 
 
+def add_at(diff, idx, weight):
+    """diff[idx] += weight. A mask's intervals are sorted and apart (touching ones are merged), so
+    its starts, and its ends, are distinct, and plain fancy indexing adds every one of them
+    (twice as fast as np.add.at); np.add.at if they are not."""
+    if len(idx) < 2 or (np.diff(idx) > 0).all():
+        diff[idx] += weight
+    else:
+        np.add.at(diff, idx, weight)
+
+
 def add_mask(diff, starts, ends, chrom, weight_out, weight_par):
     """Adds a mask's intervals to a difference array: weight_out per base, weight_par inside the
     PARs on chrX."""
     if len(starts) == 0 or (weight_out == 0 and weight_par == 0):
         return
-    np.add.at(diff, starts, weight_out)
-    np.add.at(diff, ends, -weight_out)
+    add_at(diff, starts, weight_out)
+    add_at(diff, ends, -weight_out)
     if chrom == "chrX" and weight_par != weight_out:
         for a, b in PARS:
             s, e = np.maximum(starts, a), np.minimum(ends, b)
             ok = s < e
-            np.add.at(diff, s[ok], weight_par - weight_out)
-            np.add.at(diff, e[ok], weight_out - weight_par)
+            add_at(diff, s[ok], weight_par - weight_out)
+            add_at(diff, e[ok], weight_out - weight_par)
 
 
 # ---------------------------------------------------------------------------------------------
 # cohort
 # ---------------------------------------------------------------------------------------------
 
+def manifest_member(r):
+    """A member from a share.tsv or manifest.tsv row (a dict); ancestry and platform are absent in
+    format 1."""
+    ancestry, platform = r.get("ancestry", "."), r.get("platform", ".")
+    return dict(sample=r["sample"], mask=r["mask"], mask_sha256=r["mask_sha256"], px=int(r["px"]),
+                ppar=int(r["ppar"]), founder=r["founder"] == "1", ancestry=ancestry, platform=platform,
+                strata=strata_of(ancestry, platform))
+
+
 def read_share_tsv(path):
     share = {"members": []}
+    header = None
     with open(path) as fh:
         for line in fh:
             f = line.rstrip("\n").split("\t")
             if f[0] == "#share":
                 share["file"], share["sha256"] = f[1], f[2]
-            elif f[0] != "sample" and len(f) >= 6:
-                share["members"].append(dict(sample=f[0], mask=f[1], mask_sha256=f[2], px=int(f[3]),
-                                             ppar=int(f[4]), founder=f[5] == "1"))
+            elif f[0] == "sample":
+                header = f
+            elif header and len(f) >= 6:
+                share["members"].append(manifest_member(dict(zip(header, f))))
     if "file" not in share:
         die(f"{path}: no #share line")
     return share
@@ -390,13 +467,12 @@ def read_manifest(path):
         for line in fh:
             r = dict(zip(header, line.rstrip("\n").split("\t")))
             fam = fams.setdefault(r["family"], {"file": r["share"], "sha256": r["share_sha256"], "members": []})
-            fam["members"].append(dict(sample=r["sample"], mask=r["mask"], mask_sha256=r["mask_sha256"],
-                                       px=int(r["px"]), ppar=int(r["ppar"]), founder=r["founder"] == "1"))
+            fam["members"].append(manifest_member(r))
     return fams
 
 
 def member_key(m):
-    return (m["sample"], m["mask_sha256"], m["px"], m["ppar"], m["founder"])
+    return (m["sample"], m["mask_sha256"], m["px"], m["ppar"], m["founder"], tuple(m["strata"]))
 
 
 def find(name, dirs):
@@ -514,74 +590,128 @@ def cmd_cohort(args):
         with open(os.path.join(prev_dir, "an", "index.json")) as fh:
             prev_index = json.load(fh)
 
+    # Each count set's members in this version: a set nobody is in gets no array (an empty frame
+    # list reads as zeros), and a set with the same members as one already written (a cohort of
+    # one ancestry, say) gets a copy of its file
+    members_now = [m for s in current.values() for m in s["members"]]
+    set_members = {name: frozenset(member_key(m) for m in members_now if prefix in member_sets(m))
+                   for prefix, name, _, _ in COUNT_SETS}
+
+    def an_file(chrom, name, d=None):
+        return os.path.join(d or args.out, "an", f"{chrom}.{name}.u16.zst")
+
     index, counts_parts, sites_parts = {}, [], []
-    n_samples = len({m["sample"] for s in current.values() for m in s["members"]})
     for chrom in CHROMS:
         length = lengths[chrom]
-        arrays = {}
-        for value in ("all", "founders"):
-            if scratch:
-                arrays[value] = np.zeros(length, dtype=np.int32)
-            else:
-                arrays[value] = read_array(os.path.join(prev_dir, "an", f"{chrom}.{value}.u16.zst"),
-                                           prev_index[chrom][value], length).astype(np.int32)
-        diffs = {"all": np.zeros(length + 1, dtype=np.int32), "founders": np.zeros(length + 1, dtype=np.int32)}
-        for path, m, sign in deltas:
-            starts, ends = mask_intervals(path, chrom)
-            px, ppar = (m["px"], m["ppar"]) if chrom == "chrX" else (2, 2)
-            add_mask(diffs["all"], starts, ends, chrom, sign * px, sign * ppar)
-            if m["founder"]:
-                add_mask(diffs["founders"], starts, ends, chrom, sign * px, sign * ppar)
         index[chrom] = {"length": length}
-        for value in ("all", "founders"):
-            arr = arrays[value] + np.cumsum(diffs[value], dtype=np.int64)[:-1].astype(np.int32)
-            if arr.min(initial=0) < 0 or arr.max(initial=0) > 65535:
-                die(f"AN out of range on {chrom} ({value}): {arr.min()} to {arr.max()}")
-            arrays[value] = arr.astype(np.uint16)
-            with open(os.path.join(args.out, "an", f"{chrom}.{value}.u16.zst"), "wb") as fh:
-                index[chrom][value] = write_array(fh, arrays[value])
         counts = summed_counts(count_parts, chrom)
-        if counts is None or counts.height == 0:
-            continue
-        counts_parts.append(counts)
-        sites = counts.filter(pl.col("ac") > 0)
-        pos0 = sites["pos"].to_numpy() - 1
-        an = arrays["all"][pos0].astype(np.int64) - sites["an_fix"].to_numpy()
-        f_an = arrays["founders"][pos0].astype(np.int64) - sites["f_an_fix"].to_numpy()
-        sites = sites.with_columns([pl.Series("an", an, dtype=pl.Int32), pl.Series("f_an", f_an, dtype=pl.Int32)])
-        sites = sites.with_columns([
-            pl.when(pl.col("an") > 0).then(pl.col("ac") / pl.col("an")).otherwise(None).alias("af"),
-            pl.when(pl.col("f_an") > 0).then(pl.col("f_ac") / pl.col("f_an")).otherwise(None).alias("f_af"),
-            pl.col("carrier").alias("n_families"), pl.col("f_carrier").alias("f_n_families"),
-        ])
-        sites_parts.append(sites.select(KEYS + ["ac", "an", "af", "n_het", "n_hom", "n_hemi", "n_families",
-                                                "f_ac", "f_an", "f_af", "f_n_het", "f_n_hom", "f_n_hemi",
-                                                "f_n_families"]))
-        del arrays, diffs
+        sites = counts.filter(pl.col("ac") > 0) if counts is not None and counts.height else None
+        pos0 = sites["pos"].to_numpy() - 1 if sites is not None else np.zeros(0, dtype=np.int64)
+        an_values, written, aliases = {}, {}, []
+        # A mask is read once per chromosome and kept for the strata that follow, up to
+        # MASK_CACHE_BYTES; past that (a build from scratch of a large cohort), read again
+        cache, cached = {}, [0]
+
+        def intervals(path):
+            if path in cache:
+                return cache[path]
+            starts, ends = mask_intervals(path, chrom)
+            starts, ends = starts.astype(np.int32), ends.astype(np.int32)
+            if cached[0] + starts.nbytes + ends.nbytes <= MASK_CACHE_BYTES:
+                cache[path] = (starts, ends)
+                cached[0] += starts.nbytes + ends.nbytes
+            return starts, ends
+
+        # One stratum at a time (the total first), so that memory holds one stratum's arrays
+        for stratum in [None] + STRATA:
+            sets = []
+            for cs in (cs for cs in COUNT_SETS if cs[2] == stratum):
+                prefix, name, _, _ = cs
+                key = set_members[name]
+                if not key:
+                    open(an_file(chrom, name), "wb").close()
+                    index[chrom][name] = []
+                    an_values[prefix] = np.zeros(len(pos0), dtype=np.int64)
+                elif key in written:
+                    aliases.append((prefix, name, written[key]))
+                else:
+                    written[key] = (prefix, name)
+                    sets.append(cs)
+            if not sets:
+                continue
+            movers = [d for d in deltas if stratum is None or stratum in d[1]["strata"]]
+            if not scratch and not movers:
+                # Nobody of this stratum comes or goes: the previous arrays, as they are
+                for prefix, name, _, _ in sets:
+                    src = an_file(chrom, name, prev_dir)
+                    shutil.copyfile(src, an_file(chrom, name))
+                    index[chrom][name] = prev_index[chrom][name]
+                    an_values[prefix] = read_positions(src, prev_index[chrom][name], pos0)
+                continue
+            diffs = {name: np.zeros(length + 1, dtype=np.int32) for _, name, _, _ in sets}
+            for path, m, sign in movers:
+                starts, ends = intervals(path)
+                px, ppar = (m["px"], m["ppar"]) if chrom == "chrX" else (2, 2)
+                for _, name, _, founders in sets:
+                    if m["founder"] or not founders:
+                        add_mask(diffs[name], starts, ends, chrom, sign * px, sign * ppar)
+            for prefix, name, _, _ in sets:
+                if scratch:
+                    arr = np.zeros(length, dtype=np.int32)
+                else:
+                    arr = read_array(an_file(chrom, name, prev_dir), prev_index[chrom][name], length).astype(np.int32)
+                # Every partial sum is an AN change at one base, within the int32 range
+                arr += np.cumsum(diffs.pop(name)[:-1], dtype=np.int32)
+                if arr.min(initial=0) < 0 or arr.max(initial=0) > 65535:
+                    die(f"AN out of range on {chrom} ({name}): {arr.min()} to {arr.max()}")
+                arr = arr.astype(np.uint16)
+                with open(an_file(chrom, name), "wb") as fh:
+                    index[chrom][name] = write_array(fh, arr)
+                an_values[prefix] = arr[pos0].astype(np.int64)
+                del arr
+        cache.clear()
+        for prefix, name, (src_prefix, src_name) in aliases:
+            shutil.copyfile(an_file(chrom, src_name), an_file(chrom, name))
+            index[chrom][name] = index[chrom][src_name]
+            an_values[prefix] = an_values[src_prefix]
+        if sites is not None:
+            counts_parts.append(counts)
+            sites_parts.append(site_table(sites, an_values))
 
     empty_counts = pl.DataFrame(schema={**{k: pl.Utf8 for k in ("chrom", "ref", "alt")}, "pos": pl.Int64,
                                         **{c: pl.Int32 for c in SHARE_COLUMNS + ["n_rows"]}}).select(KEYS + SHARE_COLUMNS + ["n_rows"])
     (pl.concat(counts_parts) if counts_parts else empty_counts).write_parquet(
         os.path.join(args.out, "counts.parquet"), row_group_size=200_000, statistics=True)
-    sites_all = pl.concat(sites_parts) if sites_parts else None
-    if sites_all is not None:
-        sites_all.write_parquet(os.path.join(args.out, "sites.parquet"), row_group_size=100_000, statistics=True)
+    if sites_parts:
+        sites_all = pl.concat(sites_parts)
+    else:
+        sites_all = site_table(empty_counts, {prefix: np.zeros(0, dtype=np.int64) for prefix, _, _, _ in COUNT_SETS})
+    # Sorted by chromosome and position, in small row groups: a reader filtering on chrom and pos
+    # reads only the row groups it needs
+    sites_all.write_parquet(os.path.join(args.out, "sites.parquet"), row_group_size=SITES_ROW_GROUP, statistics=True)
+    write_sites_bcf(sites_all, lengths, os.path.join(args.out, "sites.bcf"))
     with open(os.path.join(args.out, "an", "index.json"), "w") as fh:
         json.dump(index, fh)
+    members = [m for s in current.values() for m in s["members"]]
     with open(os.path.join(args.out, "manifest.tsv"), "w") as fh:
-        fh.write("family\tshare\tshare_sha256\tsample\tmask\tmask_sha256\tpx\tppar\tfounder\n")
+        fh.write("family\tshare\tshare_sha256\tsample\tmask\tmask_sha256\tpx\tppar\tfounder\tancestry\tplatform\n")
         for fid, s in sorted(current.items()):
             for m in s["members"]:
                 fh.write(f"{fid}\t{s['file']}\t{s['sha256']}\t{m['sample']}\t{m['mask']}\t{m['mask_sha256']}\t"
-                         f"{m['px']}\t{m['ppar']}\t{1 if m['founder'] else 0}\n")
+                         f"{m['px']}\t{m['ppar']}\t{1 if m['founder'] else 0}\t{m['ancestry']}\t{m['platform']}\n")
+    n_samples = len({m["sample"] for m in members})
     info = {
         "format": VERSION, "label": args.label, "version": args.version, "cohort": args.cohort,
         "created": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "from_scratch": scratch, "why_from_scratch": why if scratch else None,
         "previous_version": prev_info.get("version"),
         "families": len(current), "samples": n_samples,
-        "founders": len({m["sample"] for s in current.values() for m in s["members"] if m["founder"]}),
-        "sites": 0 if sites_all is None else sites_all.height,
+        "founders": len({m["sample"] for m in members if m["founder"]}),
+        "sites": sites_all.height,
+        "strata": {s: {"samples": len({m["sample"] for m in members if s in m["strata"]}),
+                       "founders": len({m["sample"] for m in members if s in m["strata"] and m["founder"]})}
+                   for s in STRATA},
+        "ancestry_groups": ANCESTRY_GROUPS, "platform_groups": PLATFORM_GROUPS, "grpmax_strata": GRPMAX_STRATA,
         "mask": MASK_NAME, "min_gq": MIN_GQ, "min_dp": MIN_DP, "frame": FRAME, "chroms": CHROMS,
     }
     with open(os.path.join(args.out, "freq.json"), "w") as fh:
@@ -589,12 +719,101 @@ def cmd_cohort(args):
     print(f"v{args.version}: {len(current)} families, {n_samples} samples, {info['sites']} sites", file=sys.stderr)
 
 
+# Sites table columns: for the total and the founders, and for each stratum
+SITE_TOTAL = ["ac", "an", "af", "n_het", "n_hom", "n_hemi", "n_families"]
+SITE_STRATUM = ["ac", "an", "af", "n_hom", "n_hemi", "n_families"]
+SITES_ROW_GROUP = 20_000
+
+
+def site_table(sites, an_values):
+    """The sites table of one chromosome's counts rows with ac > 0, from the AN arrays' values at
+    their positions (an_values, per count-set prefix): AN is the array less the summed an_fix."""
+    by_prefix, afs = {}, {}
+    for prefix, _, stratum, _ in COUNT_SETS:
+        ac = sites[prefix + "ac"].to_numpy().astype(np.int64)
+        an = an_values[prefix] - sites[prefix + "an_fix"].to_numpy().astype(np.int64)
+        af = np.where(an > 0, ac / np.where(an > 0, an, 1), np.nan)
+        afs[prefix] = af
+        cols = []
+        for c in (SITE_TOTAL if stratum is None else SITE_STRATUM):
+            if c == "an":
+                cols.append(pl.Series(prefix + "an", an, dtype=pl.Int32))
+            elif c == "af":
+                cols.append(pl.Series(prefix + "af", af, dtype=pl.Float64).fill_nan(None))
+            elif c == "n_families":
+                cols.append(sites[prefix + "carrier"].alias(prefix + "n_families"))
+            else:
+                cols.append(sites[prefix + c])
+        by_prefix[prefix] = cols
+    # The group maximum over the named ancestry groups, for all members and for founders: the
+    # group only where its AF is above 0, the AF wherever a group has an AN
+    grpmax = []
+    n = sites.height
+    names = np.array([s[len("anc_"):] for s in GRPMAX_STRATA], dtype=object)
+    for p in ("", "f_"):
+        stacked = np.vstack([np.nan_to_num(afs[f"{s}_{p}"], nan=-1.0) for s in GRPMAX_STRATA]).reshape(len(GRPMAX_STRATA), n)
+        idx = stacked.argmax(axis=0)
+        best = stacked[idx, np.arange(n)]
+        grpmax.append(pl.Series(f"{p}grpmax", [names[i] if b > 0 else None for i, b in zip(idx, best)], dtype=pl.Utf8))
+        grpmax.append(pl.Series(f"{p}grpmax_af", np.where(best >= 0, best, np.nan), dtype=pl.Float64).fill_nan(None))
+    columns = [sites[k] for k in KEYS] + by_prefix[""] + by_prefix["f_"] + grpmax
+    for prefix, _, stratum, _ in COUNT_SETS:
+        if stratum is not None:
+            columns += by_prefix[prefix]
+    return pl.DataFrame(columns)
+
+
+# The sites BCF's INFO fields: (ID, column, Number, Type, description)
+BCF_INFO = []
+for _p, _id, _who in (("", "", "counted members"), ("f_", "F_", "counted founders")):
+    BCF_INFO += [
+        (f"{_id}AC", f"{_p}ac", "A", "Integer", f"ALT alleles, {_who}"),
+        (f"{_id}AN", f"{_p}an", "1", "Integer", f"alleles called with confidence, {_who}"),
+        (f"{_id}AF", f"{_p}af", "A", "Float", f"AC/AN, {_who}"),
+        (f"{_id}NHET", f"{_p}n_het", "A", "Integer", f"heterozygotes, {_who}"),
+        (f"{_id}NHOM", f"{_p}n_hom", "A", "Integer", f"homozygotes, {_who}"),
+        (f"{_id}NHEMI", f"{_p}n_hemi", "A", "Integer", f"hemizygotes, {_who}"),
+        (f"{_id}NFAM", f"{_p}n_families", "A", "Integer", f"families with an ALT allele, {_who}"),
+    ]
+for _p, _id, _who in (("", "", "counted members"), ("f_", "F_", "counted founders")):
+    BCF_INFO += [
+        (f"{_id}GRPMAX", f"{_p}grpmax", "A", "String", f"ancestry group of the highest AF, {_who}"),
+        (f"{_id}GRPMAX_AF", f"{_p}grpmax_af", "A", "Float", f"the highest AF of an ancestry group, {_who}"),
+    ]
+
+
+def write_sites_bcf(sites, lengths, path):
+    """A sites-only BCF of the sites table (the total, the founders and the group maximum), with
+    its CSI index, through bcftools."""
+    header = ["##fileformat=VCFv4.2", f"##freq_tables_format={VERSION}"]
+    header += [f"##contig=<ID={c},length={lengths[c]}>" for c in CHROMS]
+    header += [f'##INFO=<ID={i},Number={n},Type={t},Description="{d}">' for i, _, n, t, d in BCF_INFO]
+    header.append("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO")
+    pieces = []
+    for i, col, _, t, _ in BCF_INFO:
+        e = pl.col(col)
+        if t == "Float":
+            e = e.round(6)
+        pieces.append(pl.concat_str([pl.lit(f"{i}="), e.cast(pl.Utf8).fill_null(".")]))
+    body = sites.select([pl.col("chrom"), pl.col("pos"), pl.lit(".").alias("id"), pl.col("ref"), pl.col("alt"),
+                         pl.lit(".").alias("qual"), pl.lit(".").alias("filter"),
+                         pl.concat_str(pieces, separator=";").alias("info")])
+    proc = subprocess.Popen(["bcftools", "view", "--no-version", "-Ob", "-o", path, "--write-index"],
+                            stdin=subprocess.PIPE)
+    proc.stdin.write(("\n".join(header) + "\n").encode())
+    body.write_csv(proc.stdin, separator="\t", include_header=False, quote_style="never")
+    proc.stdin.close()
+    if proc.wait() != 0:
+        die(f"bcftools view failed writing {path}")
+
+
 # ---------------------------------------------------------------------------------------------
 # lookup
 # ---------------------------------------------------------------------------------------------
 
-def an_at(version_dir, chrom, positions):
-    """AN (all members, founders) at 1-based positions of one chromosome."""
+def an_at(version_dir, chrom, positions, stratum=None):
+    """AN (all members, founders) at 1-based positions of one chromosome, in the total or in one
+    stratum."""
     with open(os.path.join(version_dir, "an", "index.json")) as fh:
         index = json.load(fh)
     if chrom not in index:
@@ -602,14 +821,51 @@ def an_at(version_dir, chrom, positions):
     pos0 = np.asarray(positions, dtype=np.int64) - 1
     out = []
     for value in ("all", "founders"):
-        out.append(read_positions(os.path.join(version_dir, "an", f"{chrom}.{value}.u16.zst"), index[chrom][value], pos0))
+        name = value if stratum is None else f"{stratum}.{value}"
+        out.append(read_positions(os.path.join(version_dir, "an", f"{chrom}.{name}.u16.zst"), index[chrom][name], pos0))
     return out
 
 
 def cmd_lookup(args):
-    an_all, an_f = an_at(args.version_dir, args.chrom, args.pos)
+    if args.stratum is not None and args.stratum not in STRATA:
+        die(f"no stratum {args.stratum}: {', '.join(STRATA)}")
+    an_all, an_f = an_at(args.version_dir, args.chrom, args.pos, args.stratum)
     for p, a, f in zip(args.pos, an_all, an_f):
         print(f"{p}\t{a}\t{f}")
+
+
+# ---------------------------------------------------------------------------------------------
+# wombat
+# ---------------------------------------------------------------------------------------------
+
+# The sites columns a cohort Wombat table gets, as freq_<column>
+WOMBAT_COLUMNS = ["ac", "an", "af", "n_families", "f_ac", "f_an", "f_af", "f_n_families",
+                  "grpmax", "grpmax_af", "f_grpmax", "f_grpmax_af"]
+WOMBAT_KEYS = ["#CHROM", "POS", "REF", "ALT"]
+
+
+def cmd_wombat(args):
+    with open(args.info) as fh:
+        info = json.load(fh)
+    # Every column as text, so that the table's own columns are written back as they were read
+    table = pl.read_csv(args.table, separator="\t", infer_schema=False, quote_char=None)
+    missing = [k for k in WOMBAT_KEYS if k not in table.columns]
+    if missing:
+        die(f"{args.table} lacks {', '.join(missing)}")
+    sites = pl.read_parquet(args.sites, columns=KEYS + WOMBAT_COLUMNS).rename(
+        {**dict(zip(KEYS, ["_chrom", "_pos", "_ref", "_alt"])), **{c: f"freq_{c}" for c in WOMBAT_COLUMNS}})
+    joined = table.with_row_index("_row") \
+        .with_columns(pl.col("POS").cast(pl.Int64, strict=False).alias("_pos")) \
+        .join(sites, left_on=["#CHROM", "_pos", "REF", "ALT"], right_on=["_chrom", "_pos", "_ref", "_alt"], how="left") \
+        .sort("_row")
+    matched = joined.filter(pl.col("freq_ac").is_not_null()).height
+    joined.select(table.columns + [f"freq_{c}" for c in WOMBAT_COLUMNS]) \
+        .write_csv(args.out, separator="\t", quote_style="never", null_value="", float_precision=6)
+    with open(args.out_json, "w") as fh:
+        json.dump({"label": info.get("label"), "version": info.get("version"), "cohort": info.get("cohort"),
+                   "format": info.get("format"), "table": os.path.basename(args.table), "rows": table.height,
+                   "rows_with_frequencies": matched}, fh, indent=1)
+    print(f"{table.height} rows, {matched} with frequencies (v{info.get('version')})", file=sys.stderr)
 
 
 def main():
@@ -641,8 +897,17 @@ def main():
     p = sub.add_parser("lookup")
     p.add_argument("--version-dir", required=True)
     p.add_argument("--chrom", required=True)
+    p.add_argument("--stratum", default=None, help="one of STRATA; the total when absent")
     p.add_argument("pos", nargs="+", type=int)
     p.set_defaults(func=cmd_lookup)
+
+    p = sub.add_parser("wombat")
+    p.add_argument("--table", required=True, help="a cohort Wombat table (TSV with #CHROM POS REF ALT)")
+    p.add_argument("--sites", required=True, help="a version's sites.parquet")
+    p.add_argument("--info", required=True, help="the same version's freq.json")
+    p.add_argument("--out", required=True)
+    p.add_argument("--out-json", required=True)
+    p.set_defaults(func=cmd_wombat)
 
     args = parser.parse_args()
     args.func(args)

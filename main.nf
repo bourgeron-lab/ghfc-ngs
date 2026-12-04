@@ -1075,6 +1075,7 @@ workflow {
     }
     
     // Run the cohort wombat merges if needed and allowed
+    wombat_cohort_output = channel.empty()
     if (analysis_plan.wombat_cohort.needed.size() > 0 && 'wombat_cohort' in RunContext.steps) {
         def wombat_merge_count = analysis_plan.wombat_cohort.need_merges.count { k, v -> v == true }
         log.info "Running cohort: wombat merge (${wombat_merge_count} configs)..."
@@ -1086,6 +1087,7 @@ workflow {
                       analysis_plan.wombat_cohort.need_merges,
                       families,
                       analysis_plan.wombat.needed)
+        wombat_cohort_output = WOMBAT_COHORT.out.cohort_wombat_tsv
     }
     
     // Run WisecondorX predict if needed and allowed
@@ -1502,7 +1504,8 @@ workflow {
     // Run the cohort frequency step if needed and allowed. It reads the gVCFs, existing and newly
     // called, and the families' rare splits, on disk or made by this run's annotation
     def fq_plan = analysis_plan.freq
-    if ((fq_plan.mask_needed.size() > 0 || fq_plan.need_family.size() > 0 || fq_plan.need_cohort) && 'freq' in RunContext.steps) {
+    if ((fq_plan.mask_needed.size() > 0 || fq_plan.need_family.size() > 0 || fq_plan.need_cohort ||
+         fq_plan.wombat_needed.size() > 0) && 'freq' in RunContext.steps) {
         def fq_tasks = []
         if (fq_plan.mask_needed.size() > 0) {
             fq_tasks.add("callable masks of ${fq_plan.mask_needed.size()} individuals")
@@ -1513,11 +1516,15 @@ workflow {
         if (fq_plan.need_cohort) {
             fq_tasks.add("accumulators v${fq_plan.next_version}")
         }
+        if (fq_plan.wombat_needed.size() > 0) {
+            fq_tasks.add("${fq_plan.wombat_needed.size()} cohort Wombat tables with the frequencies")
+        }
         log.info "Running cohort frequencies: ${fq_tasks.join(', ')}..."
 
         FREQ(
             all_available_gvcfs,
             annotation_rare_vcfs_output,
+            wombat_cohort_output,
             fq_plan
         )
     }
@@ -1834,7 +1841,8 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
                need_family: planBucket(), family_existing: planBucket(), edited: planBucket(), no_rare: planBucket(),
                no_counted: planBucket(), rare_from_run: planBucket(), counted: [:], mask_families: [:], snapshots: [:],
                share_families: planBucket(), share_files: [:], old_share_files: planBucket(), cohort_masks: planBucket(),
-               previous: null, next_version: 1, need_cohort: false, excluded: [:]],
+               previous: null, current_version: null, next_version: 1, need_cohort: false, excluded: [:],
+               wombat_needed: planBucket(), wombat_existing: planBucket(), wombat_tables: [:]],
         denovo: [eligible: planBucket(), need_family: planBucket(), family_existing: planBucket(), edited: planBucket(), waiting: planBucket(),
                  need_cohort: false, cohort_edited: false, wombat_from_run: planBucket(), crams: [:], bedgraphs: [:],
                  crams_from_run: planBucket(), bedgraphs_from_run: planBucket(),
@@ -3051,6 +3059,9 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         // Exclusions, from the cohort's QC tables on disk
         def cohort_qc = "${params.data}/cohorts/${params.cohort_name}/qc/${params.cohort_name}"
         def excluded = [:]
+        // Strata labels (raw): the platform from the genome QC table, the ancestry region from
+        // each family's ancestry table below
+        def platforms = [:]
         def read_tsv = { String path ->
             def f = new File(path)
             if (!f.isFile()) return []
@@ -3062,6 +3073,7 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         if (params.genomeqc_label) {
             read_tsv.call("${cohort_qc}.${params.genomeqc_label}.samples.tsv").each { row ->
                 if ((row.flags ?: '').split(',').contains('CELL_LINE')) excluded[row.sample] = 'cell_line'
+                if (row.platform) platforms[row.sample] = row.platform
             }
         }
         if (params.sampleqc_label) {
@@ -3111,6 +3123,12 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
                 if (!(barcode in fq.mask_needed || barcode in fq.mask_existing)) return 'no_gvcf'
                 return excluded[barcode]
             }
+            def regions = [:]
+            if (params.ancestry_panel_name) {
+                read_tsv.call("${fam_dir}/ancestry/${fid}.${params.ancestry_panel_name}.ancestry.tsv").each { r ->
+                    if (r.IID && r.region) regions[r.IID] = r.region
+                }
+            }
             def counted_ids = rows.collect { row -> row[1] }.findAll { barcode -> real.call(barcode) && !reason.call(barcode) } as Set
             def counted = []
             def snapshot_rows = rows.findAll { row -> real.call(row[1]) }.collect { row ->
@@ -3120,16 +3138,20 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
                 def ppar = sex[1]
                 def source = sex[2]
                 def founder = !(row[2] in counted_ids) && !(row[3] in counted_ids)
-                if (!why) counted << [sample: row[1], px: px, ppar: ppar, founder: founder]
+                def ancestry = (regions[row[1]] ?: '.').toString()
+                def platform = (platforms[row[1]] ?: '.').toString()
+                if (!why) counted << [sample: row[1], px: px, ppar: ppar, founder: founder, ancestry: ancestry, platform: platform]
                 // The phenotype (row[5]) is left out: it does not change what is counted
-                row.take(5) + [why ? 'no' : 'yes', why ?: '.', px.toString(), ppar.toString(), source, founder ? 'yes' : 'no']
+                row.take(5) + [why ? 'no' : 'yes', why ?: '.', px.toString(), ppar.toString(), source, founder ? 'yes' : 'no',
+                               ancestry, platform]
             }
             if (!counted) {
                 fq.no_counted.add(fid)
                 return
             }
+            // format: freq_tables' share format; a share of another one is rebuilt
             def snapshot = InputsSnapshot.render([step: 'freq', label: label, family: fid.toString(), mask: mask_name,
-                                                  rare: rare.name], snapshot_rows)
+                                                  rare: rare.name, format: '2'], snapshot_rows)
             fq.snapshots[fid] = snapshot
             fq.counted[fid] = counted
             fq.share_families.add(fid)
@@ -3165,21 +3187,26 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             }
         }
 
-        // The current version: the highest v<N> with a freq.json
+        // The current version: the one the `current` pointer names (written when a run ends,
+        // after publishing), else the highest v<N> with a freq.json. A new version is numbered
+        // after the highest directory, never written over one a killed run left
         def versions_dir = new File("${params.data}/cohorts/${params.cohort_name}/freq/${label}")
-        def versions = (versions_dir.listFiles() ?: []).findAll { f -> f.isDirectory() && f.name ==~ /v\d+/ && new File(f, 'freq.json').isFile() }
-            .collect { f -> f.name.substring(1) as int }.sort()
+        def version_dirs = (versions_dir.listFiles() ?: []).findAll { f -> f.isDirectory() && f.name ==~ /v\d+/ }
+            .collect { f -> f.name.substring(1) as int }
+        def complete = version_dirs.findAll { n -> new File(versions_dir, "v${n}/freq.json").isFile() }.sort()
+        def pointer = new File(versions_dir, 'current')
+        def named = pointer.isFile() ? pointer.text.trim() : ''
+        fq.current_version = (named ==~ /v\d+/ && ((named.substring(1) as int) in complete)) ? (named.substring(1) as int)
+            : (complete ? complete.last() : null)
+        fq.next_version = (version_dirs ? version_dirs.max() : 0) + 1
         def previous_manifest = [:]
-        if (versions) {
-            def current_dir = new File(versions_dir, "v${versions.last()}")
+        if (fq.current_version != null) {
+            def current_dir = new File(versions_dir, "v${fq.current_version}")
             fq.previous = current_dir.path
-            fq.next_version = versions.last() + 1
             read_tsv.call(new File(current_dir, 'manifest.tsv').path).each { row ->
                 def entry = previous_manifest.get(row.family, [share: row.share, sha256: row.share_sha256, samples: []])
                 if (real.call(row.sample) && row.sample != '.') entry.samples << row.sample
             }
-        } else {
-            fq.next_version = 1
         }
         // Old shares and masks, for what the update subtracts
         previous_manifest.each { fid, entry ->
@@ -3209,7 +3236,31 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             previous_manifest[fid]?.sha256 == line?.split('\t')?.getAt(2)
         }
         fq.need_cohort = fq.share_families.size() > 0 &&
-            (!versions || params.freq_rebuild || fq.need_family.size() > 0 || !same_set || !same_shares)
+            (fq.current_version == null || params.freq_rebuild || fq.need_family.size() > 0 || !same_set || !same_shares)
+
+        // The cohort Wombat tables with the frequencies, one per Wombat config: remade when
+        // missing, joined with another version than the current one, older than the cohort
+        // table, or when the cohort table or the accumulators are made in this run
+        def merging = 'wombat_cohort' in RunContext.steps && plan.wombat_cohort.needed
+        (params.wombat_config_list ?: []).each { config_file ->
+            def config_name = config_file.replaceAll(/\.ya?ml$/, '')
+            def base = "${params.cohort_name}.rare.${params.vep_config_name}.annotated.${config_name}.results"
+            def table = new File("${params.data}/cohorts/${params.cohort_name}/wombat/${base}.tsv")
+            def table_from_run = merging && plan.wombat_cohort.need_merges[config_name]
+            if (!table_from_run && !table.isFile()) return
+            if (!fq.need_cohort && fq.current_version == null) return
+            def joined = new File(versions_dir, "wombat/${base}.${label}.tsv")
+            def meta = new File(versions_dir, "wombat/${base}.${label}.json")
+            def joined_version = meta.isFile() ? new groovy.json.JsonSlurper().parse(meta)?.version : null
+            def stale = !joined.isFile() || joined_version != fq.current_version ||
+                (table.isFile() && table.lastModified() > joined.lastModified())
+            if (table_from_run || fq.need_cohort || stale) {
+                fq.wombat_needed.add(config_name)
+                if (!table_from_run) fq.wombat_tables[config_name] = table.path
+            } else {
+                fq.wombat_existing.add(config_name)
+            }
+        }
     }
 
     return plan
@@ -3257,7 +3308,7 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
     == De novo ==
     DENOVO: ${'denovo' in RunContext.steps ? "${analysis_plan.denovo.family_existing.size()} families done and ${analysis_plan.denovo.need_family.size()} to do (${analysis_plan.denovo.edited.size()} with changed inputs, ${analysis_plan.denovo.waiting.size()} waiting for their Wombat table), cohort tables: ${analysis_plan.denovo.need_cohort ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
     == Cohort frequencies ==
-    FREQ: ${'freq' in RunContext.steps ? "${analysis_plan.freq.mask_existing.size()} masks done and ${analysis_plan.freq.mask_needed.size()} to make (${analysis_plan.freq.no_gvcf.size()} with no gVCF), ${analysis_plan.freq.family_existing.size()} family shares done and ${analysis_plan.freq.need_family.size()} to do (${analysis_plan.freq.edited.size()} with changed inputs, ${analysis_plan.freq.no_rare.size()} families with no rare split, ${analysis_plan.freq.excluded.size()} samples left out by QC), accumulators: ${analysis_plan.freq.need_cohort ? "v${analysis_plan.freq.next_version}${params.freq_rebuild ? ' from scratch' : ''}" : 'current'}" : 'Skipped (step not requested)'}
+    FREQ: ${'freq' in RunContext.steps ? "${analysis_plan.freq.mask_existing.size()} masks done and ${analysis_plan.freq.mask_needed.size()} to make (${analysis_plan.freq.no_gvcf.size()} with no gVCF), ${analysis_plan.freq.family_existing.size()} family shares done and ${analysis_plan.freq.need_family.size()} to do (${analysis_plan.freq.edited.size()} with changed inputs, ${analysis_plan.freq.no_rare.size()} families with no rare split, ${analysis_plan.freq.excluded.size()} samples left out by QC), accumulators: ${analysis_plan.freq.need_cohort ? "v${analysis_plan.freq.next_version}${params.freq_rebuild ? ' from scratch' : ''}" : (analysis_plan.freq.current_version != null ? "v${analysis_plan.freq.current_version} current" : 'none')}, cohort Wombat tables with the frequencies: ${analysis_plan.freq.wombat_existing.size()} done and ${analysis_plan.freq.wombat_needed.size()} to do" : 'Skipped (step not requested)'}
     == Ancestry / PGS ==
     ANCESTRY: ${'ancestry' in RunContext.steps ? "${analysis_plan.ancestry.existing.size()} families done and ${analysis_plan.ancestry.needed.size()} to do (${analysis_plan.ancestry.need_extract.size()} samples needing panel extraction)" : 'Skipped (step not requested)'}
     ROH: ${'roh' in RunContext.steps ? "${analysis_plan.roh.existing.size()} families done and ${analysis_plan.roh.needed.size()} to do (${analysis_plan.roh.from_ancestry.size()} waiting on this run's ancestry)" : 'Skipped (step not requested)'}
@@ -4110,6 +4161,41 @@ def createChannels(analysis_plan, resolved_inputs) {
 ========================================================================================
 */
 
+// The cohort frequency versions, once a run has succeeded and its publishing has finished: the
+// `current` pointer names the version this run made, else the one it named, else the highest
+// complete one; every version but the current one and the highest complete one below it is
+// deleted, and so is any incomplete one (a copy a killed run left). documentation/freq_step_plan.md
+def freqSettleVersions() {
+    if (!('freq' in RunContext.steps) || !params.freq_label) return
+    def dir = new File("${params.data}/cohorts/${params.cohort_name}/freq/${params.freq_label}")
+    if (!dir.isDirectory()) return
+    def fq = RunContext.state.plan?.freq
+    def version_dirs = (dir.listFiles() ?: []).findAll { f -> f.isDirectory() && f.name ==~ /v\d+/ }
+    def complete = version_dirs.findAll { f -> new File(f, 'freq.json').isFile() }.collect { f -> f.name.substring(1) as int }.sort()
+    if (!complete) return
+    def pointer = new File(dir, 'current')
+    def named = pointer.isFile() ? pointer.text.trim() : ''
+    def current = null
+    if (fq?.need_cohort && ((fq.next_version as int) in complete)) {
+        current = fq.next_version as int
+    } else if (named ==~ /v\d+/ && ((named.substring(1) as int) in complete)) {
+        current = named.substring(1) as int
+    } else if (fq?.current_version != null && ((fq.current_version as int) in complete)) {
+        current = fq.current_version as int
+    } else {
+        current = complete.last()
+    }
+    def tmp = new File(dir, '.current.tmp')
+    tmp.text = "v${current}\n"
+    java.nio.file.Files.move(tmp.toPath(), pointer.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                             java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+    def below = complete.findAll { n -> n < current }
+    def keep = [current] + (below ? [below.max()] : [])
+    def gone = version_dirs.findAll { f -> !((f.name.substring(1) as int) in keep) }
+    gone.each { f -> f.deleteDir() }
+    if (gone) log.info "Cohort frequencies: current v${current}; deleted ${gone.collect { f -> f.name }.sort().join(', ')}"
+}
+
 // The body of the workflow.onComplete handler, which the entry workflow registers. A function
 // rather than the handler's own body: in a handler registered inside `workflow {}`, even
 // `workflow` and `params` read back as null by the time it runs - and, because its delegate
@@ -4157,6 +4243,15 @@ def recordRunCompletion(boolean success) {
     }
     catch (Throwable t) {
         log.warn "Could not finish ${RunProgress.FILE_NAME}: ${t}"
+    }
+
+    if (success) {
+        try {
+            freqSettleVersions()
+        }
+        catch (Throwable t) {
+            log.warn "Could not settle the cohort frequency versions: ${t}"
+        }
     }
 
     recordRunState(

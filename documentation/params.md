@@ -1076,8 +1076,10 @@ family and cohort tasks run in the sample QC image; parent of origin in `fclique
 | `freq_rebuild` | boolean | `false` | Build the next accumulator version from scratch rather than update the current one. |
 
 Also read: `ref` (**required**, its `.fai` gives the chromosome lengths), `sampleqc_label` and
-`genomeqc_label` (the cohort's QC tables, for who is left out, and each family's sample QC
-table, for the karyotype). The plan, measurements and limits are in
+`genomeqc_label` (the cohort's QC tables, for who is left out and each sample's platform, and
+each family's sample QC table, for the karyotype), `ancestry_panel_name` (each family's ancestry
+table, for the ancestry region), and `wombat_config_list` and `vep_config_name` (the cohort
+Wombat tables to join). The plan, measurements and limits are in
 [freq_step_plan.md](freq_step_plan.md). Every task runs in the default (swissknife) image.
 
 - **Per sample:** `samples/{S1}/{S2}/<ID>/deepvariant/<ID>.callable_gq20dp10.bed.gz` (and `.tbi`),
@@ -1100,28 +1102,54 @@ table, for the karyotype). The plan, measurements and limits are in
   the PARs; unknown: not counted on chrX). chrY and chrM are not counted. **Founders**: counted
   members with no counted parent; filter on the founder AF and the carrier families, since the
   all-member AF counts a transmitted variant two or three times.
-- **Per cohort:** `cohorts/<cohort>/freq/<label>/v<N>/`, one directory per version, the current
-  one the highest with a `freq.json`:
-  - `sites.parquet`: per variant with an ALT, `chrom pos ref alt ac an af n_het n_hom n_hemi
-    n_families`, and the same for founders (`f_*`). AN is the AN array at the variant's position
-    less the families' summed `an_fix` (at the anchor base for an indel);
+- **Strata.** Two partitions of fixed groups, each with its own counts and AN arrays for all
+  members and founders. **Ancestry**, from the `region` of the family's
+  `ancestry/<FID>.<ancestry_panel_name>.ancestry.tsv`: `anc_eur`, `anc_afr`, `anc_amr`,
+  `anc_maghreb`, and `anc_other` for the other regions and outliers. **Platform**, from the
+  `platform` of the cohort's genome QC samples table: `plat_hiseq_x`, `plat_novaseq_6000`,
+  `plat_novaseq_x`, and `plat_other`. A member with no label counts in the total only. Labels
+  are read when the run is planned; a new one rebuilds the family's share.
+- **Per cohort:** `cohorts/<cohort>/freq/<label>/v<N>/`, one directory per version; `current`
+  beside them names the current one:
+  - `sites.parquet`: per variant with an ALT, sorted by chromosome and position in row groups of
+    20,000 rows, `chrom pos ref alt ac an af n_het n_hom n_hemi n_families`, the same for
+    founders (`f_*`), the group maximum over the four named ancestry groups (`grpmax grpmax_af
+    f_grpmax f_grpmax_af`), and per stratum `<s>_ac <s>_an <s>_af <s>_n_hom <s>_n_hemi
+    <s>_n_families` and the same for its founders (`<s>_f_*`). AN is the AN array at the
+    variant's position less the families' summed `an_fix` (at the anchor base for an indel);
+  - `sites.bcf` (and `.csi`): the same variants, sites only, for `bcftools annotate`: INFO `AC
+    AN AF NHET NHOM NHEMI NFAM`, the same with `F_` for founders, and `GRPMAX GRPMAX_AF F_GRPMAX
+    F_GRPMAX_AF`;
   - `counts.parquet`: the shares summed, the numerator accumulator;
-  - `an/<chrom>.{all,founders}.u16.zst` and `an/index.json`: alleles called at every base of
-    chr1-22 and chrX, as zstd frames of 1 Mb of `uint16`, so a reader decompresses only the
-    megabase it needs;
+  - `an/<chrom>.<set>.u16.zst` and `an/index.json`: alleles called at every base of chr1-22 and
+    chrX (`all`, `founders`, and `<stratum>.all`, `<stratum>.founders`), as zstd frames of 1 Mb
+    of `uint16`, so a reader decompresses only the megabase it needs;
   - `manifest.tsv` (one row per counted member of each family, with the share and mask
-    checksums) and `freq.json` (label, version, families, samples, founders, sites, whether built
-    from scratch and why), written last.
+    checksums and its raw labels) and `freq.json` (label, format, version, families, samples,
+    founders, samples per stratum, sites, whether built from scratch and why), written last.
+- **Versions.** `current` is written when a run ends, after publishing has finished; then every
+  version but the current one and the one before it is deleted, as is a copy a killed run left
+  incomplete. Readers follow `current`.
+- **Cohort Wombat tables with the frequencies:**
+  `cohorts/<cohort>/freq/<label>/wombat/<cohort>.rare.<vep>.annotated.<config>.results.<label>.tsv`,
+  one per Wombat config: the cohort table with `freq_ac freq_an freq_af freq_n_families`, the same
+  for founders (`freq_f_*`) and the group maximum (`freq_grpmax freq_grpmax_af freq_f_grpmax
+  freq_f_grpmax_af`) added at the end of every row, its own columns unchanged. The counts include
+  the row's own family. A `.json` beside it names the version joined.
 - **Updates.** A new version adds the shares and masks that are new and subtracts those that left
-  or changed, without reading the other families. From scratch with `freq_rebuild`, with no
-  current version or under a new label, and when a share or mask to subtract is gone or has
-  another checksum (a re-called gVCF). Old versions and old shares are not deleted.
+  or changed, without reading the other families; an AN array whose stratum has nobody coming or
+  going is copied as it is. From scratch with `freq_rebuild`, with no current version, under a
+  new label or a new format, and when a share or mask to subtract is gone or has another
+  checksum (a re-called gVCF). Old shares are not deleted.
 - **What reruns.** A mask when it is missing, older than its gVCF or its gVCF is called in the
   run. A family's share when its `inputs.tsv` changes (its pedigree rows, who is counted and why,
-  ploidies and founders, the rare split's name), or when its rare split or a counted member's mask
-  is made in the run or is newer than the share. The accumulators when a share is rebuilt, a
-  family comes or goes, a share differs from the current version's manifest, or with
-  `freq_rebuild`. A family without a rare split is left out, with a warning.
+  ploidies and founders, the strata labels, the rare split's name, the share format), or when its
+  rare split or a counted member's mask is made in the run or is newer than the share. The
+  accumulators when a share is rebuilt, a family comes or goes, a share differs from the current
+  version's manifest, or with `freq_rebuild`. A cohort Wombat table with the frequencies when it
+  is missing, was joined with another version than the current one, is older than the cohort
+  table, or the cohort table or the accumulators are made in the run. A family without a rare
+  split is left out, with a warning.
 
 ### Containers and resources
 

@@ -337,6 +337,18 @@ if ! grep -qF 'Pedigree has 4 dummy member(s)' "${out}/adddummy.out"; then
     echo "  FAIL  adddummy: the plan does not report the 4 dummies"; fail=1
 fi
 
+# Four passes have made a frequency version each: the run that made v4 left the pointer on it,
+# kept v3, deleted v1 and v2, and joined the cohort Wombat tables with v4
+freq_dir="${data}/cohorts/STUB/freq/freq_stub"
+versions=$(cd "${freq_dir}" && find . -maxdepth 1 -name 'v*' -type d | sed 's|^\./||' | sort | tr '\n' ' ')
+if [[ "$(cat "${freq_dir}/current" 2> /dev/null)" != "v4" || "${versions}" != "v3 v4 " ]]; then
+    echo "  FAIL  adddummy: frequency versions: current $(cat "${freq_dir}/current" 2> /dev/null), on disk ${versions}"; fail=1
+elif grep -L '"version": 4' "${freq_dir}"/wombat/*.json | grep -q .; then
+    echo "  FAIL  adddummy: a cohort Wombat table was not joined with v4"; fail=1
+else
+    echo "  ok    adddummy: frequency versions v3 and v4, current v4, Wombat tables joined with v4"
+fi
+
 # --- 7. a phenotype edited ------------------------------------------------------------------
 
 awk -F '\t' -v OFS='\t' '$2 == "BC004" { $6 = "1" } { print }' "${data}/cohorts/STUB/STUB.pedigree.tsv" \

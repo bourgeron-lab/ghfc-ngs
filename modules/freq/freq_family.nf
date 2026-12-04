@@ -72,6 +72,6 @@ process FREQ_FAMILY {
   """
   ${InputsSnapshot.decodeCommand(snapshot, "${prefix}.inputs.tsv")}
   printf stub > ${prefix}.counts.0000000000000000.parquet
-  printf '#share\\t${prefix}.counts.0000000000000000.parquet\\t0\\nsample\\tmask\\tmask_sha256\\tpx\\tppar\\tfounder\\n' > ${prefix}.share.tsv
+  printf '#share\\t${prefix}.counts.0000000000000000.parquet\\t0\\nsample\\tmask\\tmask_sha256\\tpx\\tppar\\tfounder\\tancestry\\tplatform\\n' > ${prefix}.share.tsv
   """
 }
