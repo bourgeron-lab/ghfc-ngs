@@ -20,7 +20,7 @@ steps: [
     # "sampleqc",
     # "upd",
     # "denovo",
-  ] # Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, melt, cnv_coverage, cnv_panel, sampleqc, upd, denovo
+  ] # Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, mei, cnv_coverage, cnv_panel, sampleqc, upd, denovo
 
 # Input/Output paths
 data: "/pasteur/helix/projects/ghfc_wgs/WGS/GHFC-GRCh38/"

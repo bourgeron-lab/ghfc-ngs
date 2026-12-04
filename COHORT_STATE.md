@@ -104,7 +104,7 @@ across many cohorts into one list without losing track of which is which.
     "ancestry":           null,
     "roh":                null,
     "expansionhunter":    null,
-    "melt":               null,
+    "mei":                null,
     "cnv_coverage":       null,
     "cnv_panel":          null,
     "svengers":           null,
@@ -236,7 +236,7 @@ rounded to two decimals.
 
 **`null` means unmeasured, not 0%.** Twelve steps can be null:
 
-- `ancestry`, `roh`, `wisecondorx`, `expansionhunter`, `melt`, `cnv_coverage`, `cnv_panel`, `svengers`, `sampleqc`, `genomeqc`, `upd`, `denovo` and `freq` — when the step is not in `steps_requested`. The pipeline skips
+- `ancestry`, `roh`, `wisecondorx`, `expansionhunter`, `mei`, `cnv_coverage`, `cnv_panel`, `svengers`, `sampleqc`, `genomeqc`, `upd`, `denovo` and `freq` — when the step is not in `steps_requested`. The pipeline skips
   that whole part of the planning pass, so there is nothing to report.
 - `extractor` — always. The pipeline has no on-disk completeness check for it.
 
@@ -278,7 +278,7 @@ Other things worth knowing before you quote a number:
 
 | Step | Denominator |
 | --- | --- |
-| `alignment`, `deepvariant_sample`, `wisecondorx`, `expansionhunter`, `melt`, `cnv_coverage`, `svengers`, `sampleqc`, `genomeqc` | `pedigree.individuals` |
+| `alignment`, `deepvariant_sample`, `wisecondorx`, `expansionhunter`, `mei`, `cnv_coverage`, `svengers`, `sampleqc`, `genomeqc` | `pedigree.individuals` |
 | `deepvariant_family`, `annotation`, `wombat`, `ancestry`, `roh`, `upd` | `pedigree.families` |
 | `denovo` | families of `pedigree.families` with a child whose two parents are in it |
 | `freq` | families of `pedigree.families` with a rare split and a member with a gVCF who is not left out |

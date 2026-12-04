@@ -123,19 +123,19 @@ flowchart TB
         eh_family --> eh_reviewer --> eh_pileups
     end
 
-    subgraph melt [**MELT**]
+    subgraph mei [**Mobile element insertions**]
         direction TB
-        melt_call["MELT 2.2.2 Single (ALU, LINE1, SVA)"]
-        melt_sample["samples/**{barcode}**/mei/melt/**{barcode}**.**{label}**.{ALU,LINE1,SVA}.vcf"]:::os
-        melt_merge["bcftools concat + merge"]
-        melt_family["families/**{FID}**/mei/melt/**{FID}**.**{label}**.vcf.gz"]:::of
-        melt_trans["children's insertions vs parents' calls (±50 bp, any FILTER)"]
-        melt_trans_out["families/**{FID}**/mei/melt/**{FID}**.**{label}**.transmission.tsv"]:::of
-        melt_score["cohort loci (±50 bp) + score (gnomAD-SV, genes, NDD)"]
-        melt_cohort["cohorts/**{cohort}**/mei/melt/**{cohort}**.**{label}**.{internal_af.bed,candidates.tsv.gz}"]:::oc
-        melt_call --> melt_sample --> melt_merge --> melt_family
-        melt_sample --> melt_trans --> melt_trans_out
-        melt_sample --> melt_score --> melt_cohort
+        mei_call["MEGAnE 1.1.1 call_genotype_38 (Alu, L1, SVA, absent MEs)"]
+        mei_sample["samples/**{barcode}**/mei/megane/**{barcode}**.**{label}**.{mei,absent}.vcf.gz + joint-calling inputs"]:::os
+        mei_joint["MEGAnE joint_calling_hs"]
+        mei_family["families/**{FID}**/mei/megane/**{FID}**.**{label}**.{mei,absent}.vcf.gz"]:::of
+        mei_trans["children's insertions vs parents' joint genotypes and calls (±100 bp, any class)"]
+        mei_trans_out["families/**{FID}**/mei/megane/**{FID}**.**{label}**.transmission.tsv"]:::of
+        mei_score["cohort loci (±50 bp) + score (gnomAD-SV, genes, NDD)"]
+        mei_cohort["cohorts/**{cohort}**/mei/megane/**{cohort}**.**{label}**.{internal_af.bed,candidates.tsv.gz}"]:::oc
+        mei_call --> mei_sample --> mei_joint --> mei_family --> mei_trans --> mei_trans_out
+        mei_sample --> mei_trans
+        mei_sample --> mei_score --> mei_cohort
     end
 
     subgraph cnvcoverage [**CNV coverage**]
@@ -231,7 +231,7 @@ flowchart TB
 
     alignment ==> bedgraph
     alignment ==> expansionhunter
-    alignment ==> melt
+    alignment ==> mei
     alignment ==> cnvcoverage
     alignment ==> svengers
     bedgraph_bedgraph -.-> svg_call

@@ -347,7 +347,7 @@ The pipeline supports twenty-one main steps that must be explicitly listed in th
 - **`ancestry`**: Genetic ancestry and polygenic scores using [ancestry-pgs](https://github.com/bourgeron-lab/ancestry-pgs). Genotypes the reference panel sites directly from each sample's gVCF, merges them per family, then projects each family onto the panel and scores the PGS catalog. Cohort tables are concatenations of the family tables.
 - **`roh`**: Runs of homozygosity and inbreeding using `ancestry-pgs roh`. Calls ROH on the ancestry step's family panel, scores each individual's F_ROH and its population-vs-recent split against unrelated reference genomes of the same ancestry region, reports the parents' kinship, and lists the genes in ROH.
 - **`expansionhunter`**: Short tandem repeat genotyping with ExpansionHunter v5.0.0 on each sample's CRAM, against a variant catalog. Merges each family's calls into one VCF and a genotype table that classes every allele against published thresholds, then merges the families into cohort files with each allele's place in the cohort's distribution. Draws a REViewer read pileup of every flagged genotype.
-- **`melt`**: Mobile element insertion (ALU, LINE1, SVA) calling with MELT v2.2.2 Single on each sample's CRAM. Merges each family's calls into one VCF and tabulates each child's insertions against its parents' calls, then chains the cohort's insertions into loci with their carrier frequency and ranks every PASS insertion against gnomAD-SV, the cohort, the genes and the NDD gene set.
+- **`mei`**: Mobile element insertion (Alu, L1, SVA) calling with [MEGAnE](https://github.com/fcliquet/MEGAnE) v1.1.1, the fork that calls SVAs, on each sample's CRAM. Joint-calls each family's members, which genotypes every member at every member's insertion, and tabulates each child's insertions against its parents' genotypes and calls of any class, then chains the cohort's insertions into loci with their carrier frequency and ranks every PASS insertion against gnomAD-SV, the cohort, the genes and the NDD gene set. Replaces the `melt` step.
 - **`cnv_coverage`**: Normalised coverage of each sample's CRAM on a fixed bin grid, as a bigWig for [genetics-viz](https://github.com/bourgeron-lab/genetics-viz) to show CNVs and SVs, with a JSON of its autosomal depth and sex-chromosome ratios. With `cnv_panel_dir`, also fits every sample of the cohort against a control panel.
 - **`svengers`**: Per-sample CNV/SV calling with [SVengers](https://github.com/bourgeron-lab/SVengers) on its fast path: the CRAM is scanned for junction evidence, depth comes from the 1 kb mosdepth bedgraphs and B-allele fraction from the VAF bedgraph, against a panel of normals. Writes each sample's evidence store and raw calls, and makes its every-MAPQ depth bedgraph. Family and cohort stages are planned for SVengers 3.0 (`documentation/svengers_step_plan.md`).
 - **`cnv_panel`**: Builds a versioned control panel - per-bin median and MAD of the controls' normalised coverage, for the autosomes, XX and XY - from every sample of a dedicated controls cohort.
@@ -370,7 +370,7 @@ The pipeline supports twenty-one main steps that must be explicitly listed in th
 - `ancestry` requires gVCF files only (triggers `deepvariant_sample` if missing). It does **not** use the normalized, annotated or cohort-merged call sets, so it can be run on its own with `steps: ["ancestry"]` even on a cohort whose annotation is incomplete
 - `roh` requires the ancestry step's family panel and ancestry table (needs `ancestry` in `steps` if they are missing). Like `ancestry` it never reads the call sets, so `steps: ["ancestry", "roh"]` runs on its own
 - `expansionhunter` requires CRAM files. Like `wisecondorx`, a sample with no CRAM is not sent to alignment: it is left out of its family's ExpansionHunter files, with a warning
-- `melt` requires CRAM files, and treats a sample with none as `expansionhunter` does
+- `mei` requires CRAM files, and treats a sample with none as `expansionhunter` does
 - `cnv_coverage` requires CRAM files, and treats a sample with none as `expansionhunter` does
 - `cnv_panel` requires every sample's coverage files (needs `cnv_coverage` in `steps` if any is missing)
 - `svengers` requires CRAM files, and treats a sample with none as `expansionhunter` does. It also needs each sample's VAF bedgraph, on disk or made by `deepvariant_sample` in the run: a sample without one is left out, with a warning. It makes the depth bedgraphs it lacks itself. Whole-genome cohorts only (`bin: 1000`, no `glnexus_bed`)
@@ -614,45 +614,43 @@ modules/expansionhunter/scripts/eh_tables_test
 
 **Outputs:** Per sample: VCF, JSON, realigned BAM, and the REViewer pileups of the flagged genotypes with their metrics. Per family: merged VCF and genotype table. Per cohort: merged VCF, concatenated genotype table with cohort percentiles, per-locus summary and flagged genotypes.
 
-#### MELT Workflow
+#### MEI Workflow
 
-Mobile element insertion (MEI) calling with [MELT](https://melt.igs.umaryland.edu/) v2.2.2, per sample, then merged per family and scored per cohort:
-1. **Calling** - Per sample, MELT Single calls ALU, LINE1 and SVA insertions from the CRAM, against `ref` and MELT's Hg38 transposon references, and annotates them with MELT's Hg38 gene BED
-2. **Family merge** - Each member's three VCFs are concatenated, and the members merged with `bcftools merge --merge none`. Each PASS insertion of a child with a genotyped parent is looked up in each parent's calls of the same class within 50 bp, PASS or not, and labelled inherited, absent in both parents (a de novo candidate), or undecided for want of a genotyped parent
-3. **Cohort scoring** - Every sample's PASS sites are chained into cohort loci per class, a site joining a locus when it starts at most 50 bp after it ends, with the share of samples carrying each. Every PASS insertion is then ranked by `2(1 - gnomAD-SV AF) + 2(1 - cohort AF) + impact + 2 NDD + 0.5 ASSESS/5`, impact being 1 exonic, 0.5 genic, 0 intergenic
+Mobile element insertion (MEI) calling with [MEGAnE](https://github.com/fcliquet/MEGAnE) v1.1.1 (image `fcliquet/megane:1.1.1-1`, which adds `ps` for Nextflow to v1.1.1), per sample, then joint-called per family and scored per cohort:
+1. **Calling** - Per sample, MEGAnE's `call_genotype_38` calls and genotypes the insertions of Alu, L1, SVA and Dfam's other mobile elements in the CRAM, and the reference elements the sample lacks (absent MEs), against `ref` and its k-mer set (`mei_kmer`). The fork adds the SVAs MEGAnE misses (INFO/RESCUE, rules R1 to R5) and gives the same calls from run to run
+2. **Family joint calling** - MEGAnE's `joint_calling_hs` merges the members' insertions into one site list and genotypes every member at every site from the evidence each member's call kept, without reading the CRAMs again; the same for the absent MEs. Each PASS Alu, L1 or SVA insertion of a child with a genotyped parent is then checked against each parent's joint genotype and its own nearest call of any class within 100 bp, and labelled inherited, absent in both parents (a de novo candidate), uncertain, or undecided for want of a genotyped parent
+3. **Cohort scoring** - Every sample's PASS Alu, L1 and SVA sites are chained into cohort loci per class, a site joining a locus when it starts at most 50 bp after it ends, with the share of samples carrying each. Every PASS insertion is then ranked by `2(1 - gnomAD-SV AF) + 2(1 - cohort AF) + impact + 2 NDD + 0.5 CN_conf`, impact being 1 exonic, 0.5 genic, 0 intergenic, and `CN_conf` 1 when MEGAnE's genotype is of high confidence
 
-This is the cohort's first MEI analysis, run outside the pipeline, brought into it: same MELT version and settings, same scoring and weights, less its optional HPO term.
+The scoring keeps the weights of the cohort's first MEI analysis (MELT 2.2.2), with MEGAnE's genotype confidence in place of MELT's breakpoint evidence (ASSESS) and the gencode exons in place of MELT's gene annotation.
 
-**Licence.** MELT is free for academic use, but its licence is non-transferable, so MELT cannot go into an image anyone can pull. `fcliquet/melt-deps` holds what MELT runs with (OpenJDK 11, samtools 1.21, bowtie2 2.5.4), and each task stages the MELT distribution from `melt_dir`.
+**Why MEGAnE.** MELT's licence forbids changing it or passing its outputs on, and MEGAnE (MIT) missed most SVAs. On the nine 1000 Genomes high-coverage genomes held out from tuning, against the HGSVC3 long-read calls, the fork calls SVAs with precision 0.887 and recall 0.767 (MEGAnE v1.0.0.beta: 0.65 and 0.25), and genotypes 96% of the true ones right; Alu and L1 are MEGAnE's own. The benchmark is in the fork's `bench/`.
 
-**CRAM 3.1.** The htsjdk bundled in MELT 2.2.2 cannot decode CRAM 3.1. A 3.1 CRAM is transcoded to 3.0 in the task first, which adds a few minutes and the size of the CRAM in scratch.
+**The k-mer set.** MEGAnE needs a k-mer set of the reference, built once with the image's `build_kmerset` (about 15 minutes, see `documentation/params.md`); `mei_kmer` is its `.mk`, with the `.mi` beside it.
 
-**Resources.** A sample takes about 5 hours at 30-40x, in under 6 GB of heap, and leaves about 20 GB of intermediates in node-local scratch. Above about 50x MELT's pinpoint step exhausts the heap: Java then exits with status 3 and the call is retried with 64 GB, then 120 GB. Any other failure is not retried and does not stop the run; it skips that sample's family merge and the cohort scoring, with a warning. A CRAM whose contigs are not the reference's (aligned to `1` rather than `chr1`) fails at once with status 64.
+**Resources.** A sample takes 1 to 4 hours at 30-40x on 4 CPUs and up to 8 GB of memory; it asks for 12 GB, retried with 12 GB more after running out of memory (exit 137 or 140), twice. Any other failure is not retried and does not stop the run; it skips that sample's family and the cohort scoring, with a warning. A CRAM whose contigs are not the reference's (aligned to `1` rather than `chr1`) fails at once with status 64. CRAM 3.1 is read as it is.
 
-**What a family VCF is not.** MELT calls each sample on its own, and the same insertion is often placed a few bases apart in two members, which makes two records. A member with no record at an insertion has no call there, which is not proof that it lacks it: in the cohort's first analysis most insertions that looked de novo turned out to be inherited insertions MELT had missed in a parent. The family's transmission table does that check: each child's PASS insertions against the parents' calls of the same class within 50 bp, PASS or not, nearest first. An insertion `absent_in_parents` is still only a candidate de novo, to be checked in the parents' reads.
+**What a de novo candidate is.** MEGAnE calls each sample on its own, and a parent's call is often missed, placed a few bases off, or given another class (an SVA called Alu or L1). Joint calling recovers much of this: a parent genotyped `0/0` at the child's site was looked at and lacks it. The transmission table also takes a parent's own call of any class and FILTER within 100 bp as the insertion. An insertion `absent_in_parents` is still only a candidate de novo, to be checked in the parents' reads.
 
-`transmission`, from the parents' nearest calls:
-- `inherited_both`, `inherited_father`, `inherited_mother` - the parents with a call within 50 bp, whatever its FILTER or GT (an `ac0` record with GT `0/0` is MELT having seen an insertion there and genotyped it absent; the parent columns show which it is)
-- `absent_in_parents` - both parents genotyped, neither with a call: a de novo candidate
-- `parent_ungenotyped` - no call in the genotyped parent, and the other one unknown in the pedigree or without MELT calls
+`transmission`:
+- `inherited_both`, `inherited_father`, `inherited_mother` - the parents genotyped non-reference at the joint record of the same class nearest the insertion, within 100 bp, or with a call of their own within 100 bp, of any class or FILTER (the parent columns show which)
+- `absent_in_parents` - both parents genotyped, both `0/0` in the joint VCF, neither with a call: a de novo candidate
+- `parent_uncertain` - neither parent has it, but a joint genotype is missing (`.`) or there is no joint record of the class near the insertion
+- `parent_ungenotyped` - no call in the genotyped parent, and the other one unknown in the pedigree or without MEGAnE calls
 
-**The label.** `melt_label` is part of every output file name, as `expansionhunter_catalog_name` is. The cohort files are rebuilt whenever a sample is called, since every new call changes the cohort frequencies.
+`masked` is 1 for an insertion in a centromere or an acrocentric short arm (`modules/mei/resources/GRCh38.mei_mask.bed`, UCSC's acen, gvar and stalk bands with 50 kb on each side): in the cohort's trios, the calls found there in a child alone were artefacts.
 
-**Calls made before the step.** The first analysis wrote `samples/{S1}/{S2}/<ID>/meis/{ALU,LINE1,SVA}.final_comp.vcf`. `scripts/melt/melt_import_existing` copies them to the step's names, after checking each one, so they are not called again:
+**The label.** `mei_label` is part of every output file name, as `expansionhunter_catalog_name` is. The cohort files are rebuilt whenever a sample is called, since every new call changes the cohort frequencies.
+
+**MELT's calls.** The `melt` step is gone, and listing it stops the run. The calls it made stay under `mei/melt/`, untouched; the `mei` step writes under `mei/megane/`.
+
+The transmission and scoring scripts each ship with a self-contained test that needs only `python3`:
 
 ```bash
-scripts/melt/melt_import_existing --data /pasteur/helix/projects/ghfc_wgs/WGS/GHFC-GRCh38 --label melt222
+modules/mei/scripts/mei_family_transmission_test
+modules/mei/scripts/mei_cohort_score_test
 ```
 
-Without `--apply` it only reports. The transmission, scoring and import scripts each ship with a self-contained test that needs only `python3`:
-
-```bash
-modules/melt/scripts/melt_family_transmission_test
-modules/melt/scripts/melt_cohort_score_test
-scripts/melt/melt_import_existing_test
-```
-
-**Outputs:** Per sample: one VCF per class, as MELT writes it. Per family: merged VCF and transmission table. Per cohort: the loci BED and the ranked candidates.
+**Outputs:** Per sample: the insertion and absent-ME VCFs, the joint-calling inputs and the SVA rescue table. Per family: the joint insertion and absent-ME VCFs and the transmission table. Per cohort: the loci BED and the ranked candidates.
 
 #### CNV Coverage and Control Panel Workflows
 
@@ -832,9 +830,9 @@ The pipeline automatically detects existing files and skips unnecessary work. Al
 - **ExpansionHunter calls (sample)**: `${data}/samples/{S1}/{S2}/${barcode}/str/expansionhunter/${barcode}.${expansionhunter_catalog_name}.{vcf,json}` (both non-empty)
 - **ExpansionHunter files (family)**: `${data}/families/{S1}/{S2}/${FID}/str/expansionhunter/${FID}.${expansionhunter_catalog_name}.{vcf.gz,vcf.gz.tbi,genotypes.tsv}`, and `inputs.tsv` identical to the snapshot the run builds
 - **ExpansionHunter files (cohort)**: `${data}/cohorts/${cohort_name}/str/expansionhunter/${cohort_name}.${expansionhunter_catalog_name}.{vcf.gz,vcf.gz.tbi,genotypes.tsv,loci.tsv,flags.tsv}`
-- **MELT calls (sample)**: `${data}/samples/{S1}/{S2}/${barcode}/mei/melt/${barcode}.${melt_label}.{ALU,LINE1,SVA}.vcf` (all three non-empty)
-- **MELT files (family)**: `${data}/families/{S1}/{S2}/${FID}/mei/melt/${FID}.${melt_label}.{vcf.gz,vcf.gz.tbi,transmission.tsv}`
-- **MELT files (cohort)**: `${data}/cohorts/${cohort_name}/mei/melt/${cohort_name}.${melt_label}.{internal_af.bed,candidates.tsv.gz}`
+- **MEI calls (sample)**: `${data}/samples/{S1}/{S2}/${barcode}/mei/megane/${barcode}.${mei_label}.{mei.vcf.gz,absent.vcf.gz,breakpoint_pairs_pooled_all.txt.gz,overhang_to_MEI_list.txt.gz,absent.txt.gz}` (all non-empty)
+- **MEI files (family)**: `${data}/families/{S1}/{S2}/${FID}/mei/megane/${FID}.${mei_label}.{mei.vcf.gz,mei.vcf.gz.tbi,absent.vcf.gz,absent.vcf.gz.tbi,transmission.tsv}`
+- **MEI files (cohort)**: `${data}/cohorts/${cohort_name}/mei/megane/${cohort_name}.${mei_label}.{internal_af.bed,candidates.tsv.gz}`
 - **CNV coverage (sample)**: `${data}/samples/{S1}/{S2}/${barcode}/coverage/${barcode}.cov_b${cnv_cov_bin}q${cnv_cov_mapq}.{bw,json}` (both non-empty)
 - **CNV coverage fit (cohort)**: `${data}/cohorts/${cohort_name}/coverage/${cohort_name}.cov_b${cnv_cov_bin}q${cnv_cov_mapq}.panel_v${version}.fit.tsv`, `version` from the `panel.json` of `cnv_panel_dir`
 - **CNV panel (cohort)**: every file of `${data}/cohorts/${cohort_name}/cnv_panel/v${cnv_panel_version}/` (six bigWigs, `panel.json`, `controls.tsv`)
@@ -855,7 +853,7 @@ If these files exist with their indices (where applicable), the corresponding st
 Cohort-level files are the exception: each is merged again, from every family, whenever a family
 that feeds it is built or rebuilt in the run - the common-variant BCF when a family is annotated,
 the Wombat tables when a family's Wombat results are written, the WisecondorX, ancestry, ROH
-and ExpansionHunter cohort files when their family files are, and the MELT cohort files and the
+and ExpansionHunter cohort files when their family files are, and the MEI cohort files and the
 CNV coverage fit when a sample is called, and the sample QC cohort tables when a family's are. The
 CNV panel is the one exception: a version is built once and never rebuilt. Adding a family to the pedigree is
 enough to have it in every cohort file. A cohort merge skipped in that run - its step not
@@ -924,10 +922,15 @@ data/
 │                       ├── BC001.jmsa50_realigned.bam         # Reads realigned to the loci (IGV)
 │                       └── BC001.jmsa50_realigned.bam.bai
 │               └── mei/
-│                   └── melt/
-│                       ├── BC001.melt222.ALU.vcf              # Insertions, as MELT writes them
-│                       ├── BC001.melt222.LINE1.vcf
-│                       └── BC001.melt222.SVA.vcf
+│                   └── megane/
+│                       ├── BC001.megane111.mei.vcf.gz         # Insertions, MEGAnE's genotypes
+│                       ├── BC001.megane111.mei.vcf.gz.tbi
+│                       ├── BC001.megane111.absent.vcf.gz      # Reference elements the sample lacks
+│                       ├── BC001.megane111.absent.vcf.gz.tbi
+│                       ├── BC001.megane111.breakpoint_pairs_pooled_all.txt.gz  # Joint-calling inputs
+│                       ├── BC001.megane111.overhang_to_MEI_list.txt.gz
+│                       ├── BC001.megane111.absent.txt.gz
+│                       └── BC001.megane111.sva_rescue.tsv     # The SVA rescue's decisions
 │               └── coverage/
 │                   ├── BC001.cov_b250q1.bw                    # Normalised coverage, every 250 bp bin
 │                   └── BC001.cov_b250q1.json                  # Autosomal depth, chrX/chrY ratios
@@ -998,10 +1001,12 @@ data/
 │                       ├── FID001.jmsa50.vcf.gz.tbi
 │                       └── FID001.jmsa50.genotypes.tsv        # Locus x member, alleles classed
 │               └── mei/
-│                   └── melt/
-│                       ├── FID001.melt222.vcf.gz              # Members' insertions merged
-│                       ├── FID001.melt222.vcf.gz.tbi
-│                       └── FID001.melt222.transmission.tsv    # Children's insertions vs parents' calls
+│                   └── megane/
+│                       ├── FID001.megane111.mei.vcf.gz        # Members' insertions, joint-called
+│                       ├── FID001.megane111.mei.vcf.gz.tbi
+│                       ├── FID001.megane111.absent.vcf.gz     # Members' absent MEs, joint-called
+│                       ├── FID001.megane111.absent.vcf.gz.tbi
+│                       └── FID001.megane111.transmission.tsv  # Children's insertions vs parents
 ├── cohorts/                       # Cohort-specific directories (not sharded)
 │   └── COHORT_NAME/
 │       ├── COHORT_NAME.pedigree.tsv                 # Family structure (required)
@@ -1029,9 +1034,9 @@ data/
 │               ├── COHORT_NAME.jmsa50.loci.tsv                # Per-locus distribution and counts
 │               └── COHORT_NAME.jmsa50.flags.tsv               # Pathogenic, carrier, intermediate
 │       └── mei/
-│           └── melt/
-│               ├── COHORT_NAME.melt222.internal_af.bed        # Insertion loci, carrier frequency
-│               └── COHORT_NAME.melt222.candidates.tsv.gz      # Every PASS insertion, ranked
+│           └── megane/
+│               ├── COHORT_NAME.megane111.internal_af.bed      # Insertion loci, carrier frequency
+│               └── COHORT_NAME.megane111.candidates.tsv.gz    # Every PASS insertion, ranked
 │       └── coverage/
 │           └── COHORT_NAME.cov_b250q1.panel_v1.fit.tsv        # Each sample's fit to a CNV panel
 │       └── qc/
@@ -1220,15 +1225,17 @@ Paths use `${L}` as shorthand for `${expansionhunter_catalog_name}`.
   - `loci` - per locus: thresholds, the founders' median, 95th, 99th and 99.9th percentile and maximum, and the number of members per status, per severity, and not passing ExpansionHunter's filter
   - `flags` - the genotypes of severity high or medium, high first, with the founders' median, 99.9th percentile and maximum
 
-### MELT Outputs
+### MEI Outputs
 
-Paths use `${L}` as shorthand for `${melt_label}`.
+Paths use `${L}` as shorthand for `${mei_label}`.
 
-- **Sample calls**: `${data}/samples/{S1}/{S2}/${barcode}/mei/melt/${barcode}.${L}.{ALU,LINE1,SVA}.vcf`, MELT's VCFs unchanged, the sample named by its bare barcode. `ALT` is `<INS:ME:ALU>` (or LINE1, SVA); `ASSESS` (0-5) grades the breakpoint evidence, 5 being a target site duplication resolved by split reads; `INTERNAL` names the RefSeq gene and region MELT places the insertion in
-- **Family VCF**: `${data}/families/{S1}/{S2}/${FID}/mei/melt/${FID}.${L}.vcf.gz` (and `.tbi`)
-- **Family transmission table**: `${data}/families/{S1}/{S2}/${FID}/mei/melt/${FID}.${L}.transmission.tsv` - one row per PASS insertion of each child with a genotyped parent, by child, chromosome and position: `family_id child father mother mei_class chrom pos gene region child_gt child_assess child_sr child_lp child_rp`, then `{father,mother}_{pos,filter,gt,distance}` of each parent's nearest call of the class within 50 bp, any FILTER (`.` when none, or the parent is not genotyped), then `transmission`. `gene` and `region` are MELT's `INTERNAL`; `child_sr`, `child_lp`, `child_rp` its split reads and left and right discordant pairs. A family with no parent-child pair has a header only
-- **Cohort loci**: `${data}/cohorts/${cohort_name}/mei/melt/${cohort_name}.${L}.internal_af.bed` - `chrom start end mei_class internal_af n_carriers n_total`, per class, from PASS sites only
-- **Cohort candidates**: `${data}/cohorts/${cohort_name}/mei/melt/${cohort_name}.${L}.candidates.tsv.gz` - every PASS insertion of every sample, highest score first: `sample chrom pos end mei_class gene ndd impact gnomad_af internal_af melt_filter assess gt composite_score`. `gene` is the gencode gene overlapping the insertion, else MELT's; `gnomad_af` is gnomAD-SV's highest `GRPMAX_AF` (else `AF`) for the class within 50 bp
+- **Sample insertions**: `${data}/samples/{S1}/{S2}/${barcode}/mei/megane/${barcode}.${L}.mei.vcf.gz` (and `.tbi`), MEGAnE's VCF sorted, the sample named by its bare barcode. `ALT` is `<INS:ME>`; `INFO/SVTYPE` the class (`SINE/Alu`, `LINE/L1`, `Retroposon/SVA`, and Dfam's DNA and LTR classes); `MEI` the best-matching subfamily, with the length matched and the strands; `CN_conf` the confidence of the genotype (`H`, `L`); `RESCUE` the SVA rescue rule that added or changed the record (R1 to R5). FORMAT `CN` is the copy number: 1 heterozygous, 2 homozygous. FILTERs other than PASS are MEGAnE's (LC low confidence, and the rest in the header)
+- **Sample absent MEs**: `${data}/samples/{S1}/{S2}/${barcode}/mei/megane/${barcode}.${L}.absent.vcf.gz` (and `.tbi`), the reference mobile elements the sample lacks, on one or both copies
+- **Joint-calling inputs**: `${barcode}.${L}.{breakpoint_pairs_pooled_all,overhang_to_MEI_list,absent}.txt.gz` beside them, about 60 MB a sample, the evidence family joint calling genotypes every member from; and `${barcode}.${L}.sva_rescue.tsv`, every SVA candidate the rescue considered and its decision
+- **Family VCFs**: `${data}/families/{S1}/{S2}/${FID}/mei/megane/${FID}.${L}.{mei,absent}.vcf.gz` (and `.tbi`), MEGAnE's joint calls: one record per site, every member genotyped (`GT` `0/0`, `0/1`, `1/1`, or partly missing), FILTER `M` added for sites with too many missing genotypes. Joint calling drops `RESCUE`, which the members' own VCFs keep
+- **Family transmission table**: `${data}/families/{S1}/{S2}/${FID}/mei/megane/${FID}.${L}.transmission.tsv` - one row per PASS Alu, L1 or SVA insertion of each child with a genotyped parent, by child, chromosome and position: `family_id child father mother mei_class chrom pos subfamily child_filter child_cn child_cn_conf child_rescue child_joint_gt father_joint_gt mother_joint_gt`, then `{father,mother}_call_{class,filter,distance}` of each parent's nearest own call within 100 bp, of any class and FILTER (`.` when none, or the parent is not genotyped), then `masked` and `transmission`. A family with no parent-child pair has a header only
+- **Cohort loci**: `${data}/cohorts/${cohort_name}/mei/megane/${cohort_name}.${L}.internal_af.bed` - `chrom start end mei_class internal_af n_carriers n_total`, per class, from PASS Alu, L1 and SVA sites only
+- **Cohort candidates**: `${data}/cohorts/${cohort_name}/mei/megane/${cohort_name}.${L}.candidates.tsv.gz` - every PASS Alu, L1 and SVA insertion of every sample, highest score first: `sample chrom pos mei_class subfamily gene ndd impact gnomad_af internal_af filter cn_conf rescue gt composite_score`. `gene` is the gencode gene overlapping the insertion; `gnomad_af` is gnomAD-SV's highest `GRPMAX_AF` (else `AF`) for the class within 50 bp; `gt` is the copy number as a genotype
 
 ### CNV Coverage Outputs
 
@@ -1379,7 +1386,7 @@ The pipeline validates dependencies and will stop with clear error messages:
 ERROR: DeepVariant sample step is required for 3 individuals but not included in steps parameter
 
 Please add the required steps to your parameters or ensure all required files exist.
-Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, melt, cnv_coverage, cnv_panel, sampleqc, genomeqc, upd, denovo
+Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, mei, cnv_coverage, cnv_panel, sampleqc, genomeqc, upd, denovo
 ```
 
 ### Custom Configuration
@@ -1417,7 +1424,7 @@ The pipeline uses the following containers by default:
 - **DeepVariant**: `google/deepvariant:1.10.0-beta` for `MAKE_EXAMPLES`, `google/deepvariant:1.9.0` for `CALL_VARIANTS` and `POSTPROCESS_VARIANTS`
 - **GLnexus**: `cgrlab/glnexus:v1.4.1`
 - **VEP**: `fcliquet/ensembl-vep:release_115.0-samtools` (Ensembl's release 115 image plus samtools 1.24, which LOFTEE's `ANC_ALLELE` check needs; see `containers/vep/Dockerfile`)
-- **MELT**: `fcliquet/melt-deps:1.0.0` (OpenJDK 11, samtools, bowtie2, bcftools; MELT itself is staged from `melt_dir`, see `containers/melt/Dockerfile`)
+- **MEI**: `fcliquet/megane:1.1.1-1` (the [MEGAnE fork](https://github.com/fcliquet/MEGAnE), with samtools, bcftools, bedtools and python 3.7; its Dockerfile is in the fork)
 - **Sample QC**: `fcliquet/sampleqc:1.0.0` (somalier 0.3.5, bcftools 1.24, python3; see `containers/sampleqc/Dockerfile`)
 - **Genome QC**: `fcliquet/genomeqc:1.0.0` (samtools, bcftools and htslib 1.24, python3; see `containers/genomeqc/Dockerfile`)
 - **UPD**: `fcliquet/sampleqc:1.0.0`, for its bcftools 1.24 and python3

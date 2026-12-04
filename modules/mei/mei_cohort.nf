@@ -1,17 +1,17 @@
 #!/usr/bin/env nextflow
 
 /*
- * MELT: cohort module
+ * MEI: cohort module
  * The cohort frequency of every insertion locus, and every PASS insertion ranked
  */
 
 nextflow.enable.dsl=2
 
-process MELT_COHORT {
+process MEI_COHORT {
   /*
   Score every sample's PASS insertions against the cohort and gnomAD-SV
 
-  The gnomAD-SV mobile element sites are read with bcftools, then melt_cohort_score
+  The gnomAD-SV mobile element sites are read with bcftools, then mei_cohort_score
   chains every sample's PASS sites into cohort loci with their carrier frequency, and
   ranks every PASS insertion by its composite score; see the script's docstring. Both
   depend on the whole cohort, so the table is rebuilt whenever a sample is (re)called.
@@ -21,7 +21,7 @@ process MELT_COHORT {
   cohort_name : val
     Name of the cohort
   vcfs : path
-    Every sample's ALU, LINE1 and SVA MELT VCFs
+    Every sample's MEGAnE insertion VCF
   gnomad_sv : path
     gnomAD-SV sites VCF
   ndd_genes : path
@@ -30,8 +30,10 @@ process MELT_COHORT {
     '|'-separated columns of that table which mark a gene as NDD
   genes_bed : path
     Gencode gene BED (chrom start end symbol)
+  exons_bed : path
+    Gencode exon BED (chrom start end symbol)
   label : val
-    melt_label, identifying the calls in input and output file names
+    mei_label, identifying the calls in input and output file names
   cohort_score : path
     The scoring script, staged in so it is reachable inside the container
 
@@ -42,15 +44,15 @@ process MELT_COHORT {
 
   tag "${cohort_name}"
 
-  publishDir "${params.data}/cohorts/${cohort_name}/mei/melt",
+  publishDir "${params.data}/cohorts/${cohort_name}/mei/megane",
     mode: 'copy',
     pattern: "${cohort_name}.${label}{.internal_af.bed,.candidates.tsv.gz}"
 
-  label 'melt_cohort'
+  label 'mei_cohort'
 
   input:
   // In their own directory, so that a sample named after the cohort cannot collide with an output
-  tuple val(cohort_name), path(vcfs, stageAs: 'input_vcfs/*'), path(gnomad_sv), path(ndd_genes), val(ndd_columns), path(genes_bed), val(label), path(cohort_score)
+  tuple val(cohort_name), path(vcfs, stageAs: 'input_vcfs/*'), path(gnomad_sv), path(ndd_genes), val(ndd_columns), path(genes_bed), path(exons_bed), val(label), path(cohort_score)
 
   output:
   tuple val(cohort_name), path("${prefix}.internal_af.bed"), path("${prefix}.candidates.tsv.gz"), emit: tables
@@ -74,6 +76,7 @@ process MELT_COHORT {
       --cohort ${cohort_name} \\
       --label ${label} \\
       --genes ${genes_bed} \\
+      --exons ${exons_bed} \\
       --ndd ${ndd_genes} \\
       --ndd-columns '${ndd_columns}' \\
       --gnomad gnomad_mei.tsv

@@ -4,7 +4,7 @@ Status: **plan agreed; increment 1 implemented on branch `svengers-step`**, not 
 real data (the SVengers image tag does not exist yet). The five open questions were decided by
 the user on 2026-12-02 (section 9). Written 2026-12-02 against ghfc-ngs `main`
 (`9ee1afa`) and SVengers `dev/3.0` (`25811d0`, store schema 0.8, PoN schema 0.3, Cython
-scan merged). Modelled on the `wisecondorx` step, with the newer conventions of `melt`,
+scan merged). Modelled on the `wisecondorx` step, with the newer conventions of `mei`,
 `cnv_coverage` and `upd` (a label in every file name, required-parameter checks, a
 `no_cram` bucket).
 
@@ -93,14 +93,14 @@ flowchart LR
     DV --> CALL
 ```
 
-- **Per sample, independent of the pedigree** (like `cnv_coverage`, `melt`'s call, and
+- **Per sample, independent of the pedigree** (like `cnv_coverage`, `mei`'s call, and
   `wisecondorx`'s `NPZ_CONVERT`/`PREDICT`). Nothing family- or cohort-level in the first
   increment, so no `StaleFamily` changes.
-- **Consumes** `all_available_crams` (existing and newly aligned, as `melt` and
+- **Consumes** `all_available_crams` (existing and newly aligned, as `mei` and
   `cnv_coverage` do), the MAPQ 40 bedgraph (on disk, or `ALIGNMENT.out.bedgraphs` in the
   same run), the VAF bedgraph (on disk, or `DEEPVARIANT_SAMPLE.out.vaf_bedgraph` in the
   same run), and the all-MAPQ bedgraph (on disk, or made by the step).
-- **Samples without a CRAM** go to a `no_cram` bucket and are skipped, as in `melt`: the
+- **Samples without a CRAM** go to a `no_cram` bucket and are skipped, as in `mei`: the
   store needs the CRAM scan. (SVengers can call from the tracks alone, but without junction
   evidence; not worth a second mode.)
 - **Samples whose VAF bedgraph is missing and not made in this run** go to a `no_vaf`
@@ -179,7 +179,7 @@ samples/{S1}/{S2}/<ID>/svs/svengers/<ID>.<svengers_label>.call.log
 ```
 
 - `svs/svengers/` mirrors `svs/wisecondorx/`.
-- `svengers_label` goes in every file name, as `melt_label`, `upd_label` and
+- `svengers_label` goes in every file name, as `mei_label`, `upd_label` and
   `denovo_label` do: it is the only record of how a sample was called (image version, store
   schema, PoN, config). A new label calls every sample again. Example: `sv3dev_s08p03`.
 - The process renames SVengers' outputs (`<ID>.svengers.vcf.gz`, `<ID>.evidence.zarr`)
@@ -202,7 +202,7 @@ svengers_pon = ""          // panel of normals (.zarr), built from founders proc
 svengers_resources = ""    // prebuilt GC/N cache directory (read-only in tasks)
 ```
 
-Startup checks, as for `melt` (`lib/Svengers.groovy`, `Svengers.check`): the four set, the
+Startup checks, as for `mei` (`lib/Svengers.groovy`, `Svengers.check`): the four set, the
 label matching `[A-Za-z0-9_.-]+`, `bin == 1000`, `vaf_bedgraph` true, no `glnexus_bed`, the
 config and the reference with its `.fai` present, a `zarr.json` in the panel, and a 1 kb
 `reftracks_*_1000_*.npz` in the cache directory. The config's own `[reference] fasta` is not
@@ -329,7 +329,7 @@ directory.
 
 ### Increment 3 (after M6/M7, i.e. SVengers 3.0.0): family and cohort stages
 
-Pedigree and cohort stages, laid out like `wisecondorx`/`melt`
+Pedigree and cohort stages, laid out like `wisecondorx`/`mei`
 (`families/.../svs/svengers/`, `cohorts/<name>/svs/svengers/`), with `StaleFamily`
 coverage: `merge` → `genotype` (per sample) → `cohort-filter` (with the pedigree) →
 `ped-annotate` → `bnd` → `report`, plus the family export genetics-viz reads. A
