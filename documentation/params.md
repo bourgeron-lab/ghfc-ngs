@@ -122,11 +122,11 @@ program can see is in this table. A key that is not here is not read by anything
 | `max_cpus` | always, at config-parse time | [Containers and resources](#containers-and-resources) |
 | `max_memory` | always, at config-parse time | [Containers and resources](#containers-and-resources) |
 | `max_time` | always, at config-parse time | [Containers and resources](#containers-and-resources) |
-| `melt_dir` | `melt` — **required** | [MELT](#melt) |
-| `melt_gnomad_sv` | `melt` — **required** | [MELT](#melt) |
-| `melt_label` 📄 | `melt` — **required** | [MELT](#melt) |
-| `melt_ndd_columns` | `melt` | [MELT](#melt) |
-| `melt_ndd_genes` | `melt` — **required** | [MELT](#melt) |
+| `mei_gnomad_sv` | `mei` — **required** | [Mobile element insertions](#mobile-element-insertions) |
+| `mei_kmer` | `mei` — **required** | [Mobile element insertions](#mobile-element-insertions) |
+| `mei_label` 📄 | `mei` — **required** | [Mobile element insertions](#mobile-element-insertions) |
+| `mei_ndd_columns` | `mei` | [Mobile element insertions](#mobile-element-insertions) |
+| `mei_ndd_genes` | `mei` — **required** | [Mobile element insertions](#mobile-element-insertions) |
 | `minibwa` | `alignment`, with `aligner: minibwa` | [Alignment tools and coverage](#alignment-tools-and-coverage) |
 | `minibwa_index` | `alignment`, with `aligner: minibwa` | [Alignment tools and coverage](#alignment-tools-and-coverage) |
 | `old_cram_37` | `alignment`, realignment only | [Reference genomes](#reference-genomes) |
@@ -251,7 +251,7 @@ the command line. Every entry must be one of these twenty:
 | `ancestry` | Ancestry components, admixture and polygenic scores, per family and per cohort |
 | `roh` | Runs of homozygosity and inbreeding (F_ROH) per individual, genes in ROH, per family and per cohort |
 | `expansionhunter` | Short tandem repeat genotypes per sample, merged and classed per family, merged and summarised per cohort |
-| `melt` | Mobile element insertions (ALU, LINE1, SVA) per sample, merged per family, with their cohort frequency and a ranking of every insertion per cohort |
+| `mei` | Mobile element insertions (Alu, L1, SVA) per sample with MEGAnE, joint-called per family with a transmission table, with their cohort frequency and a ranking of every insertion per cohort |
 | `cnv_coverage` | Normalised coverage per sample on a fixed bin grid, as a bigWig for genetics-viz, and with `cnv_panel_dir` the cohort's fit against a control panel |
 | `cnv_panel` | A versioned control panel, per-bin median and MAD of the controls' normalised coverage, built once from a dedicated controls cohort |
 | `svengers` | SVengers' evidence store and raw CNV/SV calls per sample, from the CRAM, the 1 kb depth bedgraphs and the VAF bedgraph, plus each sample's every-MAPQ depth bedgraph |
@@ -283,7 +283,7 @@ missing prerequisite is only an error when something in *this* run would consume
   under the current `ancestry_panel_name`.
 - `expansionhunter` demands nothing. Like `wisecondorx`, it reads the CRAMs, and a sample with
   no CRAM is left out of its family's files, with a warning, rather than sent to alignment.
-- `melt` demands nothing either, for the same reason.
+- `mei` demands nothing either, for the same reason.
 - `cnv_coverage` demands nothing either, for the same reason. `cnv_panel` demands
   `cnv_coverage` when the panel is still to be built and a sample with a CRAM has no coverage
   file yet: a panel is only ever built from every sample of the cohort.
@@ -329,9 +329,11 @@ holds for `steps: ["ancestry", "roh"]`, since `roh` reads only what `ancestry` w
 | `ERROR: the 'expansionhunter' step requires ...` | `expansionhunter` listed without `expansionhunter_catalog`, `expansionhunter_catalog_name` or `ref` |
 | `ERROR: the 'expansionhunter' step cannot find ...` | the catalog, the thresholds table or the reference's `.fai` does not exist |
 | `ERROR: expansionhunter_catalog_name '...' may only hold ...` | a label with a character that cannot go in a file name |
-| `ERROR: the 'melt' step requires ...` | `melt` listed without `melt_dir`, `melt_label`, `melt_gnomad_sv`, `melt_ndd_genes`, `ref`, or the gencode settings `annotation_annotation_path` and `annotation_gencode` |
-| `ERROR: the 'melt' step cannot find ...` | a file of the MELT distribution, gnomAD-SV, the NDD table, the gencode gene BED or the reference's `.fai` does not exist |
-| `ERROR: melt_label '...' may only hold ...` | as for `expansionhunter_catalog_name` |
+| `ERROR: the 'mei' step requires ...` | `mei` listed without `mei_kmer`, `mei_label`, `mei_gnomad_sv`, `mei_ndd_genes`, `mei_ndd_columns`, `ref`, or the gencode settings `annotation_annotation_path` and `annotation_gencode` |
+| `ERROR: the 'mei' step cannot find ...` | the k-mer set or its `.mi`, gnomAD-SV, the NDD table, the gencode gene or exon BED, or the reference's `.fai` does not exist |
+| `ERROR: mei_label '...' may only hold ...` | as for `expansionhunter_catalog_name` |
+| `ERROR: mei_kmer '...' is not a MEGAnE k-mer set (.mk)` | `mei_kmer` does not end in `.mk` |
+| `ERROR: the 'melt' step was replaced by the 'mei' step ...` | `melt` listed: MELT is no longer run; see [Mobile element insertions](#mobile-element-insertions) |
 | `ERROR: cnv_cov_bin '...' must be ...`, and the same for `cnv_cov_mapq`, `cnv_cov_round` | `cnv_coverage` or `cnv_panel` listed with a bin, MAPQ or rounding that is not a number of the right kind |
 | `ERROR: the reference ... or its .fai does not exist` | `cnv_coverage` or `cnv_panel` listed, and `ref` or its `.fai` is missing |
 | `ERROR: the 'svengers' step requires ...` | `svengers` listed without `svengers_label`, `svengers_config`, `svengers_pon`, `svengers_resources` or `ref` |
@@ -422,7 +424,7 @@ what to do with a conflict:
 
 | Value | What the run does |
 |---|---|
-| `hold` (default) | Schedules none of the family's family-level steps: joint call, annotation, Wombat, ancestry and ROH family tables, WisecondorX family merge, ExpansionHunter and MELT family files, sample QC, genome QC, UPD and de novo tables, and its `{FID}.pedigree.tsv`. They are left as they are, and those on disk are read by the cohort merges as they are. Its samples' own steps still run, the extractor too. |
+| `hold` (default) | Schedules none of the family's family-level steps: joint call, annotation, Wombat, ancestry and ROH family tables, WisecondorX family merge, ExpansionHunter and MEI family files, sample QC, genome QC, UPD and de novo tables, and its `{FID}.pedigree.tsv`. They are left as they are, and those on disk are read by the cohort merges as they are. Its samples' own steps still run, the extractor too. |
 | `fail` | Stops before any work, listing the conflicts. |
 | `overwrite` | Writes the family's pedigree file and redoes its family-level steps from this cohort's rows, as before this check existed — for the other cohort to redo again on its next run. |
 
@@ -747,22 +749,30 @@ These three are the only keys in the whole file with a **hard requirement check*
 - **REViewer pileups.** A genotype is flagged when its `severity` is `high` or `medium`: the rows of the cohort's `flags.tsv`. Each flagged locus gets `<ID>.<label>.<LocusId>.svg` in the sample's `str/expansionhunter/reviewer/`, beside `<ID>.<label>.metrics.tsv` (REViewer's allele depths) and `<ID>.<label>.phasing.tsv`. The metrics table is written even when nothing is flagged, and is what marks a sample done: a sample is drawn again when it is called or its family table rebuilt, so after a thresholds change the rebuilt tables redraw their members. SVGs of loci no longer flagged are left in place. Calls made before the step are drawn from the realigned reads beside them, which must be sorted and indexed; one without them is reported and skipped.
 - **Calls made before the step.** `scripts/expansionhunter/eh_label_existing` gives unlabelled calls (`<ID>.vcf`, `<ID>.json`, `<ID>_realigned.bam`) the label, after checking that each VCF holds exactly the catalog's variants. Without `--apply` it only reports.
 
-### MELT
+### Mobile element insertions
+
+The `mei` step calls mobile element insertions with [MEGAnE](https://github.com/fcliquet/MEGAnE), the fork that calls SVAs (v1.1.1, image `fcliquet/megane:1.1.1-1`). It replaced the `melt` step: listing `melt` stops the run.
 
 | Key | Type | Default | Effect |
 |---|---|---|---|
-| `melt_dir` | directory | `""` | The MELT v2.2.2 distribution: `MELT.jar`, `me_refs/Hg38/{ALU,LINE1,SVA}_MELT.zip`, `add_bed_files/Hg38/Hg38.genes.bed`. **Required** by `melt`. |
-| `melt_label` 📄 | string | `""` | Label for the calls in every output file name. **Required** by `melt`. Letters, digits, `.`, `_` and `-` only. |
-| `melt_gnomad_sv` | file | `""` | gnomAD-SV sites VCF, for the population frequency of each insertion (`GRPMAX_AF`, else `AF`, within 50 bp). **Required** by `melt`. |
-| `melt_ndd_genes` | file | `""` | NDD gene table: a TSV with a `Symbol` column and columns marking genes `True`. **Required** by `melt`. |
-| `melt_ndd_columns` | string | `"High Confidence NDD genes v3"` | The columns of `melt_ndd_genes` that mark a gene NDD, `\|`-separated; a gene marked in any of them is. |
+| `mei_kmer` | file | `""` | The reference's MEGAnE k-mer set (`.mk`), with its index (`.mi`) beside it. **Required** by `mei`. |
+| `mei_label` 📄 | string | `""` | Label for the calls in every output file name. **Required** by `mei`. Letters, digits, `.`, `_` and `-` only. |
+| `mei_gnomad_sv` | file | `""` | gnomAD-SV sites VCF, for the population frequency of each insertion (`GRPMAX_AF`, else `AF`, within 50 bp). **Required** by `mei`. |
+| `mei_ndd_genes` | file | `""` | NDD gene table: a TSV with a `Symbol` column and columns marking genes `True`. **Required** by `mei`. |
+| `mei_ndd_columns` | string | `"High Confidence NDD genes v3"` | The columns of `mei_ndd_genes` that mark a gene NDD, `\|`-separated; a gene marked in any of them is. |
 
-- **MELT is not in any image.** Its licence (University of Maryland, academic use) is non-transferable, so it cannot be redistributed; the image `fcliquet/melt-deps` holds what it runs with, and each task stages `melt_dir`. The cohort's copy is `/pasteur/helix/projects/ghfc_wgs/tools/MELTv2.2.2`.
-- **The label is the cache**, as for ExpansionHunter. Give a new label to a new MELT version or a new set of mobile elements. The cohort's first calls, made with MELT 2.2.2 Single on ALU, LINE1 and SVA, go with `melt222`.
-- **Reference.** Each sample is called against `ref`, which must be the reference its CRAM was aligned to. A CRAM whose contigs are not all in `ref` (aligned to `1` rather than `chr1`, say) fails at once and is not retried.
-- **Genes.** The cohort scoring places insertions in genes with `<annotation_annotation_path>/gencode/<annotation_gencode>.symbol.genes.bed.gz`, the BED the `roh` step uses, so `melt` needs those two keys set too.
-- **Scoring.** The cohort's candidates table ranks every PASS insertion by `2(1 - gnomAD AF) + 2(1 - cohort AF) + impact (1 exonic, 0.5 genic) + 2 NDD + 0.5 ASSESS/5`, the weights of the cohort's first MEI analysis. None of these settings is in a file name: the cohort files are rebuilt whenever a sample is called, or after you delete them.
-- **Calls made before the step.** `scripts/melt/melt_import_existing` copies the calls of the first analysis (`<ID>/meis/{ALU,LINE1,SVA}.final_comp.vcf`) to `mei/melt/<ID>.<label>.<CLASS>.vcf`, after checking each one. Without `--apply` it only reports.
+- **The k-mer set** is built once per reference, from the reference itself (which needs its `.fai`), with the image's `build_kmerset` (about 15 minutes):
+  ```bash
+  apptainer exec docker://fcliquet/megane:1.1.1-1 build_kmerset -fa GRCh38.fasta -prefix GRCh38 -outdir megane_kmer
+  ```
+  It writes `GRCh38.mk` and `GRCh38.mi`; give `mei_kmer` the `.mk`. MEGAnE's BLAST database and RepeatMasker annotation are those of the 1000 Genomes GRCh38 reference, built into the image; their main chromosomes are those of any GRCh38.
+- **The label is the cache**, as for ExpansionHunter. Give a new label to a new MEGAnE version or new settings: nothing on disk records which version made a call.
+- **Reference.** Each sample is called against `ref`, which must be the reference its CRAM was aligned to. A CRAM whose contigs are not all in `ref` (aligned to `1` rather than `chr1`, say) fails at once and is not retried. CRAM 3.1 is read as it is.
+- **Resources.** A 30-40x genome takes 1 to 4 hours on 4 CPUs and up to 8 GB of memory; it asks for 12 GB, with 12 GB more on each of two retries after running out of memory. Each sample publishes, beside its two VCFs, about 60 MB of the intermediate files the family joint calling reads.
+- **Family joint calling.** MEGAnE's `joint_calling_hs` merges the members' insertions and genotypes every member at every site from those files, without reading the CRAMs again: a member is `0/0` at a site it was looked at and lacks, rather than simply missing. The transmission table checks each child's PASS Alu, L1 and SVA insertions against the parents' joint genotypes and their own calls of any class within 100 bp (an SVA is often called Alu or L1 in a parent), and flags those in centromeres and the acrocentric short arms (`modules/mei/resources/GRCh38.mei_mask.bed`, the UCSC acen, gvar and stalk bands with 50 kb on each side), where calls found in a child alone are artefacts.
+- **Genes.** The cohort scoring places insertions in genes and exons with `<annotation_annotation_path>/gencode/<annotation_gencode>.symbol.{genes,exons}.bed.gz`, the BEDs the `roh` and `wisecondorx` steps use, so `mei` needs those two keys set too.
+- **Scoring.** The cohort's candidates table ranks every PASS Alu, L1 and SVA insertion by `2(1 - gnomAD AF) + 2(1 - cohort AF) + impact (1 exonic, 0.5 genic) + 2 NDD + 0.5 (high-confidence genotype)`, the weights of the cohort's first MEI analysis, with MEGAnE's `CN_conf` in place of MELT's ASSESS. None of these settings is in a file name: the cohort files are rebuilt whenever a sample is called, or after you delete them.
+- **MELT's calls** stay where they are (`mei/melt/`), untouched; the `mei` step writes under `mei/megane/`.
 
 ### CNV coverage and control panel
 
@@ -799,7 +809,7 @@ What runs, for each sample with a CRAM and no complete call under the label (`wo
 - **B-allele fraction** from `sequences/<ID>.vaf.bedgraph.gz`, the VAF bedgraph `deepvariant_sample` writes from the DeepVariant VCF with vcf2bedgraph: PASS sites with QUAL ≥ 30 and DP ≥ 10, SNVs, indels and multiallelic sites alike. A sample without one, and none made in this run, is not called (a warning lists them): without BAF the store would have to be redone.
 - **`svengers call`** on SVengers' fast path: the CRAM is scanned for junction evidence only, depth comes from the tracks, the panel normalises it. Outputs in `samples/{S1}/{S2}/<ID>/svs/svengers/`: `<ID>.<svengers_label>.evidence.zarr/` (the evidence store), `<ID>.<svengers_label>.svengers.vcf.gz` and `.tbi` (the raw calls), `<ID>.<svengers_label>.call.log`.
 - **Done** means the VCF and its index are non-empty and the store's root attribute `complete` is true, which SVengers sets only once `call` has finished.
-- **Samples without a CRAM** are left out, with a warning, as for `melt`. Whole-genome cohorts only: `bin` other than `1000`, `vaf_bedgraph: false` or `glnexus_bed` set stop the run.
+- **Samples without a CRAM** are left out, with a warning, as for `mei`. Whole-genome cohorts only: `bin` other than `1000`, `vaf_bedgraph: false` or `glnexus_bed` set stop the run.
 - **Failures.** A task killed for memory or time is retried with 24 GB more (12, 36, 60 GB); any other failure is left as it is, so one genome does not stop a backfill, and the next run plans the sample again.
 
 Per sample only for now: filtering, the family and cohort stages and the export genetics-viz reads come with SVengers 3.0, see `documentation/svengers_step_plan.md`.
@@ -1336,8 +1346,8 @@ ancestry_panel_name: "apgs_b1.0.0_dp10gq20"
 
 **`expansionhunter_catalog_name`** works the same way for the ExpansionHunter calls. Pointing
 `expansionhunter_catalog` at another catalog without a new label reuses every existing call,
-made with the old catalog, and mixes in new ones made with the new catalog. **`melt_label`**
-does the same for the MELT calls. **`cnv_cov_bin`** and **`cnv_cov_mapq`** make the tag
+made with the old catalog, and mixes in new ones made with the new catalog. **`mei_label`**
+does the same for the MEI calls. **`cnv_cov_bin`** and **`cnv_cov_mapq`** make the tag
 `cov_b<bin>q<mapq>` of every CNV coverage file, and **`cnv_panel_version`** the directory of a
 panel, which is built once and never rebuilt under the same version. **`sampleqc_label`** does
 the same for the somalier extracts, **`genomeqc_label`** for the genome QC sample tables,

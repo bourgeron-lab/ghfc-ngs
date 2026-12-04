@@ -73,10 +73,10 @@ params() {
 
 valid_scenario=(
     'cohort_name: "STUB"'
-    'steps: ["alignment", "deepvariant_sample", "deepvariant_family", "annotation", "wombat", "wombat_cohort", "snvs_cohort", "wisecondorx", "extractor", "ancestry", "roh", "expansionhunter", "melt", "cnv_coverage", "cnv_panel", "svengers", "sampleqc", "genomeqc", "upd", "denovo", "freq"]'
+    'steps: ["alignment", "deepvariant_sample", "deepvariant_family", "annotation", "wombat", "wombat_cohort", "snvs_cohort", "wisecondorx", "extractor", "ancestry", "roh", "expansionhunter", "mei", "cnv_coverage", "cnv_panel", "svengers", "sampleqc", "genomeqc", "upd", "denovo", "freq"]'
     "ancestry_reference: \"${fixture}/refs/bundle\""
     'expansionhunter_catalog_name: "eh_stub"'
-    'melt_label: "melt_stub"'
+    'mei_label: "mei_stub"'
     'cnv_panel_version: "stub1"'
     'svengers_label: "svengers_stub"'
     'sampleqc_label: "sqc_stub"'
@@ -116,7 +116,8 @@ expect_refusal roh_without_tier "needs the reference bundle's roh/ tier" "${v[0]
     "ancestry_reference: \"${fixture}/refs\"" "${v[3]}"
 expect_refusal eh_bad_catalog_name "may only hold letters" "${v[0]}" 'steps: ["expansionhunter"]' "${v[2]}" \
     'expansionhunter_catalog_name: "eh/stub"'
-expect_refusal melt_bad_label "melt_label 'melt/stub' may only hold" "${v[0]}" 'steps: ["melt"]' 'melt_label: "melt/stub"'
+expect_refusal mei_bad_label "mei_label 'mei/stub' may only hold" "${v[0]}" 'steps: ["mei"]' 'mei_label: "mei/stub"'
+expect_refusal melt_step "the 'melt' step was replaced by the 'mei' step" "${v[0]}" 'steps: ["melt"]'
 expect_refusal cnv_no_version "requires cnv_panel_version to be set" "${v[0]}" 'steps: ["cnv_panel"]'
 expect_refusal cnv_v_version "is written without its v" "${v[0]}" 'steps: ["cnv_panel"]' 'cnv_panel_version: "v1"'
 expect_refusal cnv_bad_panel_dir "panel.json does not exist" "${v[0]}" 'steps: ["cnv_coverage"]' \
@@ -294,7 +295,7 @@ for merge in 'SNVS_COHORT:SNVS_COHORT_MERGE (STUB)' \
              'ANCESTRY:ANCESTRY_COHORT_MERGE (STUB-pcs)' \
              'ROH:ROH_COHORT_MERGE (STUB)' \
              'EXPANSIONHUNTER:EXPANSIONHUNTER_COHORT (STUB)' \
-             'MELT:MELT_COHORT (STUB)' \
+             'MEI:MEI_COHORT (STUB)' \
              'CNV_COVERAGE:CNV_COVERAGE_FIT (STUB)' \
              'SAMPLEQC:SAMPLEQC_COHORT (STUB)' \
              'SAMPLEQC:SAMPLEQC_FAMILY (FAM03)' \

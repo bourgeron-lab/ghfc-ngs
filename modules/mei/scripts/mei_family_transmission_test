@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2034  # variables set here are read by the checks, which are eval'd strings
+
+# Self-contained check of mei_family_transmission.
+#
+# A family of a trio plus a half-sib whose mother has no MEGAnE calls, and a singleton, with
+# synthetic per-sample and joint-called MEGAnE VCFs in the layout MEI_CALL and MEI_FAMILY
+# write. Asserts every transmission label; that a parent has the insertion from either its
+# joint genotype or its own call of any class and FILTER; that the window is inclusive (100
+# bp joins, 101 does not); that a joint record of another class is not matched; that the
+# nearest joint record wins and a PASS one on a tie; the mask; the columns taken from the
+# child's record; that the child's non-PASS and non-Alu/L1/SVA calls and the parents
+# themselves get no row; the row order; that a family with no child writes a header only;
+# and that a stranger's VCF, a VCF naming another sample and a joint VCF of other samples
+# are refused. Needs only python3.
+#
+#   modules/mei/scripts/mei_family_transmission_test
+
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+script="${here}/mei_family_transmission"
+work=$(mktemp -d)
+trap 'rm -rf "${work}"' EXIT
+cd "${work}"
+mkdir vcfs
+
+L=t1
+
+printf 'FID\tbarcode\tfather\tmother\tsex\tphenotype\n' > ped.tsv
+printf 'FAM1\tKID\tDAD\tMUM\t1\t2\nFAM1\tHALF\tDAD\tNOMUM\t2\t1\n' >> ped.tsv
+printf 'FAM1\tDAD\t0\t0\t1\t1\nFAM1\tMUM\t0\t0\t2\t1\nFAM1\tNOMUM\t0\t0\t2\t1\n' >> ped.tsv
+printf 'FAM2\tSOLO\t-9\t-9\t2\t2\n' >> ped.tsv
+
+printf 'chr1\t121650000\t143250000\n' > mask.bed
+
+# vcf <sample> then one "chrom pos filter svtype cn cn_conf rescue" per record (rescue - for none)
+vcf() {
+    local sample=$1; shift
+    {
+        printf '##fileformat=VCFv4.1\n##source=MEI search version "v1.1.1 2026/12/04"\n'
+        printf '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t%s\n' "${sample}"
+        while [ $# -gt 0 ]; do
+            read -r chrom pos filter svtype cn conf rescue <<< "$1"; shift
+            local extra=""
+            [ "${rescue}" = "-" ] || extra=";RESCUE=${rescue}"
+            printf '%s\t%s\t1\tA\t<INS:ME>\t.\t%s\tSVTYPE=%s;MEPRED=PASS;HOMLEN=5;MEI_rpos=%s;MEI=SVA_E,700/700,+/+;CN_conf=%s%s\tCN\t%s\n' \
+                "${chrom}" "${pos}" "${filter}" "${svtype}" "${pos}" "${conf}" "${extra}" "${cn}"
+        done
+    } | gzip > "vcfs/${sample}.${L}.mei.vcf.gz"
+}
+
+# joint <file> <samples, comma-separated> then one "chrom pos filter svtype gt..." per record
+joint() {
+    local file=$1 samples=$2; shift 2
+    {
+        printf '##fileformat=VCFv4.1\n##source=MEI merge version "v1.1.1 2026/12/04"\n'
+        printf '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t%s\n' "${samples//,/	}"
+        while [ $# -gt 0 ]; do
+            read -r chrom pos filter svtype gts <<< "$1"; shift
+            printf '%s\t%s\tfam_ins\tA\t<INS:ME>\t.\t%s\tSVTYPE=%s;MEI=x;MEPRED=PASS;AC=1\tGT\t%s\n' \
+                "${chrom}" "${pos}" "${filter}" "${svtype}" "${gts// /	}"
+        done
+    } | gzip > "${file}"
+}
+
+#      chrom pos        filter svtype           cn conf rescue
+vcf KID "chr10 100      PASS   SINE/Alu         1  H    -" \
+        "chr1 5000      PASS   SINE/Alu         1  H    -" \
+        "chr1 1000      PASS   SINE/Alu         1  H    -" \
+        "chr1 7000      PASS   SINE/Alu         1  L    -" \
+        "chr1 9000      LC     SINE/Alu         1  L    -" \
+        "chr1 121700000 PASS   SINE/Alu         1  L    -" \
+        "chr2 300       PASS   Retroposon/SVA   2  H    R3" \
+        "chr3 700       PASS   LINE/L1          1  H    -" \
+        "chr4 100       PASS   DNA/TcMar-Tigger 1  H    -"
+vcf DAD "chr1 5101      PASS   SINE/Alu         1  H    -" \
+        "chr1 7100      LC     Retroposon/SVA   1  L    -"
+vcf MUM
+vcf HALF "chr1 1010     PASS   SINE/Alu         1  H    -" \
+         "chr5 500      PASS   SINE/Alu         1  H    -"
+vcf SOLO "chr1 1000     PASS   SINE/Alu         1  H    -"
+mkdir fam1 fam2
+cp vcfs/{KID,DAD,MUM,HALF}.* fam1/
+cp vcfs/SOLO.* fam2/
+# Another label in the directory is ignored
+cp "fam1/KID.${L}.mei.vcf.gz" fam1/KID.other.mei.vcf.gz
+
+#                   chrom pos        filter svtype           KID DAD MUM HALF
+joint fam1.vcf.gz KID,DAD,MUM,HALF \
+                  "chr1 1000      PASS   SINE/Alu         0/1 0/1 0/1 0/1" \
+                  "chr1 5000      PASS   SINE/Alu         0/1 0/0 0/0 0/0" \
+                  "chr1 7000      PASS   SINE/Alu         0/1 0/0 0/0 0/0" \
+                  "chr1 121700000 PASS   SINE/Alu         0/1 0/0 0/0 0/0" \
+                  "chr2 305       PASS   Retroposon/SVA   1/1 0/. 0/0 0/0" \
+                  "chr3 700       PASS   SINE/Alu         0/0 0/1 0/0 0/0" \
+                  "chr5 500       PASS   SINE/Alu         0/0 0/0 0/0 0/1" \
+                  "chr10 80       LC     SINE/Alu         0/1 0/0 0/0 0/0" \
+                  "chr10 120      PASS   SINE/Alu         0/1 0/0 0/1 0/0"
+joint fam2.vcf.gz SOLO "chr1 1000 PASS SINE/Alu 0/1"
+joint other.vcf.gz KID,DAD,MUM "chr1 1000 PASS SINE/Alu 0/1 0/1 0/1"
+
+run() { python3 "${script}" --pedigree ped.tsv --label "${L}" --mask mask.bed "$@"; }
+
+run --family FAM1 --input-dir fam1 --joint fam1.vcf.gz --out T1.tsv > log.txt
+run --family FAM2 --input-dir fam2 --joint fam2.vcf.gz --out T2.tsv >> log.txt
+
+# field <table> <child> <chrom> <pos> <column>
+field() {
+    awk -F'\t' -v k="$2" -v c="$3" -v p="$4" -v col="$5" '
+        NR == 1 { for (i = 1; i <= NF; i++) idx[$i] = i; next }
+        $idx["child"] == k && $idx["chrom"] == c && $idx["pos"] == p { print $idx[col] }' "$1"
+}
+
+fail=0
+check() {
+    if eval "$2"; then printf '  ok    %s\n' "$1"; else printf '  FAIL  %s\n' "$1"; fail=1; fi
+}
+is() { [ "$(field T1.tsv "$1" "$2" "$3" "$4")" = "$5" ]; }
+
+check "header: 23 columns, ending in masked and transmission" \
+    '[ "$(head -1 T1.tsv | awk -F"\t" "{print NF}")" = 23 ] && head -1 T1.tsv | grep -q "	masked	transmission$"'
+check "one row per PASS Alu, L1 or SVA insertion of the two children: 7 + 2" '[ "$(tail -n +2 T1.tsv | wc -l | tr -d " ")" = 9 ]'
+check "the parents, founders, get no row" '! cut -f2 T1.tsv | grep -qE "^(DAD|MUM)$"'
+check "the child's non-PASS insertion and its DNA transposon get no row" \
+    '[ -z "$(field T1.tsv KID chr1 9000 transmission)" ] && [ -z "$(field T1.tsv KID chr4 100 transmission)" ]'
+check "rows by child, then chromosome in natural order, then position" \
+    '[ "$(tail -n +2 T1.tsv | cut -f2,6,7 | tr "\t\n" ": ")" = "KID:chr1:1000 KID:chr1:5000 KID:chr1:7000 KID:chr1:121700000 KID:chr2:300 KID:chr3:700 KID:chr10:100 HALF:chr1:1010 HALF:chr5:500 " ]'
+check "both parents non-reference in the joint VCF: inherited_both" \
+    'is KID chr1 1000 transmission inherited_both && is KID chr1 1000 father_joint_gt 0/1 && is KID chr1 1000 father_call_class .'
+check "both 0/0 and a parental call 101 bp away: absent_in_parents" \
+    'is KID chr1 5000 transmission absent_in_parents && is KID chr1 5000 father_call_distance . && is KID chr1 5000 masked 0'
+check "a parent 0/0 in the joint VCF but with its own LC call of another class exactly 100 bp away has it" \
+    'is KID chr1 7000 transmission inherited_father && is KID chr1 7000 father_call_class SVA && is KID chr1 7000 father_call_filter LC && is KID chr1 7000 father_call_distance 100'
+check "an insertion in the mask is flagged" 'is KID chr1 121700000 masked 1 && is KID chr1 121700000 transmission absent_in_parents'
+check "a missing allele in a parent's joint genotype: parent_uncertain" \
+    'is KID chr2 300 transmission parent_uncertain && is KID chr2 300 father_joint_gt 0/.'
+check "the child's joint genotype is that of the nearest joint record of the class, 5 bp away" 'is KID chr2 300 child_joint_gt 1/1'
+check "the child's columns: class, subfamily, CN, CN_conf, rescue rule" \
+    '[ "$(field T1.tsv KID chr2 300 mei_class):$(field T1.tsv KID chr2 300 subfamily):$(field T1.tsv KID chr2 300 child_cn):$(field T1.tsv KID chr2 300 child_cn_conf):$(field T1.tsv KID chr2 300 child_rescue)" = "SVA:SVA_E:2:H:R3" ] && is KID chr1 1000 child_rescue .'
+check "a joint record of another class is not matched: no joint genotype, parent_uncertain" \
+    'is KID chr3 700 transmission parent_uncertain && is KID chr3 700 father_joint_gt . && is KID chr3 700 child_joint_gt .'
+check "equidistant joint records: the PASS one is read" \
+    'is KID chr10 100 transmission inherited_mother && is KID chr10 100 mother_joint_gt 0/1'
+check "an ungenotyped mother is '.'" 'is HALF chr1 1010 mother . && is HALF chr1 1010 father DAD && is HALF chr1 1010 mother_joint_gt .'
+check "the genotyped parent has it: inherited_father" 'is HALF chr1 1010 transmission inherited_father'
+check "the genotyped parent 0/0 and the other ungenotyped: parent_ungenotyped" 'is HALF chr5 500 transmission parent_ungenotyped'
+check "the summary counts the unmasked de novo candidates" 'grep -q "1 de novo candidates outside the mask" log.txt'
+
+run --family FAM1 --input-dir fam1 --joint fam1.vcf.gz --out W.tsv --window 101 > /dev/null
+check "a wider window takes in the call 101 bp away" '[ "$(field W.tsv KID chr1 5000 transmission)" = inherited_father ]'
+
+check "a family with no child writes a header only" '[ "$(wc -l < T2.tsv | tr -d " ")" = 1 ]'
+
+mkdir stranger && cp fam1/* stranger/ && cp fam2/* stranger/
+check "a VCF of another family is refused" \
+    '! run --family FAM1 --input-dir stranger --joint fam1.vcf.gz --out x.tsv >/dev/null 2>&1'
+mkdir renamed && cp fam1/* renamed/ && cp "fam1/DAD.${L}.mei.vcf.gz" "renamed/MUM.${L}.mei.vcf.gz"
+check "a VCF naming another sample is refused" \
+    '! run --family FAM1 --input-dir renamed --joint fam1.vcf.gz --out x.tsv >/dev/null 2>&1'
+check "a joint VCF of other samples than the members is refused" \
+    '! run --family FAM1 --input-dir fam1 --joint other.vcf.gz --out x.tsv >/dev/null 2>&1'
+
+[ "${fail}" -eq 0 ] && echo "mei_family_transmission: all checks passed" || echo "mei_family_transmission: FAILURES"
+exit "${fail}"

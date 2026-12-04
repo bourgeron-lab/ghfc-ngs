@@ -1,41 +1,44 @@
 /*
- * MELT Workflow
- * Calls ALU, LINE1 and SVA mobile element insertions in each sample's CRAM with MELT Single
- * Merges each family's calls into one VCF, and tabulates each child's insertions against its parents' calls
- * Chains the cohort's insertions into loci with their carrier frequency, and ranks every PASS
- * insertion against the cohort, gnomAD-SV, the genes and the NDD gene set
+ * MEI Workflow
+ * Calls mobile element insertions, and absent reference elements, in each sample's CRAM with MEGAnE
+ * Joint-calls each family's members, and tabulates each child's insertions against its parents
+ * Chains the cohort's Alu, L1 and SVA insertions into loci with their carrier frequency, and ranks
+ * every PASS insertion against the cohort, gnomAD-SV, the genes and the NDD gene set
  *
  * Skips processing if output files already exist - only runs necessary modules
  */
 
 // Include modules
-include { MELT_CALL } from '../modules/melt/melt_call'
-include { MELT_FAMILY } from '../modules/melt/melt_family'
-include { MELT_COHORT } from '../modules/melt/melt_cohort'
+include { MEI_CALL } from '../modules/mei/mei_call'
+include { MEI_FAMILY } from '../modules/mei/mei_family'
+include { MEI_COHORT } from '../modules/mei/mei_cohort'
 
-workflow MELT {
+workflow MEI {
 
     take:
     cram_files         // channel: [barcode, cram, crai] - existing and newly aligned CRAMs
     family_members     // map: [barcode: fid]
     pedigree_file      // string: path to the cohort pedigree
-    need_call          // collection: samples that need a MELT call
+    need_call          // collection: samples that need a MEGAnE call
     existing_calls     // collection: samples whose call is already on disk
     need_family        // collection: families whose VCF must be (re)built
     need_cohort_merge  // boolean: whether the cohort files must be (re)built
     genes_bed          // string: gencode gene BED (chrom start end symbol)
+    exons_bed          // string: gencode exon BED (chrom start end symbol)
 
     main:
 
-    def label = params.melt_label
+    def label = params.mei_label
     def ref = file(params.ref)
     def ref_fai = file("${params.ref}.fai")
-    def melt_dir = file(params.melt_dir)
+    def kmer_mk = file(params.mei_kmer)
+    def kmer_mi = file(Mei.kmerIndex(params.mei_kmer.toString()))
 
-    // Staged as a process input rather than referenced through projectDir: the pipeline
+    // Staged as process inputs rather than referenced through projectDir: the pipeline
     // directory is not mounted inside the task container.
-    def cohort_score = file("${projectDir}/modules/melt/scripts/melt_cohort_score", checkIfExists: true)
-    def transmission_script = file("${projectDir}/modules/melt/scripts/melt_family_transmission", checkIfExists: true)
+    def cohort_score = file("${projectDir}/modules/mei/scripts/mei_cohort_score", checkIfExists: true)
+    def transmission_script = file("${projectDir}/modules/mei/scripts/mei_family_transmission", checkIfExists: true)
+    def mask = file("${projectDir}/modules/mei/resources/GRCh38.mei_mask.bed", checkIfExists: true)
 
     // A family's VCF holds every member that has, or gets in this run, a call; a member with
     // neither a call nor a CRAM is left out of it, as the plan already warned
@@ -54,24 +57,25 @@ workflow MELT {
     // =====================================================================
     // Step 1: Call each sample
     // =====================================================================
-    MELT_CALL(
+    MEI_CALL(
         cram_files
             .filter { barcode, _cram, _crai -> barcode in need_call }
             .unique { barcode, _cram, _crai -> barcode }
-            .map { barcode, cram, crai -> tuple(barcode, cram, crai, ref, ref_fai, melt_dir, label) }
+            .map { barcode, cram, crai -> tuple(barcode, cram, crai, ref, ref_fai, kmer_mk, kmer_mi, label) }
     )
-    new_calls = MELT_CALL.out.vcfs
-        .map { barcode, alu, line1, sva -> tuple(barcode, [alu, line1, sva]) }
+    // A sample's MEI_CALL files that the family and cohort steps read, in Mei.CALL_SUFFIXES order
+    new_calls = MEI_CALL.out.calls
+        .map { barcode, files -> tuple(barcode, meiOrderFiles(barcode, label, files)) }
 
     // =====================================================================
-    // Step 2: Merge each family
+    // Step 2: Joint-call each family
     // =====================================================================
     if (need_family) {
         // Members called in an earlier run
         existing_member_vcfs = channel.fromList(
             expected_members.collectMany { _fid, barcodes ->
                 barcodes.findAll { barcode -> barcode in existing_calls }.collect { barcode ->
-                    tuple(barcode, meltPublishedVcfs(barcode, label))
+                    tuple(barcode, meiPublishedFiles(barcode, label))
                 }
             })
 
@@ -80,28 +84,28 @@ workflow MELT {
         // that never fills up, so that the check below can name it instead of it vanishing.
         family_inputs = new_calls
             .mix(existing_member_vcfs)
-            .filter { barcode, _vcfs -> family_members[barcode] in need_family }
-            .map { barcode, vcfs ->
+            .filter { barcode, _files -> family_members[barcode] in need_family }
+            .map { barcode, files ->
                 def fid = family_members[barcode]
-                tuple(groupKey(fid, expected_members[fid].size()), barcode, vcfs)
+                tuple(groupKey(fid, expected_members[fid].size()), barcode, files)
             }
             .groupTuple(by: 0, remainder: true)
-            .filter { fid, barcodes, _vcfs ->
+            .filter { fid, barcodes, _files ->
                 // Never publish a family VCF built from part of the family
                 def missing = expected_members[fid.toString()] - barcodes
                 if (missing) {
-                    log.warn "Skipping MELT family merge of ${fid}: no call for ${missing.join(', ')}"
+                    log.warn "Skipping MEI family joint calling of ${fid}: no call for ${missing.join(', ')}"
                     return false
                 }
                 return true
             }
-            .map { fid, _barcodes, vcfs ->
-                tuple(fid.toString(), vcfs.flatten(), file(pedigree_file), label, transmission_script)
+            .map { fid, _barcodes, files ->
+                tuple(fid.toString(), files.flatten(), file(pedigree_file), ref, ref_fai, mask, label, transmission_script)
             }
 
-        MELT_FAMILY(family_inputs)
-        new_family_vcfs = MELT_FAMILY.out.vcf
-        new_family_transmission = MELT_FAMILY.out.transmission
+        MEI_FAMILY(family_inputs)
+        new_family_vcfs = MEI_FAMILY.out.vcfs
+        new_family_transmission = MEI_FAMILY.out.transmission
     } else {
         new_family_vcfs = channel.empty()
         new_family_transmission = channel.empty()
@@ -113,49 +117,58 @@ workflow MELT {
     if (need_cohort_merge) {
         // Samples not called in this run contribute the calls they already have
         existing_sample_vcfs = channel.fromList(
-            existing_calls.collect { barcode -> tuple(barcode, meltPublishedVcfs(barcode, label)) })
+            existing_calls.collect { barcode -> tuple(barcode, meiPublishedFiles(barcode, label)) })
 
         // Concat, then a single collect, so the scoring waits for this run's own calls. Never
         // publish cohort files built from part of the cohort: a sample whose call failed
         // blocks the cohort rather than dropping out of its frequencies unnoticed.
         cohort_input = new_calls
             .concat(existing_sample_vcfs)
-            .unique { barcode, _vcfs -> barcode }
+            .unique { barcode, _files -> barcode }
             .toList()
             .filter { rows ->
-                def missing = expected_samples - (rows.collect { barcode, _vcfs -> barcode } as Set)
+                def missing = expected_samples - (rows.collect { barcode, _files -> barcode } as Set)
                 if (missing) {
-                    log.warn "Skipping MELT cohort scoring: no call for ${missing.sort().take(20).join(', ')}${missing.size() > 20 ? ' and others' : ''}"
+                    log.warn "Skipping MEI cohort scoring: no call for ${missing.sort().take(20).join(', ')}${missing.size() > 20 ? ' and others' : ''}"
                     return false
                 }
                 return !rows.isEmpty()
             }
             .map { rows ->
+                // The scoring reads the insertion VCFs only: the first of a sample's files
                 tuple(params.cohort_name,
-                      rows.collectMany { _barcode, vcfs -> vcfs },
-                      file(params.melt_gnomad_sv),
-                      file(params.melt_ndd_genes),
-                      params.melt_ndd_columns,
+                      rows.collect { _barcode, files -> files[0] },
+                      file(params.mei_gnomad_sv),
+                      file(params.mei_ndd_genes),
+                      params.mei_ndd_columns,
                       file(genes_bed),
+                      file(exons_bed),
                       label, cohort_score)
             }
 
-        MELT_COHORT(cohort_input)
-        cohort_tables_output = MELT_COHORT.out.tables
+        MEI_COHORT(cohort_input)
+        cohort_tables_output = MEI_COHORT.out.tables
     } else {
         cohort_tables_output = channel.empty()
     }
 
     emit:
-    sample_vcfs = MELT_CALL.out.vcfs
+    sample_calls = MEI_CALL.out.calls
     family_vcfs = new_family_vcfs
     family_transmission = new_family_transmission
     cohort_tables = cohort_tables_output
 }
 
-// A sample's three VCFs, read from its sharded path, never globbed. A function rather than a
-// closure in the workflow, which the strict syntax parser does not let be called by name.
-def meltPublishedVcfs(barcode, label) {
-    def prefix = "${Sharding.getSampleDir(params.data, barcode)}/mei/melt/${barcode}.${label}"
-    return ['ALU', 'LINE1', 'SVA'].collect { cls -> file("${prefix}.${cls}.vcf") }
+// A sample's published files, read from its sharded path, never globbed. Functions rather
+// than closures in the workflow, which the strict syntax parser does not let be called by name.
+def meiPublishedFiles(barcode, label) {
+    def prefix = "${Sharding.getSampleDir(params.data, barcode)}/mei/megane/${barcode}.${label}"
+    return Mei.CALL_SUFFIXES.collect { suffix -> file("${prefix}.${suffix}") }
 }
+
+// The same files from this run's MEI_CALL outputs, in the same order
+def meiOrderFiles(barcode, label, files) {
+    def by_name = files.collectEntries { f -> [f.name, f] }
+    return Mei.CALL_SUFFIXES.collect { suffix -> by_name["${barcode}.${label}.${suffix}".toString()] }
+}
+

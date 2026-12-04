@@ -31,7 +31,8 @@ class StaleFamily {
      *  - `str/expansionhunter/` - it does not come from the joint call. Its family files are
      *    rebuilt whenever a member is called, and a member missing from them is one with no
      *    CRAM, which gets called, and its family rebuilt, as soon as it has one.
-     *  - `mei/melt/` - the same holds for the MELT files.
+     *  - `mei/megane/` - the same holds for the MEI files: the family joint call is MEGAnE's,
+     *    from the members' own MEGAnE calls, not the variant joint call.
      *  - `qc/` - the sample QC tables. They do not come from the joint call either, and they
      *    are redone whenever the family's inputs snapshot changes (InputsSnapshot), which a
      *    member added or removed always does. The genome QC variants table beside them comes
@@ -106,7 +107,7 @@ class StaleFamily {
      * Grouped by the steps a run needs to rebuild them, as [steps: [...], paths: [...]]: a group
      * is only safe to delete when every one of its steps is requested.
      *
-     * The cohort *ancestry*, *roh*, *expansionhunter* and *melt* files are not here, as their family
+     * The cohort *ancestry*, *roh*, *expansionhunter* and *mei* files are not here, as their family
      * files are not in familyOutputs: those rebuild themselves without a clean, and the run
      * that rebuilds them merges the cohort again.
      */

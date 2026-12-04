@@ -13,14 +13,14 @@ steps: [
     "wombat",
     # "ancestry",
     # "expansionhunter",
-    # "melt",
+    # "mei",
     # "cnv_coverage",
     # "cnv_panel", # only in the controls cohort's file
     # "sampleqc",
     # "genomeqc",
     # "upd",
     # "denovo",
-  ] # Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, melt, cnv_coverage, cnv_panel, sampleqc, genomeqc, upd, denovo
+  ] # Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, mei, cnv_coverage, cnv_panel, sampleqc, genomeqc, upd, denovo
 
 # Input/Output paths
 data: "/pasteur/helix/projects/ghfc_wgs/WGS/test-GRCh38/"
@@ -155,19 +155,21 @@ expansionhunter_thresholds: "/pasteur/helix/projects/ghfc_wgs/references/GRCh38/
 # Needs expansionhunter_thresholds, without which nothing is flagged.
 expansionhunter_reviewer: true
 
-# MELT configuration (step "melt")
-# Calls ALU, LINE1 and SVA insertions from each sample's CRAM with MELT v2.2.2 Single, against
-# ref. Each family gets a merged VCF; the cohort the frequency of every insertion locus and every
-# PASS insertion ranked against gnomAD-SV, the cohort, the genes (the gencode BED of
-# annotation_annotation_path/annotation_gencode) and the NDD genes.
+# Mobile element insertions (step "mei", which replaced "melt")
+# Calls Alu, L1 and SVA insertions, and absent reference elements, from each sample's CRAM with
+# MEGAnE v1.1.1 (the fcliquet/MEGAnE fork, which calls SVAs), against ref. Each family is
+# joint-called, with a table of each child's insertions against its parents; the cohort gets
+# the frequency of every insertion locus and every PASS insertion ranked against gnomAD-SV, the
+# cohort, the genes (the gencode BEDs of annotation_annotation_path/annotation_gencode) and the
+# NDD genes.
 #
-# MELT is in no image - its licence forbids redistributing it - and runs from melt_dir.
-# melt_label is part of every output file name, like expansionhunter_catalog_name.
-melt_dir: "/pasteur/helix/projects/ghfc_wgs/tools/MELTv2.2.2"
-melt_label: "melt222"
-melt_gnomad_sv: "/pasteur/helix/projects/ghfc_wgs/references/GRCh38/gnomAD/gnomad.v4.1.sv.sites.vcf.gz"
-melt_ndd_genes: "/pasteur/helix/projects/ghfc_wgs/references/genesets/NCBI_data_HomoSapiens9606_NDD_DD_gene_lists_v5_20240308.txt"
-melt_ndd_columns: "High Confidence NDD genes v3" # '|'-separated columns of melt_ndd_genes that mark a gene NDD
+# mei_kmer is ref's MEGAnE k-mer set, built once with the image's build_kmerset (its .mi
+# beside it). mei_label is part of every output file name, like expansionhunter_catalog_name.
+mei_kmer: "/pasteur/helix/projects/ghfc_wgs/references/GRCh38/megane/GRCh38.mk"
+mei_label: "megane111"
+mei_gnomad_sv: "/pasteur/helix/projects/ghfc_wgs/references/GRCh38/gnomAD/gnomad.v4.1.sv.sites.vcf.gz"
+mei_ndd_genes: "/pasteur/helix/projects/ghfc_wgs/references/genesets/NCBI_data_HomoSapiens9606_NDD_DD_gene_lists_v5_20240308.txt"
+mei_ndd_columns: "High Confidence NDD genes v3" # '|'-separated columns of mei_ndd_genes that mark a gene NDD
 
 # CNV coverage (step "cnv_coverage")
 # Normalised coverage of every sample for genetics-viz: samples/.../coverage/<ID>.cov_b250q1.{bw,json},

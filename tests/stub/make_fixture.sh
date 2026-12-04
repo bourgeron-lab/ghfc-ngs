@@ -23,7 +23,7 @@ refs="${dir}/refs"
 
 mkdir -p "${data}/cohorts/STUB" "${data}/fastq" "${data}/old_cram_38" "${data}/old_cram_37" \
     "${refs}/bundle/roh" "${refs}/wombat" "${refs}/annotation/gencode" "${dir}/scratch" \
-    "${refs}/melt/me_refs/Hg38" "${refs}/melt/add_bed_files/Hg38"
+    "${refs}/megane"
 
 printf 'FID\tbarcode\tfather\tmother\tsex\tphenotype\n' > "${data}/cohorts/STUB/STUB.pedigree.tsv"
 printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
@@ -46,9 +46,8 @@ touch "${data}/old_cram_37/BC004.cram" "${data}/old_cram_37/BC004.cram.crai"
 for f in ref.fa ref.fa.fai old37.fa old38.fa vep.ini gnomad.vcf.gz gnomad.vcf.gz.tbi \
          wisecondorx.100000.npz eh_thresholds.tsv \
          ancestry_catalog.tsv bundle/roh/sites.tsv.gz extract_me.tsv hg19ToHg38.over.chain.gz \
-         annotation/gencode/gencode.stub.symbol.genes.bed.gz gnomad_sv.vcf.gz ndd_genes.tsv \
-         melt/MELT.jar melt/me_refs/Hg38/ALU_MELT.zip melt/me_refs/Hg38/LINE1_MELT.zip \
-         melt/me_refs/Hg38/SVA_MELT.zip melt/add_bed_files/Hg38/Hg38.genes.bed somalier_sites.vcf.gz; do
+         annotation/gencode/gencode.stub.symbol.genes.bed.gz annotation/gencode/gencode.stub.symbol.exons.bed.gz \
+         gnomad_sv.vcf.gz ndd_genes.tsv megane/ref.mk megane/ref.mi somalier_sites.vcf.gz; do
     touch "${refs}/${f}"
 done
 # fastVEP and loftee's files, for annotation_engine: fastvep (main.nf checks they exist)
@@ -106,9 +105,9 @@ ancestry_catalog: "${refs}/ancestry_catalog.tsv"
 ancestry_panel_name: "apgs_stub"
 expansionhunter_catalog: "${refs}/eh_catalog.json"
 expansionhunter_thresholds: "${refs}/eh_thresholds.tsv"
-melt_dir: "${refs}/melt"
-melt_gnomad_sv: "${refs}/gnomad_sv.vcf.gz"
-melt_ndd_genes: "${refs}/ndd_genes.tsv"
+mei_kmer: "${refs}/megane/ref.mk"
+mei_gnomad_sv: "${refs}/gnomad_sv.vcf.gz"
+mei_ndd_genes: "${refs}/ndd_genes.tsv"
 somalier_sites: "${refs}/somalier_sites.vcf.gz"
 svengers_config: "${refs}/svengers/ghfc.toml"
 svengers_pon: "${refs}/svengers/pon.zarr"

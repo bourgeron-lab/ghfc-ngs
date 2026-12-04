@@ -23,7 +23,7 @@ include { EXTRACTOR } from './workflows/extractor'
 include { ANCESTRY } from './workflows/ancestry'
 include { ROH } from './workflows/roh'
 include { EXPANSIONHUNTER } from './workflows/expansionhunter'
-include { MELT } from './workflows/melt'
+include { MEI } from './workflows/mei'
 include { CNV_COVERAGE } from './workflows/cnv_coverage'
 include { CNV_PANEL } from './workflows/cnv_panel'
 include { SVENGERS } from './workflows/svengers'
@@ -115,8 +115,8 @@ def buildCompletionBlock(plan, Integer n_families, Integer n_individuals) {
                                 ? CohortState.progress(plan.expansionhunter.existing.size(), n_individuals)
                                 : null,
         // Same: samples called
-        melt:               ('melt' in RunContext.steps)
-                                ? CohortState.progress(plan.melt.existing.size(), n_individuals)
+        mei:                ('mei' in RunContext.steps)
+                                ? CohortState.progress(plan.mei.existing.size(), n_individuals)
                                 : null,
         // Samples with their coverage files; the cohort fit follows from them
         cnv_coverage:       ('cnv_coverage' in RunContext.steps)
@@ -438,11 +438,16 @@ def validateParams() {
 
     if (RunContext.steps.isEmpty()) {
         recordFailedRun("no steps requested")
-        exit 1, "ERROR: --steps parameter is required. Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, melt, cnv_coverage, cnv_panel, svengers, sampleqc, genomeqc, upd, denovo, freq"
+        exit 1, "ERROR: --steps parameter is required. Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, mei, cnv_coverage, cnv_panel, svengers, sampleqc, genomeqc, upd, denovo, freq"
     }
 
     // Validate steps
-    def valid_steps = ['alignment', 'deepvariant_sample', 'deepvariant_family', 'annotation', 'wombat', 'wombat_cohort', 'snvs_cohort', 'wisecondorx', 'extractor', 'ancestry', 'roh', 'expansionhunter', 'melt', 'cnv_coverage', 'cnv_panel', 'svengers', 'sampleqc', 'genomeqc', 'upd', 'denovo', 'freq']
+    def valid_steps = ['alignment', 'deepvariant_sample', 'deepvariant_family', 'annotation', 'wombat', 'wombat_cohort', 'snvs_cohort', 'wisecondorx', 'extractor', 'ancestry', 'roh', 'expansionhunter', 'mei', 'cnv_coverage', 'cnv_panel', 'svengers', 'sampleqc', 'genomeqc', 'upd', 'denovo', 'freq']
+    // MEGAnE replaced MELT: the calls, family and cohort files of MELT stay where they are
+    if ('melt' in RunContext.steps) {
+        recordFailedRun("the melt step is now mei")
+        exit 1, "ERROR: the 'melt' step was replaced by the 'mei' step (MEGAnE), with its own parameters (mei_*): see 'Mobile element insertions' in the parameters documentation"
+    }
     def invalid_steps = RunContext.steps - valid_steps
     if (invalid_steps) {
         recordFailedRun("invalid steps requested: ${invalid_steps.join(', ')}")
@@ -528,37 +533,40 @@ def validateParams() {
         }
     }
 
-    // MELT runs from its distribution directory, with the alignment reference, and labels its calls;
-    // the cohort scoring reads gnomAD-SV, the NDD genes and the annotation's gencode gene BED.
-    if ('melt' in RunContext.steps) {
-        def missing_melt_params = ['melt_dir', 'melt_label', 'melt_gnomad_sv', 'melt_ndd_genes', 'melt_ndd_columns', 'ref']
+    // MEGAnE calls with the alignment reference and its k-mer set, and labels its calls; the
+    // cohort scoring reads gnomAD-SV, the NDD genes and the annotation's gencode gene and exon BEDs.
+    if ('mei' in RunContext.steps) {
+        def missing_mei_params = ['mei_kmer', 'mei_label', 'mei_gnomad_sv', 'mei_ndd_genes', 'mei_ndd_columns', 'ref']
             .findAll { key -> !params[key] }
         if (!rohGeneBeds()[0]) {
-            missing_melt_params += ['annotation_annotation_path and annotation_gencode']
+            missing_mei_params += ['annotation_annotation_path and annotation_gencode']
         }
-        if (missing_melt_params) {
-            recordFailedRun("melt step is missing ${missing_melt_params.join(', ')}")
-            exit 1, "ERROR: the 'melt' step requires ${missing_melt_params.join(', ')} to be set"
+        if (missing_mei_params) {
+            recordFailedRun("mei step is missing ${missing_mei_params.join(', ')}")
+            exit 1, "ERROR: the 'mei' step requires ${missing_mei_params.join(', ')} to be set"
         }
         // It becomes part of file names, so no separators and no spaces
-        if (!(params.melt_label.toString() ==~ /[A-Za-z0-9_.-]+/)) {
-            recordFailedRun("invalid melt_label")
-            exit 1, "ERROR: melt_label '${params.melt_label}' may only hold letters, digits, '.', '_' and '-': it is part of every MELT file name"
+        if (!(params.mei_label.toString() ==~ /[A-Za-z0-9_.-]+/)) {
+            recordFailedRun("invalid mei_label")
+            exit 1, "ERROR: mei_label '${params.mei_label}' may only hold letters, digits, '.', '_' and '-': it is part of every MEI file name"
+        }
+        if (!params.mei_kmer.toString().endsWith('.mk')) {
+            recordFailedRun("invalid mei_kmer")
+            exit 1, "ERROR: mei_kmer '${params.mei_kmer}' is not a MEGAnE k-mer set (.mk)"
         }
         // Quoted into the scoring's command line
-        if (params.melt_ndd_columns.toString().contains("'")) {
-            recordFailedRun("invalid melt_ndd_columns")
-            exit 1, "ERROR: melt_ndd_columns may not hold a single quote"
+        if (params.mei_ndd_columns.toString().contains("'")) {
+            recordFailedRun("invalid mei_ndd_columns")
+            exit 1, "ERROR: mei_ndd_columns may not hold a single quote"
         }
-        def melt_files = ['MELT.jar', 'me_refs/Hg38/ALU_MELT.zip', 'me_refs/Hg38/LINE1_MELT.zip', 'me_refs/Hg38/SVA_MELT.zip',
-                          'add_bed_files/Hg38/Hg38.genes.bed']
-            .collectEntries { rel -> ["melt_dir ${rel}".toString(), "${params.melt_dir}/${rel}"] }
-        melt_files += [melt_gnomad_sv: params.melt_gnomad_sv, melt_ndd_genes: params.melt_ndd_genes,
-                       'ref index': "${params.ref}.fai", 'gencode gene BED': rohGeneBeds()[0]]
-        def absent = melt_files.findAll { _key, path -> !new File(path.toString()).exists() }
+        def mei_files = [mei_kmer: params.mei_kmer, 'mei_kmer index': Mei.kmerIndex(params.mei_kmer.toString()),
+                         mei_gnomad_sv: params.mei_gnomad_sv, mei_ndd_genes: params.mei_ndd_genes,
+                         'ref index': "${params.ref}.fai", 'gencode gene BED': rohGeneBeds()[0],
+                         'gencode exon BED': meiExonBed()]
+        def absent = mei_files.findAll { _key, path -> !new File(path.toString()).exists() }
         if (absent) {
-            recordFailedRun("melt inputs not found: ${absent.keySet().join(', ')}")
-            exit 1, "ERROR: the 'melt' step cannot find ${absent.collect { key, path -> "${key} (${path})" }.join(', ')}"
+            recordFailedRun("mei inputs not found: ${absent.keySet().join(', ')}")
+            exit 1, "ERROR: the 'mei' step cannot find ${absent.collect { key, path -> "${key} (${path})" }.join(', ')}"
         }
     }
 
@@ -1191,37 +1199,38 @@ workflow {
         )
     }
 
-    // Run MELT if needed and allowed. Like expansionhunter it reads the CRAMs, existing and
+    // Run MEGAnE if needed and allowed. Like expansionhunter it reads the CRAMs, existing and
     // newly aligned; a sample with no CRAM is left out rather than sent to alignment.
-    if ((analysis_plan.melt.needed.size() > 0 ||
-         analysis_plan.melt.need_family.size() > 0 ||
-         analysis_plan.melt.need_cohort_merge) && 'melt' in RunContext.steps) {
+    if ((analysis_plan.mei.needed.size() > 0 ||
+         analysis_plan.mei.need_family.size() > 0 ||
+         analysis_plan.mei.need_cohort_merge) && 'mei' in RunContext.steps) {
 
-        def melt_tasks = []
-        if (analysis_plan.melt.needed.size() > 0) {
-            melt_tasks.add("calls for ${analysis_plan.melt.needed.size()} individuals")
+        def mei_tasks = []
+        if (analysis_plan.mei.needed.size() > 0) {
+            mei_tasks.add("calls for ${analysis_plan.mei.needed.size()} individuals")
         }
-        if (analysis_plan.melt.need_family.size() > 0) {
-            melt_tasks.add("family merge for ${analysis_plan.melt.need_family.size()} families")
+        if (analysis_plan.mei.need_family.size() > 0) {
+            mei_tasks.add("joint calling of ${analysis_plan.mei.need_family.size()} families")
         }
-        if (analysis_plan.melt.need_cohort_merge) {
-            melt_tasks.add("cohort scoring")
+        if (analysis_plan.mei.need_cohort_merge) {
+            mei_tasks.add("cohort scoring")
         }
-        log.info "Running MELT: ${melt_tasks.join(', ')}..."
+        log.info "Running MEI (MEGAnE): ${mei_tasks.join(', ')}..."
 
-        MELT(
+        MEI(
             all_available_crams,
             pedigree_data.family_members,
             pedigree_file,
-            analysis_plan.melt.needed,
-            analysis_plan.melt.existing,
-            analysis_plan.melt.need_family,
-            analysis_plan.melt.need_cohort_merge,
-            rohGeneBeds()[0]
+            analysis_plan.mei.needed,
+            analysis_plan.mei.existing,
+            analysis_plan.mei.need_family,
+            analysis_plan.mei.need_cohort_merge,
+            rohGeneBeds()[0],
+            meiExonBed()
         )
     }
 
-    // Run the CNV coverage if needed and allowed. Like melt it reads the CRAMs, existing and newly
+    // Run the CNV coverage if needed and allowed. Like mei it reads the CRAMs, existing and newly
     // aligned; a sample with no CRAM is left out rather than sent to alignment.
     cnv_new_coverage = Channel.empty()
     if ((analysis_plan.cnv_coverage.needed.size() > 0 || analysis_plan.cnv_coverage.need_fit) &&
@@ -1285,7 +1294,7 @@ workflow {
     }
 
     sampleqc_cohort_flags = Channel.empty()
-    // Run the sample QC if needed and allowed. Like melt it reads the CRAMs, existing and newly
+    // Run the sample QC if needed and allowed. Like mei it reads the CRAMs, existing and newly
     // aligned, and the sex check reads the coverage JSONs this run's cnv_coverage makes
     if ((analysis_plan.sampleqc.needed.size() > 0 ||
          analysis_plan.sampleqc.need_family.size() > 0 ||
@@ -1665,7 +1674,7 @@ def planBucket() {
 }
 
 // The gene BEDs the ROH step intersects with, from the annotation's gencode settings, as
-// [symbol BED, ID BED]; the melt step scores against the symbol one. Both empty when gencode is not configured, and then no gene table is
+// [symbol BED, ID BED]; the mei step scores against the symbol one. Both empty when gencode is not configured, and then no gene table is
 // written or expected. containsKey first: reading an unset params key logs a warning.
 def rohGeneBeds() {
     def gencode = params.containsKey('annotation_gencode') ? params.annotation_gencode : null
@@ -1673,6 +1682,13 @@ def rohGeneBeds() {
     if (!gencode || !path) return ['', '']
     return ["${path}/gencode/${gencode}.symbol.genes.bed.gz".toString(),
             "${path}/gencode/${gencode}.ensg.genes.bed.gz".toString()]
+}
+
+// The gencode exon BED (chrom start end symbol) beside the gene BEDs, which the mei step's cohort
+// scoring reads; empty when gencode is not configured
+def meiExonBed() {
+    def genes = rohGeneBeds()[0]
+    return genes ? genes.replaceAll(/\.genes\.bed\.gz$/, '.exons.bed.gz') : ''
 }
 
 // The tag of every CNV coverage file, which genetics-viz matches a sample to a panel by
@@ -1794,7 +1810,7 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         expansionhunter: [needed: planBucket(), existing: planBucket(), no_cram: planBucket(), need_family: planBucket(), family_existing: planBucket(), need_cohort_merge: false, need_reviewer: planBucket(), reviewer_no_bam: planBucket(), snapshots: [:]],
         // As for expansionhunter: needed/existing/no_cram are samples, need_family and
         // family_existing families
-        melt: [needed: planBucket(), existing: planBucket(), no_cram: planBucket(), need_family: planBucket(), family_existing: planBucket(), need_cohort_merge: false],
+        mei: [needed: planBucket(), existing: planBucket(), no_cram: planBucket(), need_family: planBucket(), family_existing: planBucket(), need_cohort_merge: false],
         // needed/existing/no_cram are samples. fit_path is the cohort fit table, null with no
         // usable panel; fit_skip says why a panel was set and cannot be used.
         cnv_coverage: [needed: planBucket(), existing: planBucket(), no_cram: planBucket(), need_fit: false, fit_path: null, fit_skip: null],
@@ -2386,21 +2402,22 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         }
     }
 
-    // Check existing MELT outputs, as for ExpansionHunter: only when the step is requested, and
-    // with melt_label in every file name as the only record of how a call was made.
-    if ('melt' in RunContext.steps) {
-        def label = params.melt_label
+    // Check existing MEGAnE outputs, as for ExpansionHunter: only when the step is requested, and
+    // with mei_label in every file name as the only record of how a call was made.
+    if ('mei' in RunContext.steps) {
+        def label = params.mei_label
 
         individuals.each { barcode ->
-            def prefix = "${Sharding.getSampleDir(params.data, barcode)}/mei/melt/${barcode}.${label}"
-            // MELT writes a header even with no insertion, so a complete call is never empty
-            def called = ['ALU', 'LINE1', 'SVA'].every { cls -> new File("${prefix}.${cls}.vcf").length() > 0 }
+            def prefix = "${Sharding.getSampleDir(params.data, barcode)}/mei/megane/${barcode}.${label}"
+            // A call is complete with every file the family and cohort steps read; bgzip writes
+            // a header even with no record, so none is ever empty
+            def called = Mei.CALL_SUFFIXES.every { suffix -> new File("${prefix}.${suffix}").length() > 0 }
             if (called) {
-                plan.melt.existing.add(barcode)
+                plan.mei.existing.add(barcode)
             } else if (barcode in plan.alignment.existing || barcode in plan.alignment.needed) {
-                plan.melt.needed.add(barcode)
+                plan.mei.needed.add(barcode)
             } else {
-                plan.melt.no_cram.add(barcode)
+                plan.mei.no_cram.add(barcode)
             }
         }
 
@@ -2409,36 +2426,36 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         families.each { fid ->
             def members = members_by_family[fid] ?: []
             def callable = members.findAll { barcode ->
-                barcode in plan.melt.existing || barcode in plan.melt.needed
+                barcode in plan.mei.existing || barcode in plan.mei.needed
             }
             if (!callable) {
                 return
             }
-            def prefix = "${Sharding.getFamilyDir(params.data, fid)}/mei/melt/${fid}.${label}"
-            def outputs_exist = ['vcf.gz', 'vcf.gz.tbi', 'transmission.tsv'].every { ext -> new File("${prefix}.${ext}").exists() }
+            def prefix = "${Sharding.getFamilyDir(params.data, fid)}/mei/megane/${fid}.${label}"
+            def outputs_exist = Mei.FAMILY_SUFFIXES.every { ext -> new File("${prefix}.${ext}").exists() }
             if (fid in held) {
-                if (outputs_exist) plan.melt.family_existing.add(fid)
+                if (outputs_exist) plan.mei.family_existing.add(fid)
                 return
             }
-            if (outputs_exist && !callable.any { barcode -> barcode in plan.melt.needed }) {
-                plan.melt.family_existing.add(fid)
+            if (outputs_exist && !callable.any { barcode -> barcode in plan.mei.needed }) {
+                plan.mei.family_existing.add(fid)
             } else {
-                plan.melt.need_family.add(fid)
+                plan.mei.need_family.add(fid)
             }
         }
 
         // The cohort files are built from every sample's calls, not from the family files: a
         // new call anywhere changes every insertion's cohort frequency, and so its score
-        def cohort_prefix = "${params.data}/cohorts/${params.cohort_name}/mei/melt/${params.cohort_name}.${label}"
+        def cohort_prefix = "${params.data}/cohorts/${params.cohort_name}/mei/megane/${params.cohort_name}.${label}"
         def cohort_exist = ['internal_af.bed', 'candidates.tsv.gz'].every { ext ->
             new File("${cohort_prefix}.${ext}").exists()
         }
-        def any_call = plan.melt.existing || plan.melt.needed
-        plan.melt.need_cohort_merge = any_call && (!cohort_exist || plan.melt.needed.size() > 0)
+        def any_call = plan.mei.existing || plan.mei.needed
+        plan.mei.need_cohort_merge = any_call && (!cohort_exist || plan.mei.needed.size() > 0)
     }
 
     // Check existing CNV coverage, when either step is requested: the panel is built from it. The
-    // tag is in every file name, as melt_label is: a new bin or MAPQ is a new set of files.
+    // tag is in every file name, as mei_label is: a new bin or MAPQ is a new set of files.
     if ('cnv_coverage' in RunContext.steps || 'cnv_panel' in RunContext.steps) {
         def tag = cnvTag()
         individuals.each { barcode ->
@@ -2453,7 +2470,7 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         }
         def any_coverage = plan.cnv_coverage.existing || plan.cnv_coverage.needed
 
-        // The fit depends on every sample, as the MELT cohort files do, so it is rebuilt whenever
+        // The fit depends on every sample, as the MEI cohort files do, so it is rebuilt whenever
         // one is (re)computed. A new panel version is a new file name.
         def panel = ('cnv_coverage' in RunContext.steps) ? readCnvPanel() : null
         if (panel && !panel.error) {
@@ -2536,7 +2553,7 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         }
     }
 
-    // Check existing sample QC, as for melt: only when the step is requested, with sampleqc_label
+    // Check existing sample QC, as for mei: only when the step is requested, with sampleqc_label
     // in every file name. The family and cohort tables are also checked against the inputs
     // snapshot they were built from - the pedigree rows, which members have an extract and a
     // coverage JSON, whether the family BCF is read - so that a pedigree edit, which leaves every
@@ -3348,7 +3365,7 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
     == Short Tandem Repeats ==
     EXPANSIONHUNTER: ${'expansionhunter' in RunContext.steps ? "${analysis_plan.expansionhunter.existing.size()} individuals done and ${analysis_plan.expansionhunter.needed.size()} to do (${analysis_plan.expansionhunter.no_cram.size()} with no CRAM), ${analysis_plan.expansionhunter.need_family.size()} families to merge, cohort merge: ${analysis_plan.expansionhunter.need_cohort_merge ? 'Yes' : 'No'}, ${analysis_plan.expansionhunter.need_reviewer.size()} individuals to draw with REViewer" : 'Skipped (step not requested)'}
     == Mobile Element Insertions ==
-    MELT: ${'melt' in RunContext.steps ? "${analysis_plan.melt.existing.size()} individuals done and ${analysis_plan.melt.needed.size()} to do (${analysis_plan.melt.no_cram.size()} with no CRAM), ${analysis_plan.melt.need_family.size()} families to merge, cohort scoring: ${analysis_plan.melt.need_cohort_merge ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
+    MEI (MEGAnE): ${'mei' in RunContext.steps ? "${analysis_plan.mei.existing.size()} individuals done and ${analysis_plan.mei.needed.size()} to do (${analysis_plan.mei.no_cram.size()} with no CRAM), ${analysis_plan.mei.need_family.size()} families to joint-call, cohort scoring: ${analysis_plan.mei.need_cohort_merge ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
     == Coverage for CNV/SV ==
     CNV_COVERAGE: ${'cnv_coverage' in RunContext.steps ? "${analysis_plan.cnv_coverage.existing.size()} individuals done and ${analysis_plan.cnv_coverage.needed.size()} to do (${analysis_plan.cnv_coverage.no_cram.size()} with no CRAM), cohort fit: ${analysis_plan.cnv_coverage.need_fit ? 'Yes' : (analysis_plan.cnv_coverage.fit_skip ? 'Skipped (panel of another tag)' : 'No')}" : 'Skipped (step not requested)'}
     == SVengers ==
@@ -3408,18 +3425,18 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
         // Not an error, as for wisecondorx: a gVCF-only sample has nothing to genotype repeats from
         log.warn "${analysis_plan.expansionhunter.no_cram.size()} individuals have no ${params.ref_name} CRAM and no ExpansionHunter call, and are left out of their families' ExpansionHunter files: ${analysis_plan.expansionhunter.no_cram.take(50).join(', ')}${analysis_plan.expansionhunter.no_cram.size() > 50 ? ' and others' : ''}"
     }
-    if (analysis_plan.melt.needed) {
-        log.info "Individuals needing MELT: ${analysis_plan.melt.needed.join(', ')}"
+    if (analysis_plan.mei.needed) {
+        log.info "Individuals needing MEI calls: ${analysis_plan.mei.needed.join(', ')}"
     }
-    if (analysis_plan.melt.no_cram) {
+    if (analysis_plan.mei.no_cram) {
         // Not an error, as for expansionhunter: a gVCF-only sample has nothing to call insertions from
-        log.warn "${analysis_plan.melt.no_cram.size()} individuals have no ${params.ref_name} CRAM and no MELT call, and are left out of their families' and the cohort's MELT files: ${analysis_plan.melt.no_cram.take(50).join(', ')}${analysis_plan.melt.no_cram.size() > 50 ? ' and others' : ''}"
+        log.warn "${analysis_plan.mei.no_cram.size()} individuals have no ${params.ref_name} CRAM and no MEI call, and are left out of their families' and the cohort's MEI files: ${analysis_plan.mei.no_cram.take(50).join(', ')}${analysis_plan.mei.no_cram.size() > 50 ? ' and others' : ''}"
     }
     if (analysis_plan.cnv_coverage.needed) {
         log.info "Individuals needing CNV coverage: ${analysis_plan.cnv_coverage.needed.join(', ')}"
     }
     if (analysis_plan.cnv_coverage.no_cram) {
-        // Not an error, as for melt: a gVCF-only sample has nothing to measure coverage from
+        // Not an error, as for mei: a gVCF-only sample has nothing to measure coverage from
         log.warn "${analysis_plan.cnv_coverage.no_cram.size()} individuals have no ${params.ref_name} CRAM and no CNV coverage, and are left out of the cohort's fit and panel: ${analysis_plan.cnv_coverage.no_cram.take(50).join(', ')}${analysis_plan.cnv_coverage.no_cram.size() > 50 ? ' and others' : ''}"
     }
     if (analysis_plan.freq.no_rare) {
@@ -3437,7 +3454,7 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
         log.info "Individuals needing SVengers: ${analysis_plan.svengers.needed.join(', ')}"
     }
     if (analysis_plan.svengers.no_cram) {
-        // Not an error, as for melt: the store needs the CRAM's junction evidence
+        // Not an error, as for mei: the store needs the CRAM's junction evidence
         log.warn "${analysis_plan.svengers.no_cram.size()} individuals have no ${params.ref_name} CRAM and no SVengers call: ${analysis_plan.svengers.no_cram.take(50).join(', ')}${analysis_plan.svengers.no_cram.size() > 50 ? ' and others' : ''}"
     }
     if (analysis_plan.svengers.no_vaf) {
@@ -3502,7 +3519,7 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
         log.warn "ancestry_reference has no roh/ tier, so the UPD analysis runs without the roh panel's mask: its centromeres, MHC and segmental duplications give false short UPDs"
     }
     if (analysis_plan.sampleqc.no_cram) {
-        // Not an error, as for melt: a gVCF-only sample has nothing to extract from
+        // Not an error, as for mei: a gVCF-only sample has nothing to extract from
         log.warn "${analysis_plan.sampleqc.no_cram.size()} individuals have no ${params.ref_name} CRAM and no somalier extract, and are left out of their families' and the cohort's sample QC: ${analysis_plan.sampleqc.no_cram.take(50).join(', ')}${analysis_plan.sampleqc.no_cram.size() > 50 ? ' and others' : ''}"
     }
     if (analysis_plan.cnv_panel.stale_controls) {
@@ -3840,7 +3857,7 @@ def validateStepsAvailability(analysis_plan, resolved_inputs, family_members) {
         ${errors.join('\n        ')}
         
         Please add the required steps to your parameters or ensure all required files exist.
-        Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, melt, cnv_coverage, cnv_panel, svengers, sampleqc, genomeqc, upd, denovo, freq
+        Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, mei, cnv_coverage, cnv_panel, svengers, sampleqc, genomeqc, upd, denovo, freq
         ========================================================================================
         """
         recordFailedRun("${errors.size()} unmet step requirement${errors.size() == 1 ? '' : 's'}")

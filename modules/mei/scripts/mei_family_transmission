@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+
+"""Transmission of a family's MEGAnE insertions from the parents to each child.
+
+Reads the members' per-sample MEGAnE insertion VCFs in a directory,
+<barcode>.<label>.mei.vcf.gz as MEI_CALL publishes them, the family's joint-called VCF
+(MEGAnE's joint calling, which genotypes every member at every member's insertion), the
+cohort pedigree and a BED of regions where calls are unreliable, and writes one row per
+PASS Alu, L1 or SVA insertion of every child with at least one genotyped parent: a parent
+in the pedigree whose VCF is among the inputs.
+
+A parent has the insertion when either
+  - the joint VCF genotypes it non-reference at the record of the same class nearest the
+    child's insertion, within --window bp (`<parent>_joint_gt`), or
+  - its own VCF has a record within --window bp, of any class and any FILTER
+    (`<parent>_call_*`, the nearest one; '.' when there is none).
+The second covers the same insertion called with another class in the parent (an SVA is
+often called Alu in one member and SVA in another) and parental calls that joint calling
+genotypes as absent.
+
+`transmission`:
+  inherited_both      both parents have it
+  inherited_father    only the father has it
+  inherited_mother    only the mother has it
+  absent_in_parents   both parents are genotyped, both 0/0 in the joint VCF and neither has
+                      a call: a de novo candidate
+  parent_uncertain    neither parent has it, but one's joint genotype is missing ('.') or
+                      there is no joint record of the class near the insertion
+  parent_ungenotyped  no call in the genotyped parent, and the other is not genotyped
+                      (unknown in the pedigree, or without MEGAnE calls)
+
+`masked` is 1 when the insertion lies in a region of --mask (centromeres, the acrocentric
+short arms' stalks and heterochromatin, with 50 kb on each side): in the cohort's trios,
+calls found in a child alone there were artefacts.
+
+`child_cn` is MEGAnE's copy number (1 heterozygous, 2 homozygous); `child_rescue` the SVA
+rescue rule that added or changed the call (R1 to R5, '.' for none).
+
+Needs only python3 (3.7, the MEGAnE image's).
+"""
+
+import argparse
+import bisect
+import gzip
+import re
+import sys
+from pathlib import Path
+
+CLASSES = ("ALU", "LINE1", "SVA")
+SVTYPE_CLASS = {"SINE/Alu": "ALU", "LINE/L1": "LINE1", "Retroposon/SVA": "SVA"}
+CALL_FIELDS = ("class", "filter", "distance")
+COLUMNS = (["family_id", "child", "father", "mother", "mei_class", "chrom", "pos", "subfamily",
+            "child_filter", "child_cn", "child_cn_conf", "child_rescue",
+            "child_joint_gt", "father_joint_gt", "mother_joint_gt"]
+           + ["%s_call_%s" % (p, f) for p in ("father", "mother") for f in CALL_FIELDS]
+           + ["masked", "transmission"])
+
+
+def die(msg):
+    print("ERROR: " + msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def opener(path):
+    return gzip.open(str(path), "rt") if str(path).endswith(".gz") else open(str(path))
+
+
+def read_pedigree(path, fid):
+    """The family's rows, in file order: barcode -> (father, mother)."""
+    members = {}
+    with open(path) as fh:
+        for index, line in enumerate(fh):
+            if line.startswith("#") or not line.strip():
+                continue
+            cols = line.rstrip("\n\r").split("\t")
+            if index == 0 and cols[0] == "FID":
+                continue
+            if len(cols) < 6:
+                die("pedigree row with %d columns instead of 6: %s" % (len(cols), line.strip()))
+            if cols[0] != fid:
+                continue
+            members[cols[1]] = (cols[2], cols[3])
+    if not members:
+        die("family %s is not in the pedigree %s" % (fid, path))
+    return members
+
+
+def vcf_samples(path):
+    with opener(path) as fh:
+        for line in fh:
+            if line.startswith("#CHROM"):
+                return line.rstrip("\n").split("\t")[9:]
+    return []
+
+
+def read_inputs(indir, label):
+    """{barcode: path} of the members' VCFs, each checked to name its sample."""
+    name = re.compile(r"^(.+)\." + re.escape(label) + r"\.mei\.vcf\.gz$")
+    vcfs = {}
+    for p in sorted(Path(indir).iterdir()):
+        m = name.match(p.name)
+        if not m:
+            continue
+        barcode = m.group(1)
+        samples = vcf_samples(p)
+        if samples != [barcode]:
+            die("%s names its samples %r, not %s" % (p.name, samples, barcode))
+        vcfs[barcode] = p
+    if not vcfs:
+        die("no *.%s.mei.vcf.gz in %s" % (label, indir))
+    return vcfs
+
+
+def parse_info(s):
+    d = {}
+    for kv in s.split(";"):
+        k, sep, v = kv.partition("=")
+        d[k] = v if sep else True
+    return d
+
+
+def info_value(info, key):
+    v = info.get(key)
+    return "." if v in (None, True, "") else v
+
+
+def records(path):
+    """Every record of a MEGAnE VCF: chrom, pos, filter, class (None for other elements), info, and
+    {sample: FORMAT dict}."""
+    samples = []
+    with opener(path) as fh:
+        for line in fh:
+            if line.startswith("##"):
+                continue
+            f = line.rstrip("\n").split("\t")
+            if line.startswith("#"):
+                samples = f[9:]
+                continue
+            if len(f) < 10:
+                continue
+            info = parse_info(f[7])
+            keys = f[8].split(":")
+            fmt = {s: dict(zip(keys, v.split(":"))) for s, v in zip(samples, f[9:])}
+            yield {"chrom": f[0], "pos": int(f[1]), "filter": f[6],
+                   "class": SVTYPE_CLASS.get(info.get("SVTYPE")), "info": info, "fmt": fmt}
+
+
+def index_records(recs):
+    """chrom -> (positions, records), sorted by position."""
+    by_chrom = {}
+    for r in recs:
+        by_chrom.setdefault(r["chrom"], []).append(r)
+    out = {}
+    for chrom, rs in by_chrom.items():
+        rs.sort(key=lambda r: r["pos"])
+        out[chrom] = ([r["pos"] for r in rs], rs)
+    return out
+
+
+def nearest(index, chrom, pos, window, cls=None):
+    """The record within window bp of pos nearest to it, of class cls when given. On a tie, a record
+    of class cls first, then a PASS one. None when there is none."""
+    if chrom not in index:
+        return None
+    positions, rs = index[chrom]
+    lo = bisect.bisect_left(positions, pos - window)
+    hi = bisect.bisect_right(positions, pos + window)
+    near = [r for r in rs[lo:hi] if cls is None or r["class"] == cls]
+    if not near:
+        return None
+    return min(near, key=lambda r: (abs(r["pos"] - pos), r["class"] != cls, r["filter"] != "PASS", r["pos"]))
+
+
+def read_mask(path):
+    """chrom -> [(start, end)] of the BED's intervals."""
+    mask = {}
+    with opener(path) as fh:
+        for line in fh:
+            if not line.strip() or line.startswith("#"):
+                continue
+            f = line.rstrip("\n").split("\t")
+            mask.setdefault(f[0], []).append((int(f[1]), int(f[2])))
+    return mask
+
+
+def masked(mask, chrom, pos):
+    """1-based pos in an interval of the mask, which has a few intervals per chromosome."""
+    return any(s < pos <= e for s, e in mask.get(chrom, ()))
+
+
+def gt_of(fmt, sample):
+    return fmt.get(sample, {}).get("GT", ".") or "."
+
+
+def alleles(gt):
+    return gt.replace("|", "/").split("/")
+
+
+def chrom_key(chrom):
+    c = chrom[3:] if chrom.startswith("chr") else chrom
+    if c.isdigit():
+        return (0, int(c), "")
+    return (1, {"X": 0, "Y": 1, "M": 2, "MT": 2}.get(c, 3), c)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--family", required=True)
+    ap.add_argument("--pedigree", required=True)
+    ap.add_argument("--input-dir", required=True, help="the members' per-sample MEGAnE VCFs")
+    ap.add_argument("--joint", required=True, help="the family's joint-called MEGAnE VCF")
+    ap.add_argument("--mask", required=True, help="BED of the regions whose calls are flagged")
+    ap.add_argument("--label", required=True, help="mei_label, in the input names")
+    ap.add_argument("--window", type=int, default=100)
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+
+    members = read_pedigree(a.pedigree, a.family)
+    vcfs = read_inputs(a.input_dir, a.label)
+    strangers = sorted(set(vcfs) - set(members))
+    if strangers:
+        die("%s not in family %s" % (", ".join(strangers), a.family))
+    joint_samples = vcf_samples(a.joint)
+    if sorted(joint_samples) != sorted(vcfs):
+        die("the joint VCF's samples %s are not the members' %s" % (sorted(joint_samples), sorted(vcfs)))
+
+    def parent(barcode, which):
+        p = members[barcode][which]
+        return p if p in vcfs else "."
+
+    children = [s for s in members if s in vcfs and (parent(s, 0) != "." or parent(s, 1) != ".")]
+    parents = {p for c in children for p in (parent(c, 0), parent(c, 1)) if p != "."}
+
+    calls = {p: index_records(records(vcfs[p])) for p in parents}
+    joint = index_records(r for r in records(a.joint) if r["class"] is not None)
+    mask = read_mask(a.mask)
+
+    rows = []
+    for order, child in enumerate(children):
+        father, mother = parent(child, 0), parent(child, 1)
+        for rec in records(vcfs[child]):
+            if rec["filter"] != "PASS" or rec["class"] is None:
+                continue
+            cls, chrom, pos, info = rec["class"], rec["chrom"], rec["pos"], rec["info"]
+            jrec = nearest(joint, chrom, pos, a.window, cls)
+            row = [a.family, child, father, mother, cls, chrom, str(pos),
+                   info_value(info, "MEI").split(",")[0], rec["filter"],
+                   rec["fmt"][child].get("CN", "."), info_value(info, "CN_conf"),
+                   info_value(info, "RESCUE"), gt_of(jrec["fmt"], child) if jrec else "."]
+            state = {}
+            call_cols = []
+            for p in (father, mother):
+                if p == ".":
+                    row.append(".")
+                    call_cols += ["."] * len(CALL_FIELDS)
+                    state[p] = "ungenotyped"
+                    continue
+                jgt = gt_of(jrec["fmt"], p) if jrec else "."
+                row.append(jgt)
+                hit = nearest(calls[p], chrom, pos, a.window)
+                call_cols += ([hit["class"] or "OTHER", hit["filter"], str(abs(hit["pos"] - pos))]
+                              if hit else ["."] * len(CALL_FIELDS))
+                if "1" in alleles(jgt) or hit is not None:
+                    state[p] = "has"
+                elif alleles(jgt) == ["0", "0"]:
+                    state[p] = "absent"
+                else:
+                    state[p] = "uncertain"
+            row += call_cols
+            row.append("1" if masked(mask, chrom, pos) else "0")
+            sf, sm = state[father], state[mother]
+            if sf == "has" and sm == "has":
+                label = "inherited_both"
+            elif sf == "has":
+                label = "inherited_father"
+            elif sm == "has":
+                label = "inherited_mother"
+            elif "ungenotyped" in (sf, sm):
+                label = "parent_ungenotyped"
+            elif sf == "absent" and sm == "absent":
+                label = "absent_in_parents"
+            else:
+                label = "parent_uncertain"
+            row.append(label)
+            rows.append(((order, chrom_key(chrom), pos, CLASSES.index(cls)), row))
+    rows.sort(key=lambda r: r[0])
+
+    counts = {}
+    n_candidates = 0
+    with open(a.out, "w") as out:
+        out.write("\t".join(COLUMNS) + "\n")
+        for _key, row in rows:
+            out.write("\t".join(row) + "\n")
+            counts[row[-1]] = counts.get(row[-1], 0) + 1
+            if row[-1] == "absent_in_parents" and row[-2] == "0":
+                n_candidates += 1
+
+    summary = ", ".join("%d %s" % (n, k) for k, n in sorted(counts.items())) or "no rows"
+    print("Family %s: %d children with a genotyped parent, %d PASS insertions: %s; "
+          "%d de novo candidates outside the mask"
+          % (a.family, len(children), len(rows), summary, n_candidates))
+
+
+if __name__ == "__main__":
+    main()
