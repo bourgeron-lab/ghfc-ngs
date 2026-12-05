@@ -135,8 +135,9 @@ script, `modules/freq/scripts/freq_tables` (subcommands `mask`, `family`, `cohor
   - **From scratch** when there is no previous version, with `freq_rebuild: true`, or when a mask
     or share to subtract is gone or has changed (a re-called gVCF). Then every current mask is
     added to zero.
-  - 1 CPU; 16 GB, 8 GB more on each retry: one chromosome of int32 arrays at a time, the
-    previous and the new, peaked at 8.7 GB at 46 genomes.
+  - 1 CPU; 24 GB, 8 GB more on each retry: one stratum's int32 arrays of one chromosome at a
+    time, the previous and the new, peaked at 8.7 GB at 46 genomes before the strata, and at
+    17.5 GB from scratch at 1,199 families with them (section 11).
 
 ## 5. What reruns (the planner)
 
@@ -401,6 +402,14 @@ multi-chromosome parts with indels, families taken out and a previous `counts.pa
 back, the two summings gave identical tables.
 
 Expected for about 2,000 families: 6 to 7 GB for chr1's counts, plus the AN arrays of one
-stratum and up to 4 GB of cached masks, so the current 16 GB (24 GB on a retry) holds. A build
-from scratch computes about 6,000 masks' AN; scaled from section 10's 46 genomes, 4 to 11 hours
-on one core within the 24 h limit. An update adds or removes a few families and takes minutes.
+stratum and up to 4 GB of cached masks. A build from scratch computes about 6,000 masks' AN;
+scaled from section 10's 46 genomes, 4 to 11 hours on one core within the 24 h limit. An update
+adds or removes a few families and takes minutes.
+
+Measured on the first build from scratch, 1,199 families and 2,613 counted genomes (2026-12-05):
+the step's 16 GB at the time ran out on chr2, and the retry at 24 GB peaked at 17.5 GB. The AN
+arrays weigh more than the counts: the 5 ancestry strata keep 10 chromosome-long int32 arrays at
+once, about 10 GB on chr1, plus the cached masks. That depends on the chromosome length and the
+strata, not on the number of families, so the step now asks 24 GB from the first try. Chromosomes
+took 34 to 49 minutes each for chr1 to chr3, about 5.5 Mb of genome a minute: about 9 hours for
+the genome.
