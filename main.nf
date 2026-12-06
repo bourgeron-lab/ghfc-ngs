@@ -3049,10 +3049,10 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             }
             def gq_key = gq_inputs == null ? 'none' :
                 "${params.genomeqc_label}@${java.security.MessageDigest.getInstance('SHA-256').digest(gq_inputs.getBytes('UTF-8')).encodeHex().toString().take(16)}".toString()
-            // cohort_qc: the version of the cohort pass's per-child QC, so that new columns
-            // regather tables built before them
+            // cohort_qc: the version of the cohort pass's per-child QC, so that new columns or
+            // rules regather tables built before them (v3: NOT_PARENT children out of the reference)
             def cohort_settings = settings + [cohort: params.cohort_name.toString(), sampleqc_flags: qc_key,
-                                              genomeqc_samples: gq_key, cohort_qc: 'v2']
+                                              genomeqc_samples: gq_key, cohort_qc: 'v3']
             denovo.cohort_snapshot = InputsSnapshot.render(cohort_settings, cohort_rows)
             def cohort_prefix = "${params.data}/cohorts/${params.cohort_name}/denovo/${params.cohort_name}.${label}"
             def cohort_exist = ['dnm', 'qc'].every { kind -> new File("${cohort_prefix}.${kind}.tsv").length() > 0 }

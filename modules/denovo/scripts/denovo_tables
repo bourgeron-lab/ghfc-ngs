@@ -47,10 +47,12 @@ cohort
       it means something against the child's class only;
     - an expected germline share: the reference's median strict count over the child's, at most
       1; the share of its strict candidates that can be germline when its count is high.
-    qc_flags: CELL_LINE (from the genome QC), NOT_GERMLINE_LIKE (a high count whose paternal
-    share differs from the reference's with p < NOT_GERMLINE_P over MIN_PHASED phased SNVs or
-    more), SPECTRUM_OFF (cosine under SPECTRUM_COSINE_MIN over SPECTRUM_MIN_SNV strict SNVs or
-    more).
+    qc_flags: CELL_LINE (from the genome QC), NOT_PARENT (sampleqc's NOT_PARENT between the
+    child and its recorded father or mother: the true parent's transmitted variants read as de
+    novo, so the child is left out of every reference, as a cell line is), NOT_GERMLINE_LIKE (a
+    high count whose paternal share differs from the reference's with p < NOT_GERMLINE_P over
+    MIN_PHASED phased SNVs or more), SPECTRUM_OFF (cosine under SPECTRUM_COSINE_MIN over
+    SPECTRUM_MIN_SNV strict SNVs or more).
 
 Flags (column flags, comma-separated; '.' when none)
     LCR, TR_HOMOPOLYMER, SEGDUP, SATELLITE, LOWMAP, BLACKLIST, CENTROMERE
@@ -1028,8 +1030,22 @@ def cmd_cohort(args):
         q["_profile"] = profiles.get((q["family_id"], q["child"]))
         q["_cell_line"] = "CELL_LINE" in gflags
 
-    # The reference of each class: its children with a rate, not from a cell line. A class too
-    # small for its own is held to the fixed range, and its germline profile is the cohort's
+    # A child whose recorded father or mother is not its parent (sampleqc's NOT_PARENT on the pair):
+    # every variant the true parent gave it reads as de novo, by the thousand. Not mutations, and
+    # left out of the reference as a cell line is
+    sampleqc_flags = read_tsv(args.sampleqc_flags)[1] if args.sampleqc_flags else []
+    not_parent = set()
+    for f in sampleqc_flags:
+        if f.get("flag") == "NOT_PARENT":
+            not_parent.add((f.get("family_id") or "", frozenset((f.get("sample_a"), f.get("sample_b")))))
+    for q in qc:
+        q["_not_parent"] = any((family, frozenset((q["child"], parent))) in not_parent
+                               for parent in (q["father"], q["mother"]) if parent and parent != "0"
+                               for family in (q["family_id"], ""))
+
+    # The reference of each class: its children with a rate, not from a cell line nor with a wrong
+    # parent. A class too small for its own is held to the fixed range, and its germline profile is
+    # the cohort's
     def reference_of(children):
         rates = [q["rate_per_gb"] for q in children if q["rate_per_gb"] is not None]
         ref = {"n": len(rates)}
@@ -1044,14 +1060,13 @@ def cmd_cohort(args):
         counts = [q["n_strict"] for q in children if q["rate_per_gb"] is not None]
         ref["median_strict"] = statistics.median(counts) if counts else None
         return ref
-    clean = [q for q in qc if not q["_cell_line"]]
+    clean = [q for q in qc if not q["_cell_line"] and not q["_not_parent"]]
     whole = reference_of(clean)
     by_class = {}
     for q in clean:
         by_class.setdefault(q["seq_class"], []).append(q)
     references = {cls: reference_of(children) for cls, children in by_class.items()}
 
-    sampleqc_flags = read_tsv(args.sampleqc_flags)[1] if args.sampleqc_flags else []
     for q in qc:
         trio = {q["child"], q["father"], q["mother"]}
         q["sampleqc_flags"] = ";".join(sorted({f"{f['flag']}({f['sample_a']},{f['sample_b']})" for f in sampleqc_flags
@@ -1070,8 +1085,11 @@ def cmd_cohort(args):
                    "low" if rate < low else "ok")
 
         qflags = ["CELL_LINE"] if q["_cell_line"] else []
+        if q["_not_parent"]:
+            qflags.append("NOT_PARENT")
         p = q.pop("_profile")
         q.pop("_cell_line")
+        q.pop("_not_parent")
         if p:
             phased = p["paternal"] + p["maternal"]
             q["n_phased_strict_snv"] = phased
