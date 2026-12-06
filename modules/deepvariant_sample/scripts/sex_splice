@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Rebuild a sample's gVCF and VCF from the ones it has and a new call of chrX and chrY.
+
+A sample called before chrX and chrY were genotyped haploid is not called again in full: only
+those two contigs are (make_examples --regions), and this script writes the files a whole call
+would have given - the old records of every other contig, the new records of the re-called ones,
+in the order of the header's contigs. A regional DeepVariant call gives, on its contigs, the
+records of a whole-genome call byte for byte, so nothing is lost by it.
+
+  sex_splice --sample S --old-gvcf old.g.vcf.gz --old-vcf old.vcf.gz \\
+             --new-gvcf new.g.vcf.gz --new-vcf new.vcf.gz \\
+             --contigs chrX,chrY --haploid chrX,chrY --par-bed GRCh38.par.bed \\
+             --out-dir spliced --before-dir before --report report.json
+
+Writes <out-dir>/S.g.vcf.gz and S.vcf.gz with their .tbi, <before-dir>/S.sexchr_before.vcf.gz
+(the old variant records of the re-called contigs, to see what changed; a few MB, where their
+gVCF records are 150 MB and a diploid call of the two contigs gives them again exactly), and
+the report. Every input is bgzipped and tabix-indexed. Needs tabix, bgzip and
+bcftools on PATH.
+
+Nothing is written over an input. The script stops, before or after writing, when:
+  - the old gVCF is not a DeepVariant one, or a file's sample is not --sample;
+  - old and new do not have the same contigs, or define a FORMAT, INFO or FILTER differently;
+  - the new call is not the old one made again: under 99% of the variant records of the
+    re-called contigs are in both, under 99% of the shared ones in the PARs have the same
+    genotype (another CRAM, another sample), or the gVCFs do not cover the same bases;
+  - a heterozygous genotype is left on a haploid contig outside the PARs;
+  - the new VCF and gVCF disagree on the variant records;
+  - the files written do not hold, contig by contig, exactly the records they were built from.
+
+Python 3.6, standard library only.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+
+PROVENANCE = "##ghfc_ngs_sex_recall="
+MIN_SITE_CONCORDANCE = 0.99
+MIN_PAR_GT_CONCORDANCE = 0.99
+
+
+def die(msg):
+    print("ERROR: " + msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def run(cmd, **kw):
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE, universal_newlines=True, **kw)
+
+
+def header(path):
+    p = run(["tabix", "-H", path])
+    lines = [l.rstrip("\n") for l in p.stdout]
+    if p.wait() != 0 or not lines or not lines[-1].startswith("#CHROM"):
+        die("cannot read the header of {}".format(path))
+    return lines
+
+
+def contigs(lines):
+    out = []
+    for l in lines:
+        m = re.match(r"##contig=<ID=([^,>]+)(?:,length=(\d+))?", l)
+        if m:
+            out.append((m.group(1), int(m.group(2) or 0)))
+    return out
+
+
+def definitions(lines):
+    """(kind, ID) -> (Number, Type) of the FORMAT, INFO and FILTER lines."""
+    out = {}
+    for l in lines:
+        m = re.match(r"##(FORMAT|INFO|FILTER)=<ID=([^,>]+)(.*)>$", l)
+        if m:
+            number = re.search(r"Number=([^,>]+)", m.group(3))
+            kind = re.search(r"Type=([^,>]+)", m.group(3))
+            out[(m.group(1), m.group(2))] = (number.group(1) if number else None, kind.group(1) if kind else None)
+    return out
+
+
+def sample_of(lines):
+    cols = lines[-1].split("\t")
+    return cols[9:] if len(cols) > 9 else []
+
+
+def read_par(path):
+    par = {}
+    with open(path) as fh:
+        for line in fh:
+            c = line.split()
+            if len(c) >= 3:
+                par.setdefault(c[0], []).append((int(c[1]) + 1, int(c[2])))  # to 1-based inclusive
+    return par
+
+
+def in_par(par, chrom, pos):
+    return any(a <= pos <= b for a, b in par.get(chrom, ()))
+
+
+def bed_of(names, lengths, path):
+    with open(path, "w") as fh:
+        for name in names:
+            fh.write("{}\t0\t{}\n".format(name, max(lengths[name], 1)))
+    return path
+
+
+def records(path, bed):
+    """The records of the contigs of a BED, in file order, as a stream of lines."""
+    p = run(["tabix", path, "-R", bed])
+    for line in p.stdout:
+        yield line
+    if p.wait() != 0:
+        die("tabix failed on {}".format(path))
+
+
+def digest(path, bed):
+    """(md5, record count) of the records of the contigs of a BED."""
+    h, n = hashlib.md5(), 0
+    for line in records(path, bed):
+        h.update(line.encode())
+        n += 1
+    return h.hexdigest(), n
+
+
+def is_het(gt):
+    a = gt.replace("|", "/").split("/")
+    return len(a) == 2 and "." not in a and a[0] != a[1]
+
+
+def scan_vcf(path, bed, par):
+    """(chrom, pos, ref, alt) -> GT of a VCF's records, its heterozygous counts by contig and PAR,
+    and its records by contig."""
+    calls, hets, counts = {}, {}, {}
+    for line in records(path, bed):
+        f = line.rstrip("\n").split("\t")
+        gt = f[9].split(":", 1)[0] if len(f) > 9 else "."
+        calls[(f[0], int(f[1]), f[3], f[4])] = gt
+        counts[f[0]] = counts.get(f[0], 0) + 1
+        if is_het(gt):
+            key = (f[0], "PAR" if in_par(par, f[0], int(f[1])) else "nonPAR")
+            hets[key] = hets.get(key, 0) + 1
+    return calls, hets, counts
+
+
+def scan_gvcf(path, bed):
+    """Per contig: bases covered by the records, and how many records are not reference blocks."""
+    covered, variants = {}, {}
+    for line in records(path, bed):
+        f = line.split("\t", 9)
+        end = re.search(r"(?:^|;)END=(\d+)", f[7])
+        length = (int(end.group(1)) - int(f[1]) + 1) if end else len(f[3])
+        covered[f[0]] = covered.get(f[0], 0) + length
+        if f[4] != "<*>":
+            variants[f[0]] = variants.get(f[0], 0) + 1
+    return covered, variants
+
+
+def write_vcf(out, head, sources):
+    """A bgzipped, indexed VCF: the header lines, then each (path, bed) source's records in turn."""
+    with open(out, "wb") as fh:
+        bgzip = subprocess.Popen(["bgzip", "-c"], stdin=subprocess.PIPE, stdout=fh)
+        bgzip.stdin.write(("\n".join(head) + "\n").encode())
+        bgzip.stdin.flush()
+        for path, bed in sources:
+            if subprocess.call(["tabix", path, "-R", bed], stdout=bgzip.stdin) != 0:
+                die("tabix failed on {}".format(path))
+        bgzip.stdin.close()
+        if bgzip.wait() != 0:
+            die("bgzip failed writing {}".format(out))
+    if subprocess.call(["tabix", "-f", "-p", "vcf", out]) != 0:
+        die("cannot index {}".format(out))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for name in ("sample", "old-gvcf", "old-vcf", "new-gvcf", "new-vcf", "contigs", "par-bed", "out-dir", "before-dir", "report"):
+        ap.add_argument("--" + name, required=True)
+    ap.add_argument("--haploid", default="", help="the re-called contigs genotyped haploid, comma-separated; empty for none")
+    a = ap.parse_args()
+
+    recalled = [c for c in a.contigs.split(",") if c]
+    haploid = [c for c in a.haploid.split(",") if c]
+    if not recalled or not set(haploid) <= set(recalled):
+        die("--contigs must name the re-called contigs, and --haploid some of them")
+    par = read_par(a.par_bed)
+    for d in (a.out_dir, a.before_dir):
+        os.makedirs(d, exist_ok=True)
+
+    heads = {k: header(getattr(a, k)) for k in ("old_gvcf", "old_vcf", "new_gvcf", "new_vcf")}
+
+    # --- the four files are one sample's DeepVariant calls on one reference ---------------------
+    if not any(l.startswith("##DeepVariant_version=") for l in heads["old_gvcf"]):
+        die("{} has no ##DeepVariant_version line: not a gVCF this pipeline called".format(a.old_gvcf))
+    for k, h in heads.items():
+        if sample_of(h) != [a.sample]:
+            die("{}: its sample is {}, not {}".format(getattr(a, k), ",".join(sample_of(h)) or "none", a.sample))
+    ref_contigs = contigs(heads["old_gvcf"])
+    for k, h in heads.items():
+        if contigs(h) != ref_contigs:
+            die("{} does not have the contigs of {}: another reference".format(getattr(a, k), a.old_gvcf))
+    lengths = dict(ref_contigs)
+    order = [name for name, _ in ref_contigs]
+    missing = [c for c in recalled if c not in lengths]
+    if missing:
+        die("contigs not in the header: {}".format(",".join(missing)))
+    for old, new in (("old_gvcf", "new_gvcf"), ("old_vcf", "new_vcf")):
+        d_old, d_new = definitions(heads[old]), definitions(heads[new])
+        clash = sorted("{} {}".format(*key) for key in d_old if key in d_new and d_old[key] != d_new[key])
+        if clash:
+            die("{} and {} define {} differently".format(getattr(a, old), getattr(a, new), ", ".join(clash)))
+
+    kept = [c for c in order if c not in recalled]
+    bed_recalled = bed_of([c for c in order if c in recalled], lengths, os.path.join(a.out_dir, "recalled.bed"))
+    bed_kept = bed_of(kept, lengths, os.path.join(a.out_dir, "kept.bed"))
+
+    # --- the new call is the old one made again --------------------------------------------------
+    old_calls, old_hets, _ = scan_vcf(a.old_vcf, bed_recalled, par)
+    new_calls, new_hets, n_vcf = scan_vcf(a.new_vcf, bed_recalled, par)
+    shared = set(old_calls) & set(new_calls)
+    union = set(old_calls) | set(new_calls)
+    site_concordance = len(shared) / float(len(union)) if union else 1.0
+    par_shared = [k for k in shared if in_par(par, k[0], k[1])]
+    par_same = sum(1 for k in par_shared if old_calls[k] == new_calls[k])
+    par_concordance = par_same / float(len(par_shared)) if par_shared else 1.0
+    old_cov, _ = scan_gvcf(a.old_gvcf, bed_recalled)
+    new_cov, new_gvcf_variants = scan_gvcf(a.new_gvcf, bed_recalled)
+    left = {c: new_hets.get((c, "nonPAR"), 0) for c in haploid}
+
+    report = {
+        "sample": a.sample, "contigs": recalled, "haploid_contigs": haploid,
+        "variant_records": {"old": len(old_calls), "new": len(new_calls), "shared": len(shared)},
+        "site_concordance": round(site_concordance, 6),
+        "par_genotype_concordance": round(par_concordance, 6), "par_shared_records": len(par_shared),
+        "covered_bases": {c: {"old": old_cov.get(c, 0), "new": new_cov.get(c, 0)} for c in recalled},
+        "heterozygous_outside_par": {c: {"old": old_hets.get((c, "nonPAR"), 0), "new": new_hets.get((c, "nonPAR"), 0)} for c in recalled},
+        "heterozygous_in_par": {c: {"old": old_hets.get((c, "PAR"), 0), "new": new_hets.get((c, "PAR"), 0)} for c in recalled},
+    }
+    if site_concordance < MIN_SITE_CONCORDANCE:
+        die("only {:.1%} of the variant records of {} are in both the old and the new call: not the same call made again".format(
+            site_concordance, ",".join(recalled)))
+    if par_concordance < MIN_PAR_GT_CONCORDANCE:
+        die("only {:.1%} of the shared PAR records have the same genotype in the old and the new call: another sample or CRAM".format(par_concordance))
+    for c in recalled:
+        if old_cov.get(c, 0) != new_cov.get(c, 0):
+            die("{}: the new gVCF covers {} bases and the old one {}".format(c, new_cov.get(c, 0), old_cov.get(c, 0)))
+    if any(left.values()):
+        die("heterozygous genotypes left outside the PARs on a haploid contig: {}".format(
+            ", ".join("{} {}".format(c, n) for c, n in sorted(left.items()) if n)))
+    for c in recalled:
+        if n_vcf.get(c, 0) != new_gvcf_variants.get(c, 0):
+            die("{}: the new VCF has {} records and the new gVCF {} variant records".format(c, n_vcf.get(c, 0), new_gvcf_variants.get(c, 0)))
+
+    # --- write: the old header with the provenance line, the records by runs of contigs ---------
+    line = "{}contigs={};haploid={}".format(PROVENANCE, ",".join(recalled), ",".join(haploid) or "none")
+    runs = []      # consecutive contigs from one source
+    for c in order:
+        source = "new" if c in recalled else "old"
+        if runs and runs[-1][0] == source:
+            runs[-1][1].append(c)
+        else:
+            runs.append((source, [c]))
+    outputs = {}
+    for kind, suffix in (("gvcf", "g.vcf.gz"), ("vcf", "vcf.gz")):
+        old, new = getattr(a, "old_" + kind), getattr(a, "new_" + kind)
+        old_head, new_head = heads["old_" + kind], heads["new_" + kind]
+        extra = [l for l in new_head if re.match(r"##(FORMAT|INFO|FILTER)=", l) and
+                 re.match(r"##(FORMAT|INFO|FILTER)=<ID=([^,>]+)", l).groups() not in definitions(old_head)]
+        head = [l for l in old_head[:-1] if not l.startswith(PROVENANCE)] + extra + [line, old_head[-1]]
+        sources = []
+        for i, (source, names) in enumerate(runs):
+            bed = bed_of(names, lengths, os.path.join(a.out_dir, "run{}.{}.bed".format(i, kind)))
+            sources.append((new if source == "new" else old, bed))
+        out = os.path.join(a.out_dir, "{}.{}".format(a.sample, suffix))
+        write_vcf(out, head, sources)
+        outputs[kind] = out
+        before = os.path.join(a.before_dir, "{}.sexchr_before.{}".format(a.sample, suffix))
+        if kind == "vcf":
+            write_vcf(before, old_head, [(old, bed_recalled)])
+
+        # --- what was written is what it was built from ---------------------------------------
+        if kept:
+            want, got = digest(old, bed_kept), digest(out, bed_kept)
+            if want != got:
+                die("{}: the contigs that were not re-called differ from {} ({} records against {})".format(out, old, got[1], want[1]))
+            report.setdefault("kept_records", {})[kind] = got[1]
+        want, got = digest(new, bed_recalled), digest(out, bed_recalled)
+        if want != got:
+            die("{}: the re-called contigs differ from {} ({} records against {})".format(out, new, got[1], want[1]))
+        report.setdefault("recalled_records", {})[kind] = got[1]
+        if kind == "vcf" and digest(before, bed_recalled) != digest(old, bed_recalled):
+            die("{} does not hold the old records of the re-called contigs".format(before))
+        if subprocess.call(["bgzip", "-t", out]) != 0:
+            die("{} is not a whole bgzip file".format(out))
+    for f in os.listdir(a.out_dir):
+        if f.endswith(".bed"):
+            os.remove(os.path.join(a.out_dir, f))
+
+    with open(a.report, "w") as fh:
+        json.dump(report, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    print("spliced {}: {} variant records on {} ({} shared with the old call), heterozygous outside the PARs {} -> {}".format(
+        a.sample, len(new_calls), ",".join(recalled), len(shared),
+        sum(v["old"] for v in report["heterozygous_outside_par"].values()),
+        sum(v["new"] for v in report["heterozygous_outside_par"].values())))
+
+
+if __name__ == "__main__":
+    main()

@@ -12,6 +12,12 @@ process POSTPROCESS_VARIANTS {
 
     <barcode>.ploidy.json holds the decision, and is the only record of it: no file name and no
     header says how chrX and chrY were called.
+
+    As POSTPROCESS_VARIANTS_SEX (workflows/deepvariant_sex_recall.nf) it writes chrX and chrY
+    called again for a sample that has its gVCF: regions limits the output to them, and suffix
+    names the files <barcode>.sexrecall.*, which no publishDir pattern below matches. They must
+    not be published: under the sample's own names they would replace its whole-genome files
+    with two contigs.
     */
 
     tag "$barcode"
@@ -33,16 +39,21 @@ process POSTPROCESS_VARIANTS {
     tuple val(barcode), path(called_variants), path(gvcf_records), path(call_variant_outputs), val(decision)
     val ref
     path par_bed
+    val shards    // the number of make_examples shards
+    val regions   // '' for the whole genome, or the contigs called, as --regions takes them
+    val suffix    // '' for the sample's own files, '.sexrecall' for a call of chrX and chrY alone
 
     output:
-    tuple val(barcode), path("${barcode}.vcf.gz"), path("${barcode}.vcf.gz.tbi"), emit: vcf
-    tuple val(barcode), path("${barcode}.g.vcf.gz"), path("${barcode}.g.vcf.gz.tbi"), emit: gvcf
-    tuple val(barcode), path("${barcode}.ploidy.json"), emit: record
+    tuple val(barcode), path("${prefix}.vcf.gz"), path("${prefix}.vcf.gz.tbi"), emit: vcf
+    tuple val(barcode), path("${prefix}.g.vcf.gz"), path("${prefix}.g.vcf.gz.tbi"), emit: gvcf
+    tuple val(barcode), path("${prefix}.ploidy.json"), emit: record
 
     script:
-    num_threads = params.deepvariant_threads
+    num_threads = shards as int
+    prefix = "${barcode}${suffix}"
     def haploid = Karyotype.contigsArg(decision)
     def haploid_args = haploid ? "--haploid_contigs \"${haploid}\" --par_regions_bed ${par_bed}" : ''
+    def regions_arg = regions ? "--regions \"${regions}\"" : ''
     """
     ulimit -v unlimited
 
@@ -53,30 +64,31 @@ process POSTPROCESS_VARIANTS {
     /opt/deepvariant/bin/postprocess_variants \\
         --ref ${ref} \\
         --infile call_variants_output@1.tfrecord.gz \\
-        --outfile ${barcode}.vcf.gz \\
+        --outfile ${prefix}.vcf.gz \\
         --cpus "${num_threads}" \\
         --small_model_cvo_records make_examples_call_variant_outputs.tfrecord@${num_threads}.gz \\
-        --gvcf_outfile ${barcode}.g.vcf.gz \\
-        --nonvariant_site_tfrecord_path gvcf.tfrecord@${num_threads}.gz ${haploid_args}
+        --gvcf_outfile ${prefix}.g.vcf.gz \\
+        --nonvariant_site_tfrecord_path gvcf.tfrecord@${num_threads}.gz ${haploid_args} ${regions_arg}
     
     # Index the output files only if index doesn't exist
-    if [[ ! -f ${barcode}.vcf.gz.tbi ]]; then
-        tabix -p vcf ${barcode}.vcf.gz
+    if [[ ! -f ${prefix}.vcf.gz.tbi ]]; then
+        tabix -p vcf ${prefix}.vcf.gz
     fi
     
-    if [[ ! -f ${barcode}.g.vcf.gz.tbi ]]; then
-        tabix -p vcf ${barcode}.g.vcf.gz
+    if [[ ! -f ${prefix}.g.vcf.gz.tbi ]]; then
+        tabix -p vcf ${prefix}.g.vcf.gz
     fi
 
-    ${InputsSnapshot.decodeCommand(Karyotype.record(barcode, decision, 'call'), "${barcode}.ploidy.json")}
+    ${InputsSnapshot.decodeCommand(Karyotype.record(barcode, decision, 'call'), "${prefix}.ploidy.json")}
     """
     
     stub:
+    prefix = "${barcode}${suffix}"
     """
-    touch ${barcode}.vcf.gz
-    touch ${barcode}.vcf.gz.tbi
-    touch ${barcode}.g.vcf.gz
-    touch ${barcode}.g.vcf.gz.tbi
-    ${InputsSnapshot.decodeCommand(Karyotype.record(barcode, decision, 'call', true), "${barcode}.ploidy.json")}
+    touch ${prefix}.vcf.gz
+    touch ${prefix}.vcf.gz.tbi
+    touch ${prefix}.g.vcf.gz
+    touch ${prefix}.g.vcf.gz.tbi
+    ${InputsSnapshot.decodeCommand(Karyotype.record(barcode, decision, 'call', true), "${prefix}.ploidy.json")}
     """
 }
