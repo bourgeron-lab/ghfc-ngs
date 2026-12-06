@@ -29,7 +29,7 @@ This is a Nextflow implementation of the GHFC WGS family-based variant calling p
 
 ## Requirements
 
-- Nextflow 24.10.5 or 25.10.4, the two versions CI tests (25.10.4 is the cluster's)
+- Nextflow 24.10.5 or 25.10.4, the two versions CI tests (25.10.4 is the cluster's). A Nextflow older than 24.10 is refused when the run starts (`manifest.nextflowVersion`)
 - SLURM workload manager (for cluster execution)
 - Apptainer or Singularity (recommended for containerized execution)
 - A pedigree file in TSV format

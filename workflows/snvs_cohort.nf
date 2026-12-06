@@ -1,7 +1,6 @@
 /*
  * SNVs Cohort Workflow
  * Merges all family common_gt.bcf files into a cohort-level BCF
- * Concatenates all family DNM TSV files into a cohort-level TSV
  */
 
 // Include modules
