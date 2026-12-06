@@ -1041,7 +1041,11 @@ family and cohort tasks run in the sample QC image; parent of origin in `fclique
     candidates (`n_indel_candidates`, `indel_per_snv`, `indel_1bp_share`, `indel_ins_share`,
     `indel_tr_share`), which depends on read length; and `expected_germline_share`, the
     reference's median strict count over the child's, at most 1.
-  - `qc_flags`: `CELL_LINE`; `NOT_GERMLINE_LIKE`, a `high` child whose paternal share is below
+  - A child whose recorded father or mother is not its parent (the sampleqc flag `NOT_PARENT` on
+    the pair) is left out of every reference too: the true parent's transmitted variants read as
+    de novo, by the thousand. On one real child, 1,415 strict candidates per callable Gb against
+    a class median of 28.
+  - `qc_flags`: `CELL_LINE`; `NOT_PARENT`; `NOT_GERMLINE_LIKE`, a `high` child whose paternal share is below
     the reference's with p < 0.001 over 20 phased SNVs or more; `SPECTRUM_OFF`, a cosine under
     0.85 over 30 strict SNVs or more. On dataset_paper_20251010 the spectrum is a weak signal
     (the clean children's 1st percentile is 0.90; the most extreme cell line reads 0.88), the

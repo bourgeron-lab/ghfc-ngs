@@ -329,6 +329,10 @@ for q in qc:
     # Matched on the samples: C1 and C2 share F with the flag (FAM2 reuses the same names)
     if q["sampleqc_flags"] != "NOT_PARENT(C1,F)":
         sys.exit(f"FAIL: sampleqc flags {q['family_id']} {q['child']} {q['sampleqc_flags']}")
+    # NOT_PARENT as a QC flag: only the child of the pair, and only in the flag's family
+    expected = "NOT_PARENT" if (q["family_id"], q["child"]) == ("FAM1", "C1") else "."
+    if q["qc_flags"] != expected:
+        sys.exit(f"FAIL: qc_flags {q['family_id']} {q['child']} {q['qc_flags']}, expected {expected}")
 print("cohort: ok")
 EOF
 
@@ -353,6 +357,24 @@ if int(c1["n_indel_candidates"]) < 1 or c1["indel_1bp_share"] != "1.0000":
 if c2["n_strict"] != "0" and c2["expected_germline_share"] != "1.0000":
     sys.exit(f"FAIL: C2 expected germline share {c2['expected_germline_share']}")
 print("cohort with genome QC: ok")
+EOF
+
+# A child whose recorded father is not its father (NOT_PARENT C1-F), neither from a cell line: C1
+# leaves the reference, so the reference's median strict count is C2's 2, not 3 with C1's 4, and
+# C1's expected germline share is 2/4
+printf 'sample\tseq_class\tflags\nC1\trl151\t.\nC2\trl151\t.\n' > gq_clean.tsv
+python3 "${script}" cohort --dnm FAM1.t.dnm.tsv --qc FAM1.t.qc.tsv --genomeqc-samples gq_clean.tsv \
+    --sampleqc-flags flags.tsv --out-prefix COHP 2> /dev/null
+python3 - <<'EOF'
+import csv, sys
+qc = {q["child"]: q for q in csv.DictReader(open("COHP.qc.tsv"), delimiter="\t")}
+c1, c2 = qc["C1"], qc["C2"]
+if c1["qc_flags"] != "NOT_PARENT" or c2["qc_flags"] != ".":
+    sys.exit(f"FAIL: NOT_PARENT qc_flags C1 {c1['qc_flags']} C2 {c2['qc_flags']}")
+if (c1["n_strict"], c2["n_strict"]) != ("4", "2") or c1["expected_germline_share"] != "0.5000":
+    sys.exit(f"FAIL: C1 not left out of the reference: {c1['n_strict']} {c2['n_strict']} "
+             f"{c1['expected_germline_share']}")
+print("cohort with a wrong parent: ok")
 EOF
 
 # The sex-chromosome rules
