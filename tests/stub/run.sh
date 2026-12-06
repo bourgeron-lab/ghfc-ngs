@@ -12,14 +12,18 @@
 #                   the pedigree;
 #   5. editpedigree - the same again, after FAM01's child loses its recorded father: every file
 #                   is in place, and only the steps that compare the pedigree they were built
-#                   from (sampleqc, upd, wombat, and expansionhunter's tables) redo the family and
-#                   the cohort, and the family's own pedigree file is written again;
+#                   from (sampleqc, upd, wombat, roh, and the tables of expansionhunter and mei)
+#                   redo the family and the cohort, and the family's own pedigree file is written
+#                   again. The CNV coverage fit, which reads the sex and not the parents, is not
+#                   redone;
 #   6. adddummy   - the same again, after FAM02's singleton gets dummy parents and its dummy mother
 #                   dummy parents of her own (DUMMY_..., rows with no data): only FAM02's
 #                   pedigree-reading tables and pedigree file, and the cohort's tables, are
 #                   redone, and nothing is planned for a dummy.
 #   7. editphenotype - the same again, after FAM02's phenotype is edited: only its own pedigree
 #                   file is written again; no step reads the phenotype, so nothing else is redone.
+#   7a. editsex   - planned only (-preview), after FAM03's sex is edited: the CNV coverage fit,
+#                   which holds each sample's pedigree sex, is planned again; roh and mei are not.
 #   7b. fastvep   - annotation and wombat again with annotation_engine: fastvep under a new
 #                   vep_config_name: FASTVEP_LOFTEE takes VEP_ANNOTATION's place for every family,
 #                   and Wombat reads its output.
@@ -317,7 +321,8 @@ stub_pass editpedigree
 # Exactly the edited family and the cohort, as above regenerated lists do not prove it
 for task in 'SAMPLEQC:SAMPLEQC_FAMILY (FAM01)' 'SAMPLEQC:SAMPLEQC_COHORT (STUB)' \
             'UPD:UPD_FAMILY (FAM01)' 'UPD:UPD_COHORT (STUB)' \
-            'EXPANSIONHUNTER:EXPANSIONHUNTER_FAMILY (FAM01)' 'EXPANSIONHUNTER:EXPANSIONHUNTER_COHORT (STUB)'; do
+            'EXPANSIONHUNTER:EXPANSIONHUNTER_FAMILY (FAM01)' 'EXPANSIONHUNTER:EXPANSIONHUNTER_COHORT (STUB)' \
+            'ROH:ROH_CALL (FAM01)' 'ROH:ROH_COHORT_MERGE (STUB)' 'MEI:MEI_FAMILY (FAM01)'; do
     if ! grep -qxF -- "${task}" "${out}/editpedigree.tasks.txt"; then
         echo "  FAIL  editpedigree: ${task} was not run"; fail=1
     fi
@@ -325,6 +330,11 @@ done
 if grep -E 'SAMPLEQC_FAMILY \(FAM0[23]\)|UPD_FAMILY \(FAM0[23]\)|SOMALIER_EXTRACT|EXPANSIONHUNTER_FAMILY \(FAM0[23]\)|EXPANSIONHUNTER_CALL' \
         "${out}/editpedigree.tasks.txt"; then
     echo "  FAIL  editpedigree: the unedited families, the extracts or the calls were redone"; fail=1
+fi
+# roh and mei read who the parents are, the CNV coverage fit the sex: a parent edit leaves the
+# fit, the MEI calls and the MEI cohort files alone
+if grep -E 'ROH_CALL \(FAM0[23]\)|MEI_FAMILY \(FAM0[23]\)|MEI_CALL|MEI_COHORT|CNV_COVERAGE_FIT' "${out}/editpedigree.tasks.txt"; then
+    echo "  FAIL  editpedigree: the ROH or MEI files of an unedited family, the MEI calls or the CNV fit were redone"; fail=1
 fi
 
 # --- 6. dummy members added to a family -----------------------------------------------------
@@ -345,7 +355,8 @@ stub_pass adddummy
 # FAM02's pedigree-reading tables and the cohort's are redone, and nothing is done for a dummy
 for task in 'SAMPLEQC:SAMPLEQC_FAMILY (FAM02)' 'SAMPLEQC:SAMPLEQC_COHORT (STUB)' \
             'UPD:UPD_FAMILY (FAM02)' 'UPD:UPD_COHORT (STUB)' \
-            'EXPANSIONHUNTER:EXPANSIONHUNTER_FAMILY (FAM02)'; do
+            'EXPANSIONHUNTER:EXPANSIONHUNTER_FAMILY (FAM02)' \
+            'ROH:ROH_CALL (FAM02)' 'MEI:MEI_FAMILY (FAM02)'; do
     if ! grep -qxF -- "${task}" "${out}/adddummy.tasks.txt"; then
         echo "  FAIL  adddummy: ${task} was not run"; fail=1
     fi
@@ -383,6 +394,25 @@ if ! grep -qxF 'DEEPVARIANT_FAMILY:FAMILIAL_PEDIGREE (FAM02)' "${out}/editphenot
 fi
 if grep -vE '^EXTRACTOR:|^DEEPVARIANT_FAMILY:FAMILIAL_PEDIGREE \(FAM02\)$' "${out}/editphenotype.tasks.txt"; then
     echo "  FAIL  editphenotype: a phenotype edit redid more than the family's pedigree file"; fail=1
+fi
+
+# --- 7a. a sex edited, planned only ---------------------------------------------------------
+
+# The other half of pass 5: the CNV coverage fit holds each sample's pedigree sex, and roh and
+# mei do not read it. Planned with -preview on FAM03's sex edited, then the pedigree put back.
+cp -p "${data}/cohorts/STUB/STUB.pedigree.tsv" "${out}/kept.pedigree.tsv"
+awk -F '\t' -v OFS='\t' '$2 == "BC005" { $5 = "1" } { print }' "${out}/kept.pedigree.tsv" \
+    > "${data}/cohorts/STUB/STUB.pedigree.tsv"
+(cd "${out}/launch" && "${nextflow}" run "${root}/main.nf" -preview -stub-run -params-file "${file}" \
+    -c "${here}/ci.config" > "${out}/editsex.out" 2>&1) || true
+cp -p "${out}/kept.pedigree.tsv" "${data}/cohorts/STUB/STUB.pedigree.tsv"
+if ! grep -qF 'cohort fit: Yes (changed inputs)' "${out}/editsex.out"; then
+    echo "  FAIL  editsex: the CNV coverage fit is not planned again for an edited sex (see ${out}/editsex.out)"; fail=1
+elif ! grep -qF 'ROH: 3 families done and 0 to do' "${out}/editsex.out" ||
+     ! grep -qF '0 families to joint-call' "${out}/editsex.out"; then
+    echo "  FAIL  editsex: roh or mei is planned again for an edited sex (see ${out}/editsex.out)"; fail=1
+else
+    echo "  ok    editsex: the CNV coverage fit is planned again, roh and mei are not"
 fi
 
 # --- 7b. the fastVEP engine -----------------------------------------------------------------

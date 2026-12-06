@@ -4,6 +4,8 @@
  * Joint-calls each family's members, and tabulates each child's insertions against its parents
  * Chains the cohort's Alu, L1 and SVA insertions into loci with their carrier frequency, and ranks
  * every PASS insertion against the cohort, gnomAD-SV, the genes and the NDD gene set
+ * Joint-calls a family again when its inputs snapshot - who its members' parents are - is not
+ * the one beside its transmission table
  *
  * Skips processing if output files already exist - only runs necessary modules
  */
@@ -22,6 +24,7 @@ workflow MEI {
     need_call          // collection: samples that need a MEGAnE call
     existing_calls     // collection: samples whose call is already on disk
     need_family        // collection: families whose VCF must be (re)built
+    family_snapshots   // map: [fid: text] - each family's inputs snapshot
     need_cohort_merge  // boolean: whether the cohort files must be (re)built
     genes_bed          // string: gencode gene BED (chrom start end symbol)
     exons_bed          // string: gencode exon BED (chrom start end symbol)
@@ -100,7 +103,8 @@ workflow MEI {
                 return true
             }
             .map { fid, _barcodes, files ->
-                tuple(fid.toString(), files.flatten(), file(pedigree_file), ref, ref_fai, mask, label, transmission_script)
+                tuple(fid.toString(), files.flatten(), file(pedigree_file), family_snapshots[fid.toString()],
+                      ref, ref_fai, mask, label, transmission_script)
             }
 
         MEI_FAMILY(family_inputs)

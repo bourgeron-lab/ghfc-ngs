@@ -2,7 +2,8 @@
  * CNV coverage Workflow
  * Writes each sample's normalised coverage on a fixed bin grid, as a bigWig with a summary JSON,
  * for genetics-viz to show CNVs and SVs against a control panel
- * With cnv_panel_dir, also fits every sample of the cohort against that panel, in one table
+ * With cnv_panel_dir, also fits every sample of the cohort against that panel, in one table,
+ * again when its inputs snapshot - each sample's family and pedigree sex - is not the one beside it
  *
  * Skips processing if output files already exist - only runs necessary modules
  */
@@ -19,6 +20,7 @@ workflow CNV_COVERAGE {
     need_sample       // collection: samples whose coverage must be computed
     existing_samples  // collection: samples whose coverage is already on disk
     need_fit          // boolean: whether the cohort fit table must be (re)built
+    fit_snapshot      // string: the fit's inputs snapshot, or null with no fit to build
     panel             // map: [dir, version] of the panel to fit against, or null
 
     main:
@@ -76,6 +78,7 @@ workflow CNV_COVERAGE {
                 tuple(params.cohort_name,
                       rows.collectMany { _barcode, bw, json -> [bw, json] },
                       file(pedigree_file),
+                      fit_snapshot,
                       file(panel.dir),
                       tag, panel.version, script)
             }

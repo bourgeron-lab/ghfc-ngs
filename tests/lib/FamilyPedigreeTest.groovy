@@ -84,6 +84,54 @@ Check.that('the wombat snapshot ignores the phenotype, so a phenotype edit rebui
     assert FamilyPedigree.withoutPhenotype(rows) == FamilyPedigree.withoutPhenotype(edited)
 }
 
+// roh and mei only read who the parents are. A parent edit their snapshot misses leaves a kinship,
+// an expected inbreeding or a transmission read against the wrong parents; a sex or phenotype
+// edit it takes in redoes the family, and for roh its UPD analysis, for nothing.
+
+Check.that('the parentage keeps the parents and drops the sex, the phenotype and the dummies\' own rows') {
+    def rows = FamilyPedigree.rowsByFamily([
+        'FAM4\tTWIN\tDUMMY_TWIN_F\tDUMMY_TWIN_M\t1\t2', 'FAM4\tDUMMY_TWIN_F\t0\t0\t1\t0', 'FAM4\tDUMMY_TWIN_M\t0\t0\t2\t0',
+    ]).FAM4
+    assert FamilyPedigree.parentage(rows) == [['FAM4', 'TWIN', 'DUMMY_TWIN_F', 'DUMMY_TWIN_M']]
+}
+Check.that('a sex or phenotype edit keeps the parentage, a parent edit does not') {
+    def base = FamilyPedigree.parentage(FamilyPedigree.rowsByFamily(cohort).FAM1)
+    ['FAM1\tKID\tDAD\tMUM\t2\t2', 'FAM1\tKID\tDAD\tMUM\t1\t1'].each { edit ->
+        assert FamilyPedigree.parentage(FamilyPedigree.rowsByFamily([edit] + cohort.drop(1)).FAM1) == base
+    }
+    assert FamilyPedigree.parentage(FamilyPedigree.rowsByFamily(['FAM1\tKID\t0\tMUM\t1\t2'] + cohort.drop(1)).FAM1) != base
+}
+
+// A ROH table from before the snapshots names the parents it was built from. Read wrongly one
+// way, an edited family keeps its old table; the other way, every family of every cohort is
+// called again, and its UPD analysis with it.
+
+def froh = { List<List<String>> members ->
+    ['IID\tregion\tfroh_1.5mb\tupd_candidate_chrom\tfather\tmother\tparents_kinship\texpected_f'] +
+        members.collect { m -> "${m[0]}\tEUR\t0.001\t.\t${m[1]}\t${m[2]}\t.\t.".toString() }
+}
+def fam1 = FamilyPedigree.parentage(FamilyPedigree.rowsByFamily(cohort).FAM1)
+
+Check.that('a ROH table with the pedigree\'s parents was built from it, unknown parents written as . or 0') {
+    assert FamilyPedigree.frohBuiltFrom(froh([['KID', 'DAD', 'MUM'], ['DAD', '.', '.'], ['MUM', '.', '.']]), fam1)
+    assert FamilyPedigree.frohBuiltFrom(froh([['KID', 'DAD', 'MUM'], ['DAD', '0', 'NA'], ['MUM', '-9', '']]), fam1)
+}
+Check.that('a member with no panel genotypes is not in the table, and does not count') {
+    assert FamilyPedigree.frohBuiltFrom(froh([['KID', 'DAD', 'MUM'], ['MUM', '.', '.']]), fam1)
+}
+Check.that('another parent, a parent gained or lost, or a sample that is no member is not the same') {
+    assert !FamilyPedigree.frohBuiltFrom(froh([['KID', 'OTHER', 'MUM'], ['DAD', '.', '.'], ['MUM', '.', '.']]), fam1)
+    assert !FamilyPedigree.frohBuiltFrom(froh([['KID', '.', 'MUM'], ['DAD', '.', '.'], ['MUM', '.', '.']]), fam1)
+    assert !FamilyPedigree.frohBuiltFrom(froh([['KID', 'DAD', 'MUM'], ['DAD', 'GRANDPA', '.'], ['MUM', '.', '.']]), fam1)
+    assert !FamilyPedigree.frohBuiltFrom(froh([['KID', 'DAD', 'MUM'], ['STRANGER', '.', '.']]), fam1)
+}
+Check.that('a table with no parent columns, no row or a short row says nothing, so the family is called again') {
+    assert !FamilyPedigree.frohBuiltFrom([], fam1)
+    assert !FamilyPedigree.frohBuiltFrom(['IID\tregion\tfroh_1.5mb', 'KID\tEUR\t0.001'], fam1)
+    assert !FamilyPedigree.frohBuiltFrom(froh([]), fam1)
+    assert !FamilyPedigree.frohBuiltFrom(froh([['KID', 'DAD', 'MUM']]) + ['DAD\tEUR'], fam1)
+}
+
 dir.deleteDir()
 
 // The other cohorts of a data directory: a family this cohort lists that another lists with

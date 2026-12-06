@@ -570,7 +570,9 @@ The cohort merge ships with a self-contained test that needs only `python3`:
 modules/roh/scripts/roh_cohort_merge_test
 ```
 
-**Outputs:** Per family: per-individual inbreeding table, ROH segments, genes in ROH, pairwise kinship (families of two or more), QC JSON. Per cohort: their concatenations and the founders' ROH window counts.
+**What reruns.** `froh.tsv` gives each member's parents, their kinship and the inbreeding it predicts, so a family's tables are written beside `inputs.tsv`, a snapshot of who its members' parents are (`lib/InputsSnapshot.groovy`). A family whose snapshot for the run differs is called again, and the cohort tables with it: an edited father or mother is enough, an edited sex or phenotype redoes nothing. Tables from before the snapshots have none; they name the parents they were built from, and are called again only when those are not the pedigree's.
+
+**Outputs:** Per family: per-individual inbreeding table, ROH segments, genes in ROH, pairwise kinship (families of two or more), QC JSON and the inputs snapshot. Per cohort: their concatenations and the founders' ROH window counts.
 
 #### ExpansionHunter Workflow
 
@@ -641,6 +643,8 @@ The scoring keeps the weights of the cohort's first MEI analysis (MELT 2.2.2), w
 
 **The label.** `mei_label` is part of every output file name, as `expansionhunter_catalog_name` is. The cohort files are rebuilt whenever a sample is called, since every new call changes the cohort frequencies.
 
+**What reruns.** The transmission table reads each child against its parents, so a family's files are written beside `inputs.tsv`, a snapshot of who its members' parents are, as for ROH. A family whose snapshot for the run differs, or that has none, is joint-called again; an edited sex or phenotype redoes nothing. The sample calls and the cohort files do not read the pedigree.
+
 **MELT's calls.** The `melt` step is gone, and listing it stops the run. The calls it made stay under `mei/melt/`, untouched; the `mei` step writes under `mei/megane/`.
 
 The transmission and scoring scripts each ship with a self-contained test that needs only `python3`:
@@ -650,7 +654,7 @@ modules/mei/scripts/mei_family_transmission_test
 modules/mei/scripts/mei_cohort_score_test
 ```
 
-**Outputs:** Per sample: the insertion and absent-ME VCFs, the joint-calling inputs and the SVA rescue table. Per family: the joint insertion and absent-ME VCFs and the transmission table. Per cohort: the loci BED and the ranked candidates.
+**Outputs:** Per sample: the insertion and absent-ME VCFs, the joint-calling inputs and the SVA rescue table. Per family: the joint insertion and absent-ME VCFs, the transmission table and the inputs snapshot. Per cohort: the loci BED and the ranked candidates.
 
 #### CNV Coverage and Control Panel Workflows
 
@@ -666,13 +670,15 @@ Normalised coverage for viewing CNVs and SVs in genetics-viz, which reads these 
 
 **The tag.** `cov_b<bin>q<mapq>` is in every file name. genetics-viz refuses to divide a sample by a panel of another tag, and so does the fit, which is skipped with a warning.
 
+**What reruns.** The fit holds each sample's coverage sex against its pedigree sex, so it is written beside `fit.inputs.tsv`, a snapshot of the family and pedigree sex of every sample with coverage. It is built again when a sample's coverage is computed, and when the snapshot for the run differs or is missing: an edited sex, or a sample moved to another family. The samples' own files do not read the pedigree.
+
 The script behind all three ships with a self-contained test, which needs `python3` with numpy, pandas and pyBigWig:
 
 ```bash
 modules/cnv/scripts/cnv_coverage_test
 ```
 
-**Outputs:** Per sample: the bigWig and its JSON. Per cohort: the fit table, and in the controls cohort the panel version directory.
+**Outputs:** Per sample: the bigWig and its JSON. Per cohort: the fit table with its inputs snapshot, and in the controls cohort the panel version directory.
 
 #### SVengers Workflow
 
@@ -825,16 +831,16 @@ The pipeline automatically detects existing files and skips unnecessary work. Al
 - **Panel genotype files (family)**: `${data}/families/{S1}/{S2}/${FID}/ancestry/${FID}.panel_gt.${ancestry_panel_name}.bcf` (and `.csi`)
 - **Ancestry/PGS tables (family)**: `${data}/families/{S1}/{S2}/${FID}/ancestry/${FID}.${ancestry_panel_name}.{pcs,ancestry,Q,pgs_raw,pgs_adjusted,pgs_zscore}.tsv`
 - **Ancestry/PGS tables (cohort)**: `${data}/cohorts/${cohort_name}/ancestry/${cohort_name}.${ancestry_panel_name}.{pcs,ancestry,Q,pgs_raw,pgs_adjusted,pgs_zscore}.tsv`
-- **ROH tables (family)**: `${data}/families/{S1}/{S2}/${FID}/roh/${FID}.${ancestry_panel_name}.{froh,roh}.tsv`, plus `roh_genes.tsv` when `annotation_gencode` is set
+- **ROH tables (family)**: `${data}/families/{S1}/{S2}/${FID}/roh/${FID}.${ancestry_panel_name}.{froh,roh}.tsv`, plus `roh_genes.tsv` when `annotation_gencode` is set, and `inputs.tsv` identical to the snapshot the run builds, or with none, `froh.tsv` naming the pedigree's parents
 - **ROH tables (cohort)**: `${data}/cohorts/${cohort_name}/roh/${cohort_name}.${ancestry_panel_name}.{froh,roh,roh_windows}.tsv`, plus `roh_genes.tsv` when `annotation_gencode` is set
 - **ExpansionHunter calls (sample)**: `${data}/samples/{S1}/{S2}/${barcode}/str/expansionhunter/${barcode}.${expansionhunter_catalog_name}.{vcf,json}` (both non-empty)
 - **ExpansionHunter files (family)**: `${data}/families/{S1}/{S2}/${FID}/str/expansionhunter/${FID}.${expansionhunter_catalog_name}.{vcf.gz,vcf.gz.tbi,genotypes.tsv}`, and `inputs.tsv` identical to the snapshot the run builds
 - **ExpansionHunter files (cohort)**: `${data}/cohorts/${cohort_name}/str/expansionhunter/${cohort_name}.${expansionhunter_catalog_name}.{vcf.gz,vcf.gz.tbi,genotypes.tsv,loci.tsv,flags.tsv}`
 - **MEI calls (sample)**: `${data}/samples/{S1}/{S2}/${barcode}/mei/megane/${barcode}.${mei_label}.{mei.vcf.gz,absent.vcf.gz,breakpoint_pairs_pooled_all.txt.gz,overhang_to_MEI_list.txt.gz,absent.txt.gz}` (all non-empty)
-- **MEI files (family)**: `${data}/families/{S1}/{S2}/${FID}/mei/megane/${FID}.${mei_label}.{mei.vcf.gz,mei.vcf.gz.tbi,absent.vcf.gz,absent.vcf.gz.tbi,transmission.tsv}`
+- **MEI files (family)**: `${data}/families/{S1}/{S2}/${FID}/mei/megane/${FID}.${mei_label}.{mei.vcf.gz,mei.vcf.gz.tbi,absent.vcf.gz,absent.vcf.gz.tbi,transmission.tsv}`, and `inputs.tsv` identical to the snapshot the run builds
 - **MEI files (cohort)**: `${data}/cohorts/${cohort_name}/mei/megane/${cohort_name}.${mei_label}.{internal_af.bed,candidates.tsv.gz}`
 - **CNV coverage (sample)**: `${data}/samples/{S1}/{S2}/${barcode}/coverage/${barcode}.cov_b${cnv_cov_bin}q${cnv_cov_mapq}.{bw,json}` (both non-empty)
-- **CNV coverage fit (cohort)**: `${data}/cohorts/${cohort_name}/coverage/${cohort_name}.cov_b${cnv_cov_bin}q${cnv_cov_mapq}.panel_v${version}.fit.tsv`, `version` from the `panel.json` of `cnv_panel_dir`
+- **CNV coverage fit (cohort)**: `${data}/cohorts/${cohort_name}/coverage/${cohort_name}.cov_b${cnv_cov_bin}q${cnv_cov_mapq}.panel_v${version}.fit.tsv`, `version` from the `panel.json` of `cnv_panel_dir`, and its `fit.inputs.tsv` identical to the snapshot the run builds
 - **CNV panel (cohort)**: every file of `${data}/cohorts/${cohort_name}/cnv_panel/v${cnv_panel_version}/` (six bigWigs, `panel.json`, `controls.tsv`)
 - **Sample QC extract (sample)**: `${data}/samples/{S1}/{S2}/${barcode}/qc/somalier/${barcode}.${sampleqc_label}.somalier` (non-empty)
 - **Sample QC tables (family)**: `${data}/families/{S1}/{S2}/${FID}/qc/${FID}.${sampleqc_label}.{samples,pairs,flags}.tsv`, and `${FID}.${sampleqc_label}.inputs.tsv` identical to the snapshot the run builds from the pedigree
@@ -994,7 +1000,8 @@ data/
 │                   ├── FID001.apgs_b1.0.0_dp10gq20.roh.tsv             # ROH segments
 │                   ├── FID001.apgs_b1.0.0_dp10gq20.roh_genes.tsv       # Genes in ROH >= 1 Mb
 │                   ├── FID001.apgs_b1.0.0_dp10gq20.kinship.tsv         # Pairwise KING kinship
-│                   └── FID001.apgs_b1.0.0_dp10gq20.roh.qc.json
+│                   ├── FID001.apgs_b1.0.0_dp10gq20.roh.qc.json
+│                   └── FID001.apgs_b1.0.0_dp10gq20.inputs.tsv          # The parents they were built from
 │               └── str/
 │                   └── expansionhunter/
 │                       ├── FID001.jmsa50.vcf.gz               # Members' repeat genotypes merged
@@ -1006,7 +1013,8 @@ data/
 │                       ├── FID001.megane111.mei.vcf.gz.tbi
 │                       ├── FID001.megane111.absent.vcf.gz     # Members' absent MEs, joint-called
 │                       ├── FID001.megane111.absent.vcf.gz.tbi
-│                       └── FID001.megane111.transmission.tsv  # Children's insertions vs parents
+│                       ├── FID001.megane111.transmission.tsv  # Children's insertions vs parents
+│                       └── FID001.megane111.inputs.tsv        # The parents it was built from
 ├── cohorts/                       # Cohort-specific directories (not sharded)
 │   └── COHORT_NAME/
 │       ├── COHORT_NAME.pedigree.tsv                 # Family structure (required)
@@ -1038,7 +1046,8 @@ data/
 │               ├── COHORT_NAME.megane111.internal_af.bed      # Insertion loci, carrier frequency
 │               └── COHORT_NAME.megane111.candidates.tsv.gz    # Every PASS insertion, ranked
 │       └── coverage/
-│           └── COHORT_NAME.cov_b250q1.panel_v1.fit.tsv        # Each sample's fit to a CNV panel
+│           ├── COHORT_NAME.cov_b250q1.panel_v1.fit.tsv        # Each sample's fit to a CNV panel
+│           └── COHORT_NAME.cov_b250q1.panel_v1.fit.inputs.tsv # The families and sexes it was built from
 │       └── qc/
 │           ├── COHORT_NAME.somalier_hg38.{samples,pairs,flags}.tsv   # Families + cross-family pairs
 │           ├── COHORT_NAME.somalier_hg38.html                 # somalier's interactive relatedness plot
@@ -1204,6 +1213,7 @@ Paths use `${P}` as shorthand for `${ancestry_panel_name}`.
   - `roh_genes` - genes overlapping ROH ≥ `roh_min_gene_roh_mb`; written only when `annotation_gencode` is set
   - `kinship` - KING-robust kinship for every pair; absent for a singleton
 - **Family QC report**: `${data}/families/{S1}/{S2}/${FID}/roh/${FID}.${P}.roh.qc.json`
+- **Inputs snapshot**: `${FID}.${P}.inputs.tsv` beside them - `#` header lines, then `family_id sample father mother` per member
 - **Cohort tables**: `${data}/cohorts/${cohort_name}/roh/${cohort_name}.${P}.{froh,roh,roh_genes,kinship}.tsv`, the family tables with a `family_id` column, and `${cohort_name}.${P}.roh_windows.tsv`, the number of founders in ROH per 100 kb window, pooled and per region
 
 **What to check in the QC report:**
@@ -1548,7 +1558,7 @@ tests/ci_local.sh
 | Repository hygiene | scripts keep their exec bit, no large files or run artefacts | `tests/checks/repo_hygiene.sh` |
 | Script tests | every `*_test` next to a script; those under `scripts/` also on Python 3.6, the cluster's | `tests/run_script_tests.sh` |
 | `lib/` tests | unit tests of `lib/*.groovy`, on Nextflow 24.10.5 and 25.10.4 | `tests/lib/run.sh` |
-| Stub runs | on a fake cohort, on Nextflow 24.10.5 and 25.10.4: bad parameters are refused, all 18 steps run with `-stub-run`, a second run schedules nothing but the extractor, an added family redoes every cohort file, and an edited pedigree redoes that family's sample QC and UPD tables | `tests/stub/run.sh` |
+| Stub runs | on a fake cohort, on Nextflow 24.10.5 and 25.10.4: bad parameters are refused, all 18 steps run with `-stub-run`, a second run schedules nothing but the extractor, an added family redoes every cohort file, and an edited pedigree redoes that family's tables in the steps that read it (sample QC, UPD, Wombat, ROH, and the ExpansionHunter and MEI family tables) | `tests/stub/run.sh` |
 | Docker build | each `containers/*/Dockerfile` still builds, when one changes; nothing is pushed | |
 
 The stub runs compare the tasks they ran with
