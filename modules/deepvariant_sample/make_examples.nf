@@ -19,6 +19,7 @@ process MAKE_EXAMPLES {
     max_task_id = num_threads - 1
     """
     # Run all ${num_threads} tasks in parallel using background processes
+    pids=()
     for i in {0..${max_task_id}}; do
         task_id=\$(printf "%05d" \$i)
         (
@@ -38,11 +39,21 @@ process MAKE_EXAMPLES {
                 --trained_small_model_path "/opt/smallmodels/wgs" \\
                 --task \$i
         ) &
+        pids+=(\$!)
     done
-    
-    # Wait for all background processes to complete
-    wait
-    
+
+    # Wait for every shard, and fail the task when one failed: a bare `wait` returns 0 whatever
+    # the shards did, and a shard killed after it opened its output leaves a file that the
+    # check below accepts
+    failed=0
+    for pid in "\${pids[@]}"; do
+        wait "\$pid" || failed=1
+    done
+    if [[ \$failed -ne 0 ]]; then
+        echo "ERROR: a make_examples shard failed" >&2
+        exit 1
+    fi
+
     # Verify all files were created
     for i in {0..${max_task_id}}; do
         task_id=\$(printf "%05d" \$i)

@@ -557,7 +557,7 @@ handle ALT contigs: use it only with a reference without them, such as the GIAB 
 
 | Key | Type | Default | Effect |
 |---|---|---|---|
-| `deepvariant_threads` | integer | `96` | `--num_shards` for the three DeepVariant stages. |
+| `deepvariant_threads` | integer | `96` | Number of `make_examples` shards, each a process of its own in the one `MAKE_EXAMPLES` task (`--task <i>` on `@<n>` sharded files), which `call_variants` and `postprocess_variants` then read; also `postprocess_variants --cpus`. |
 | `glnexus_config` | string | `"DeepVariant_unfiltered"` | GLnexus preset for joint calling. `DeepVariant` applies quality filters; `gatk` is for GATK gVCFs. |
 | `glnexus_bed` | path | `""` | BED of the ranges to joint-call, passed to GLnexus as `--bed`. Empty calls the whole genome. For exome cohorts. |
 | `vaf_bedgraph` | boolean | `true` | Whether a sample's VAF bedgraph is one of its `deepvariant_sample` outputs. Set `false` for a cohort that arrives as gVCFs only. |
@@ -567,6 +567,32 @@ because DeepVariant's throughput is hardware-sensitive, and it overrides the pro
 setting without changing what SLURM actually reserves. Setting it above the cores you were
 allocated oversubscribes the node. Keep it, `max_cpus`, and the `withName` blocks in
 `nextflow.config` consistent by hand.
+
+#### The DeepVariant versions
+
+`MAKE_EXAMPLES` runs `google/deepvariant:1.10.0-beta`; `CALL_VARIANTS` and `POSTPROCESS_VARIANTS`
+run `1.9.0` (`nextflow.config`). Checked on 2026-12-06 on 1000 Genomes high-coverage genomes
+(three father-mother-daughter trios on chr20, chrX and chrY, one whole genome, and NA12878 on chr20
+against the GIAB v4.2.1 truth set):
+
+- **The mix gives the calls of 1.9.0 for the three stages**: on four samples, not one genotype
+  or GQ differs. Every gVCF of a data directory is therefore one homogeneous set, whichever side
+  of the change of 2025-10-29 it was called on.
+- **1.10.0 for the three stages is as accurate, and scores heterozygous indels higher.** Against
+  GIAB, SNVs are identical (precision 0.99899, recall 0.99590) and indels marginally better (F1
+  0.99475 against 0.99456). For the same calls, SNV GQs do not move; heterozygous indels go from a
+  mean GQ of 17 to 21.5, and 58% of them reach GQ 20 against 39%. Those calls are right (precision
+  above 0.999 in the GIAB regions), so 1.10.0 is the better calibrated; but a genome called with it
+  shows about half again as many heterozygous indels above a GQ threshold as one called with 1.9.0.
+  It also costs 17% more CPU per genome (`call_variants`).
+- **So the version is not changed sample by sample.** A cohort that mixes the two has a batch
+  effect on indel counts and on indel de novo candidates. Moving to 1.10.0 means re-calling every
+  genome. Its flags differ too: `make_examples` and `postprocess_variants` take
+  `--checkpoint_json /opt/models/wgs/model.example_info.json` in place of the small-model
+  thresholds spelled out in `make_examples.nf`, as `run_deepvariant --dry_run` prints them.
+
+A `make_examples` shard that fails, fails the task: the task waits for each shard and checks its
+exit status.
 
 **Exome cohorts and `glnexus_bed`.** A DeepVariant gVCF covers the whole genome with reference
 blocks, so without a BED every off-target call reaches annotation and wombat. Give the capture
