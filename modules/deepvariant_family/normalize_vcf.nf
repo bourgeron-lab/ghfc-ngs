@@ -17,10 +17,12 @@ process NORMALIZE {
     }, mode: 'copy'
 
     input:
-    tuple val(fid), path(vcf), path(tbi)
+    tuple val(fid), path(vcf), path(tbi), val(ploidy_record)
 
     output:
     tuple val(fid), path("${fid}.norm.bcf"), path("${fid}.norm.bcf.csi"), emit: normalized_bcf
+    // Each member's haploid contigs as this joint call saw them (lib/Karyotype.groovy)
+    tuple val(fid), path("${fid}.norm.ploidy.tsv"), emit: ploidy
 
     script:
     """
@@ -31,11 +33,14 @@ process NORMALIZE {
 
     # Index the normalized BCF
     bcftools index ${fid}.norm.bcf
+
+    ${InputsSnapshot.decodeCommand(ploidy_record, "${fid}.norm.ploidy.tsv")}
     """
 
     stub:
     """
     touch ${fid}.norm.bcf
     touch ${fid}.norm.bcf.csi
+    ${InputsSnapshot.decodeCommand(ploidy_record, "${fid}.norm.ploidy.tsv")}
     """
 }

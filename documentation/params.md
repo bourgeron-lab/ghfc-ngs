@@ -48,7 +48,7 @@ The example files are full of `""`, and it means three different things:
 
 ## Every key, A to Z
 
-99 keys are read by the code; 20 more are in circulation and do nothing. Everything either
+100 keys are read by the code; 20 more are in circulation and do nothing. Everything either
 program can see is in this table. A key that is not here is not read by anything.
 
 📄 marks a key whose value becomes part of output filenames — see
@@ -87,6 +87,7 @@ program can see is in this table. A key that is not here is not read by anything
 | `cohort_name` 📄 | always — **required** | [Core paths and identity](#core-paths-and-identity) |
 | `cram4realignment_pattern` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
 | `data` | always — **required** | [Core paths and identity](#core-paths-and-identity) |
+| `deepvariant_haploid` | `deepvariant_sample` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
 | `deepvariant_threads` | `deepvariant_sample` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
 | `denovo_label` 📄 | `denovo` | [De novo](#de-novo) |
 | `denovo_masks` | `denovo` — **required** | [De novo](#de-novo) |
@@ -558,6 +559,7 @@ handle ALT contigs: use it only with a reference without them, such as the GIAB 
 | Key | Type | Default | Effect |
 |---|---|---|---|
 | `deepvariant_threads` | integer | `96` | Number of `make_examples` shards, each a process of its own in the one `MAKE_EXAMPLES` task (`--task <i>` on `@<n>` sharded files), which `call_variants` and `postprocess_variants` then read; also `postprocess_variants --cpus`. |
+| `deepvariant_haploid` | boolean | `true` | Call chrX and chrY haploid, outside the PARs, on the contigs each sample's coverage sex gives. `false` calls every sample diploid everywhere, as before. GRCh38 only: the run is refused on another reference. See below. |
 | `glnexus_config` | string | `"DeepVariant_unfiltered"` | GLnexus preset for joint calling. `DeepVariant` applies quality filters; `gatk` is for GATK gVCFs. |
 | `glnexus_bed` | path | `""` | BED of the ranges to joint-call, passed to GLnexus as `--bed`. Empty calls the whole genome. For exome cohorts. |
 | `vaf_bedgraph` | boolean | `true` | Whether a sample's VAF bedgraph is one of its `deepvariant_sample` outputs. Set `false` for a cohort that arrives as gVCFs only. |
@@ -593,6 +595,47 @@ against the GIAB v4.2.1 truth set):
 
 A `make_examples` shard that fails, fails the task: the task waits for each shard and checks its
 exit status.
+
+#### chrX and chrY: `deepvariant_haploid`
+
+DeepVariant is a diploid caller. On a male's chrX and chrY outside the pseudo-autosomal regions
+it calls 2,300 to 3,000 heterozygous variants on chrX and about 2,000 on chrY that cannot be.
+With `deepvariant_haploid`, `postprocess_variants` is given `--haploid_contigs` and
+`--par_regions_bed` (GRCh38's PARs, `modules/deepvariant_sample/resources/GRCh38.par.bed`): a
+heterozygous call there becomes the more likely of `0/0` and `1/1`. The genotype stays written as
+a diploid one, so nothing that reads the calls changes.
+
+- **Which contigs** (`lib/Karyotype.groovy`). From the sample's coverage sex, the karyotype
+  `cnv_coverage` reads off its chrX and chrY ratios: chrX is haploid with one X and at least one
+  Y, chrY with at least one Y. So XY and XYY give `chrX,chrY`, XXY gives `chrY`, and XX, X0 and
+  every other karyotype none.
+- **Any doubt keeps the call diploid**, since a heterozygote called haploid is lost without a
+  trace while a diploid call only keeps today's false ones:
+  - no coverage JSON, or one whose ratios are not close to whole copy numbers (`ambiguous`);
+  - a pedigree sex that disagrees with the coverage;
+  - `SEX_AMBIGUOUS` or `X_HET_INCONSISTENT` on the sample in its family's sample QC table, when
+    there is one on disk.
+- **The coverage comes first.** A sample to call takes its coverage JSON from disk, or from
+  this run's `cnv_coverage` when the step is listed: its last DeepVariant task then waits for
+  it. With neither, the sample is called diploid and the plan says so. List `cnv_coverage`
+  with `deepvariant_sample`.
+- **Only `postprocess_variants` takes the flags.** On `make_examples` they change nothing but
+  the gVCF's reference blocks: each reaches GQ 50, merges with its neighbours into 1 kb blocks,
+  and keeps the lowest depth of the block. Measured on three fathers, their chrX bases at GQ 20
+  and depth 10 fell from 84-89% to 27-45%, for identical variant calls.
+- **The record.** `<barcode>.ploidy.json`, beside the gVCF, holds the contigs called haploid,
+  the karyotype, the two ratios, the pedigree sex and the reason. It is the only trace: no file
+  name and no VCF header says how chrX and chrY were called. A gVCF with no record is a call
+  from before this, diploid everywhere. Each family's joint call has
+  `<FID>.norm.ploidy.tsv` beside it, with its members' haploid contigs as it saw them.
+- **Samples already called are not called again.** The plan summary counts those that are
+  diploid where their coverage now says haploid, and those a doubt keeps diploid.
+
+What it changes, measured on three 1000 Genomes fathers and their daughters (2026-12-06): no
+heterozygous call is left outside the PARs; about half of the former ones become `1/1` and half
+reference; the father has about 5% more confident hemizygous calls, and 99.7% of his confident
+chrX `1/1` SNVs are carried by his daughter. Mendelian errors on chrX do not drop: a call that
+was heterozygous fitted any daughter, and one forced to `0/0` or `1/1` can be wrong.
 
 **Exome cohorts and `glnexus_bed`.** A DeepVariant gVCF covers the whole genome with reference
 blocks, so without a BED every off-target call reaches annotation and wombat. Give the capture

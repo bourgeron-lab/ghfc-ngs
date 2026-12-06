@@ -2,6 +2,12 @@
  * DeepVariant Sample Variant Calling Workflow
  * Handles variant calling from CRAM files using DeepVariant and generates VAF bedgraphs
  * Skips processing if output files already exist
+ *
+ * chrX and chrY are genotyped haploid, outside the PARs, on the contigs each sample's coverage
+ * sex gives (lib/Karyotype.groovy): the plan decides it from the coverage JSON on disk, and for
+ * a sample whose JSON this run's cnv_coverage writes, here, when it arrives. Only
+ * postprocess_variants takes the flags, so only the sample's last task waits for the coverage.
+ * What was decided is published beside the gVCF as <barcode>.ploidy.json.
  */
 
 // Include modules
@@ -14,8 +20,14 @@ workflow DEEPVARIANT_SAMPLE {
     
     take:
     cram_files      // channel: [barcode, cram_file, crai_file]
-    
+    ploidy_plan     // map: [decided: [barcode: decision], from_run: [barcode: [sex, flags]], tag]
+    new_coverage    // channel: [barcode, bw, json] - this run's cnv_coverage outputs
+
     main:
+
+    // Staged as a process input rather than referenced through projectDir: the pipeline
+    // directory is not mounted inside the task container.
+    def par_bed = file("${projectDir}/modules/deepvariant_sample/resources/GRCh38.par.bed", checkIfExists: true)
     
     // Check which samples need full DeepVariant processing vs just VAF bedgraph
     cram_with_status = cram_files
@@ -70,12 +82,26 @@ workflow DEEPVARIANT_SAMPLE {
         MAKE_EXAMPLES.out.examples_info
     )
     
+    // Each sample's decision on chrX and chrY: the plan's, or taken here from the coverage
+    // JSON this run wrote. A sample whose coverage task failed gets none, and is not called in
+    // this run rather than called diploid without a word.
+    decided = channel.fromList(ploidy_plan.decided.collect { barcode, decision -> tuple(barcode, decision) })
+    decided_from_run = new_coverage
+        .filter { barcode, _bw, _json -> ploidy_plan.from_run.containsKey(barcode) }
+        .map { barcode, _bw, json ->
+            def known = ploidy_plan.from_run[barcode]
+            tuple(barcode, Karyotype.decideFromJson(json.text, known.sex, known.flags, ploidy_plan.tag))
+        }
+    ploidy = decided.mix(decided_from_run)
+
     // Postprocess variants to create final VCF and gVCF files
     POSTPROCESS_VARIANTS(
         CALL_VARIANTS.out.called_variants
             .join(MAKE_EXAMPLES.out.gvcf_records)
-            .join(MAKE_EXAMPLES.out.call_variant_outputs),
-        params.ref
+            .join(MAKE_EXAMPLES.out.call_variant_outputs)
+            .join(ploidy),
+        params.ref,
+        par_bed
     )
     
     // Generate VAF bedgraphs from VCF files (newly created + existing without VAF)
@@ -91,9 +117,22 @@ workflow DEEPVARIANT_SAMPLE {
     // Combine newly created outputs with existing ones
     all_vcfs = POSTPROCESS_VARIANTS.out.vcf.mix(existing_vcfs)
     all_gvcfs = POSTPROCESS_VARIANTS.out.gvcf.mix(existing_gvcfs)
-    
+
+    // The haploid contigs of every gVCF emitted: this run's decision for a sample called here,
+    // its record on disk for one that only lacked its VAF bedgraph
+    new_ploidy = POSTPROCESS_VARIANTS.out.gvcf
+        .join(ploidy)
+        .map { barcode, _gvcf, _tbi, decision -> tuple(barcode, Karyotype.contigsArg(decision)) }
+    existing_ploidy = cram_with_status
+        .filter { rec -> rec.has_gvcf }
+        .map { rec ->
+            def recorded = Karyotype.recorded("${rec.gvcf_path.parent}/${rec.barcode}.ploidy.json".toString(), workflow.stubRun)
+            tuple(rec.barcode, recorded == null ? '?' : recorded.join(','))
+        }
+
     emit:
     vcf = all_vcfs
     gvcf = all_gvcfs
     vaf_bedgraph = VCF2BEDGRAPH_VAF.out.vaf_bedgraph
+    ploidy = new_ploidy.mix(existing_ploidy)   // channel: [barcode, 'chrX,chrY' | '' | '?']
 }

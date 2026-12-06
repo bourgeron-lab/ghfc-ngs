@@ -1,0 +1,25 @@
+# chrX_ratio and chrY_ratio as a coverage JSON holds them ('.' for none), and the karyotype
+# cnv_coverage's coverage_sex and lib/Karyotype.groovy's fromRatios must both give.
+# Read by tests/lib/KaryotypeTest.groovy and modules/cnv/scripts/cnv_coverage_test.
+chrX_ratio	chrY_ratio	karyotype
+1.0	0.0	XX
+0.5	0.5	XY
+1.0	0.5	XXY
+0.5	1.0	XYY
+1.5	0.0	XXX
+0.5	0.0	X0
+1.0	1.0	XXYY
+0.98	0.03	XX
+0.51	0.47	XY
+0.4999	0.5001	XY
+0.62	0.5	XY
+0.63	0.5	ambiguous
+0.5	0.3	ambiguous
+0.5	0.12	X0
+0.5	0.13	ambiguous
+0.75	0.5	ambiguous
+0.1	0.5	ambiguous
+0.0	0.0	ambiguous
+.	0.5	unknown
+0.5	.	unknown
+.	.	unknown

@@ -379,3 +379,21 @@ if "${python}" "${script}" fit --pedigree ped.tsv --input-dir inputs --tag cov_b
 fi
 grep -q "the panel is cov_b100q1, the cohort cov_b250q1" tag.log || { echo "  FAIL  fit: tag message"; cat tag.log; exit 1; }
 echo "  ok    fit refusal"
+
+# --- coverage_sex against the cases lib/Karyotype.groovy is held to ----------------------------
+# The planner reads the same ratios to choose the contigs DeepVariant calls haploid
+# (lib/Karyotype.groovy, a port of coverage_sex): one table of cases for both.
+"${python}" - "${script}" "${here}/../../../tests/lib/fixtures/karyotype_cases.tsv" <<'PY'
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("cnv_coverage", sys.argv[1])
+spec = importlib.util.spec_from_loader("cnv_coverage", loader)
+c = importlib.util.module_from_spec(spec)
+loader.exec_module(c)
+rows = [l.rstrip("\n").split("\t") for l in open(sys.argv[2]) if l.strip() and not l.startswith("#")][1:]
+assert len(rows) >= 20, len(rows)
+num = lambda v: None if v == "." else float(v)
+for x, y, k in rows:
+    got = c.coverage_sex(num(x), num(y))
+    assert got == k, "coverage_sex({}, {}) = {}, not {}".format(x, y, got, k)
+print("  ok    coverage_sex on the {} shared cases".format(len(rows)))
+PY

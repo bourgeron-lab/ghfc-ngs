@@ -58,6 +58,16 @@ mkdir -p "${refs}/denovo_masks"
 printf 'flag\tfile\nLCR\tlcr.bed.gz\n' > "${refs}/denovo_masks/MANIFEST.tsv"
 touch "${refs}/denovo_masks/lcr.bed.gz" "${refs}/denovo_masks/lcr.bed.gz.tbi" \
       "${refs}/denovo_masks/union.bed.gz" "${refs}/denovo_masks/union.bed.gz.tbi"
+# BC001's coverage, already measured and XY: its chrX and chrY are called haploid at its first
+# call. The CNV_COVERAGE_SAMPLE stub writes XX for every sample it measures, so BC002 (female)
+# is diploid by its karyotype and BC003 (male in the pedigree) by the disagreement.
+mkdir -p "${data}/samples/1/0/BC001/coverage"
+echo stub > "${data}/samples/1/0/BC001/coverage/BC001.cov_b250q1.bw"
+printf '{"sample": "BC001", "tag": "cov_b250q1", "chrX_ratio": 0.5, "chrY_ratio": 0.5}\n' \
+    > "${data}/samples/1/0/BC001/coverage/BC001.cov_b250q1.json"
+# A reference that is not GRCh38, for the refusal of deepvariant_haploid on it
+touch "${refs}/small.fa"
+printf 'chr1\t1000\t6\t60\t61\nchrX\t5000\t1100\t60\t61\nchrY\t3000\t6200\t60\t61\n' > "${refs}/small.fa.fai"
 # A CNV panel for the cohort fit: main.nf reads its panel.json before the run
 mkdir -p "${refs}/cnv_panel/v0"
 printf '{"panel_version": "0", "tag": "cov_b250q1"}\n' > "${refs}/cnv_panel/v0/panel.json"
