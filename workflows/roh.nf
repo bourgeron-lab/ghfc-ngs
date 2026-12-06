@@ -3,6 +3,8 @@
  * Calls runs of homozygosity on each family's ancestry panel genotypes
  * Scores every member's inbreeding against the ancestry-pgs reference
  * Concatenates the family tables into cohort-level tables
+ * Calls a family again when its inputs snapshot - who its members' parents are - is not the one
+ * beside its tables
  *
  * Skips processing if output files already exist - only runs necessary modules
  */
@@ -18,6 +20,7 @@ workflow ROH {
     pedigree_file      // string: path to the cohort pedigree
     families           // collection: family IDs in the current pedigree - scopes the cohort merge
     need_call          // collection: families that need ROH calling
+    family_snapshots   // map: [fid: text] - each family's inputs snapshot
     need_cohort_merge  // boolean: whether the cohort table merge is needed
     gene_beds          // list: [symbol BED, ID BED], both empty when no gene annotation is configured
 
@@ -39,7 +42,7 @@ workflow ROH {
             .filter { fid, _bcf, _csi, _anc -> fid in need_call }
             .unique { fid, _bcf, _csi, _anc -> fid }
             .map { fid, bcf, csi, anc ->
-                tuple(fid, bcf, csi, anc, file(pedigree_file), reference, panel_name,
+                tuple(fid, bcf, csi, anc, file(pedigree_file), family_snapshots[fid], reference, panel_name,
                       genes_bed, gene_ids_bed, params.roh_min_gene_roh_mb)
             }
     )

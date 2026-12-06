@@ -22,6 +22,9 @@ process ROH_CALL {
   that region. The cohort pedigree is staged whole: the tool only reads the rows of
   the family's own samples, and needs no family pedigree from deepvariant_family.
 
+  The snapshot, built by the plan from the pedigree (lib/InputsSnapshot.groovy), is written as
+  <prefix>.inputs.tsv, so that the plan can tell an edit of a member's parents.
+
   Parameters
   ----------
   fid : val
@@ -34,6 +37,8 @@ process ROH_CALL {
     The family's ancestry table from ANCESTRY_PCS
   pedigree : path
     Cohort pedigree file
+  snapshot : val
+    The family's inputs snapshot, as text
   reference : val
     Path to the mounted ancestry-pgs reference bundle, with its roh/ tier
   panel_name : val
@@ -47,7 +52,8 @@ process ROH_CALL {
 
   Returns
   -------
-  Tuple of family ID and the per-sample, segment, gene and kinship tables, and the QC report
+  Tuple of family ID and the per-sample, segment, gene and kinship tables, the QC report and
+  the snapshot
   */
 
   tag "$fid"
@@ -57,12 +63,12 @@ process ROH_CALL {
     "${params.data}/families/${s1}/${s2}/${fid}/roh"
   },
     mode: 'copy',
-    pattern: "${fid}.${panel_name}.{froh.tsv,roh.tsv,roh_genes.tsv,kinship.tsv,roh.qc.json}"
+    pattern: "${fid}.${panel_name}.{froh.tsv,roh.tsv,roh_genes.tsv,kinship.tsv,roh.qc.json,inputs.tsv}"
 
   label 'roh_call'
 
   input:
-  tuple val(fid), path(bcf), path(bcf_index), path(ancestry_tsv), path(pedigree), val(reference), val(panel_name), val(genes_bed), val(gene_ids_bed), val(min_gene_roh_mb)
+  tuple val(fid), path(bcf), path(bcf_index), path(ancestry_tsv), path(pedigree), val(snapshot), val(reference), val(panel_name), val(genes_bed), val(gene_ids_bed), val(min_gene_roh_mb)
 
   output:
   tuple val(fid), path("${out_prefix}.froh.tsv"), emit: froh
@@ -71,6 +77,7 @@ process ROH_CALL {
   // Written only when the family has two or more members
   tuple val(fid), path("${out_prefix}.kinship.tsv"), emit: kinship, optional: true
   tuple val(fid), path("${out_prefix}.roh.qc.json"), emit: qc
+  tuple val(fid), path("${out_prefix}.inputs.tsv"), emit: inputs
 
   script:
   out_prefix = "${fid}.${panel_name}"
@@ -88,6 +95,8 @@ process ROH_CALL {
       ${genes_args} ${gene_ids_args} \\
       --out-prefix ${out_prefix} \\
       --threads ${task.cpus}
+
+  ${InputsSnapshot.decodeCommand(snapshot, "${out_prefix}.inputs.tsv")}
   """
 
   stub:
@@ -98,5 +107,6 @@ process ROH_CALL {
   printf 'IID\\tchrom\\tstart\\tend\\tlength_mb\\n' > ${out_prefix}.roh.tsv
   ${genes_stub}
   echo '{}' > ${out_prefix}.roh.qc.json
+  ${InputsSnapshot.decodeCommand(snapshot, "${out_prefix}.inputs.tsv")}
   """
 }

@@ -1224,6 +1224,7 @@ workflow {
             analysis_plan.mei.needed,
             analysis_plan.mei.existing,
             analysis_plan.mei.need_family,
+            analysis_plan.mei.snapshots,
             analysis_plan.mei.need_cohort_merge,
             rohGeneBeds()[0],
             meiExonBed()
@@ -1252,6 +1253,7 @@ workflow {
             analysis_plan.cnv_coverage.needed,
             analysis_plan.cnv_coverage.existing,
             analysis_plan.cnv_coverage.need_fit,
+            analysis_plan.cnv_coverage.fit_snapshot,
             cnv_panel_ref ? [dir: cnv_panel_ref.dir, version: cnv_panel_ref.version] : null
         )
         cnv_new_coverage = CNV_COVERAGE.out.coverage
@@ -1476,6 +1478,7 @@ workflow {
             pedigree_file,
             pedigree_data.families,
             analysis_plan.roh.needed,
+            analysis_plan.roh.snapshots,
             analysis_plan.roh.need_cohort_merge,
             rohGeneBeds()
         )
@@ -1800,8 +1803,11 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         ancestry: [needed: planBucket(), existing: planBucket(), need_extract: planBucket(), need_family_merge: [:], need_family_score: [:], need_cohort_merge: false],
         // from_ancestry: families whose panel or labels the ancestry step rebuilds in this run, so
         // their ROH inputs come from that run rather than disk. blocked: families with no ancestry
-        // outputs on disk and no ancestry step to make them.
-        roh: [needed: planBucket(), existing: planBucket(), from_ancestry: planBucket(), blocked: planBucket(), need_cohort_merge: false],
+        // outputs on disk and no ancestry step to make them. snapshots: fid -> the inputs snapshot
+        // of each family with tables to build or check; edited: families whose tables exist and
+        // were built from other parents, or for mei have no snapshot to say.
+        roh: [needed: planBucket(), existing: planBucket(), from_ancestry: planBucket(), blocked: planBucket(), need_cohort_merge: false,
+              snapshots: [:], edited: planBucket()],
         // needed/existing/no_cram/need_reviewer/reviewer_no_bam are samples, need_family and
         // family_existing families. no_cram: no call on disk and no CRAM to make one. A family
         // none of whose members can have a call is in neither family bucket, and out of the
@@ -1809,11 +1815,14 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         // snapshots: fid -> the inputs snapshot of each family with a table to build or check.
         expansionhunter: [needed: planBucket(), existing: planBucket(), no_cram: planBucket(), need_family: planBucket(), family_existing: planBucket(), need_cohort_merge: false, need_reviewer: planBucket(), reviewer_no_bam: planBucket(), snapshots: [:]],
         // As for expansionhunter: needed/existing/no_cram are samples, need_family and
-        // family_existing families
-        mei: [needed: planBucket(), existing: planBucket(), no_cram: planBucket(), need_family: planBucket(), family_existing: planBucket(), need_cohort_merge: false],
+        // family_existing families; snapshots and edited as for roh
+        mei: [needed: planBucket(), existing: planBucket(), no_cram: planBucket(), need_family: planBucket(), family_existing: planBucket(), need_cohort_merge: false,
+              snapshots: [:], edited: planBucket()],
         // needed/existing/no_cram are samples. fit_path is the cohort fit table, null with no
-        // usable panel; fit_skip says why a panel was set and cannot be used.
-        cnv_coverage: [needed: planBucket(), existing: planBucket(), no_cram: planBucket(), need_fit: false, fit_path: null, fit_skip: null],
+        // usable panel; fit_skip says why a panel was set and cannot be used. fit_snapshot: the
+        // fit's inputs snapshot; fit_edited: whether the table on disk was built from another.
+        cnv_coverage: [needed: planBucket(), existing: planBucket(), no_cram: planBucket(), need_fit: false, fit_path: null, fit_skip: null,
+                       fit_snapshot: null, fit_edited: false],
         // One sentinel entry, 'cohort'. stale_controls: samples with coverage that a complete
         // panel was built without.
         cnv_panel: [needed: planBucket(), existing: planBucket(), stale_controls: []],
@@ -2093,6 +2102,11 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
     // labels, so a family the ancestry step rebuilds in this run is re-called too: its old ROH
     // tables describe a panel or an ancestry label that is about to change. Named by the
     // ancestry panel label for the same reason, which also pins the bundle and its roh/ tier.
+    // The tables give each member's parents, their kinship and the inbreeding it predicts, so a
+    // family is re-called too when its inputs snapshot - who its members' parents are - is not
+    // the one beside its tables. Tables from before the snapshots have none: they name the
+    // parents they were built from, and are done when those are the pedigree's
+    // (FamilyPedigree.frohBuiltFrom).
     if ('roh' in RunContext.steps) {
         def panel_name = params.ancestry_panel_name
         def kinds = rohFamilyTableKinds()
@@ -2104,15 +2118,25 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             def outputs_exist = kinds.every { kind ->
                 new File("${fam_dir}/roh/${fid}.${panel_name}.${kind}.tsv").exists()
             }
+            def parentage = FamilyPedigree.parentage(cohort_family_rows[fid] ?: [])
+            def snapshot = InputsSnapshot.render([step: 'roh', panel: panel_name.toString(), family: fid.toString()], parentage)
+            plan.roh.snapshots[fid] = snapshot
             if (fid in held) {
                 if (outputs_exist) plan.roh.existing.add(fid)
                 return
             }
-            if (outputs_exist && !ancestry_redo) {
+            def inputs_path = "${fam_dir}/roh/${fid}.${panel_name}.inputs.tsv"
+            def same_inputs = !outputs_exist ? false : new File(inputs_path).exists() ?
+                InputsSnapshot.matches(inputs_path, snapshot) :
+                FamilyPedigree.frohBuiltFrom(new File("${fam_dir}/roh/${fid}.${panel_name}.froh.tsv").readLines(), parentage)
+            if (outputs_exist && same_inputs && !ancestry_redo) {
                 plan.roh.existing.add(fid)
                 return
             }
             plan.roh.needed.add(fid)
+            if (outputs_exist && !same_inputs) {
+                plan.roh.edited.add(fid)
+            }
             if (ancestry_redo) {
                 plan.roh.from_ancestry.add(fid)
                 return
@@ -2421,8 +2445,10 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             }
         }
 
-        // A family is rebuilt when its VCF or transmission table is missing or one of its members is (re)called. It
-        // is built from the members that have a call, so one with no CRAM is left out of it.
+        // A family is rebuilt when its VCF or transmission table is missing, one of its members is
+        // (re)called, or its inputs snapshot - who its members' parents are, which the
+        // transmission table is read against - is not the one beside its table. It is built from
+        // the members that have a call, so one with no CRAM is left out of it.
         families.each { fid ->
             def members = members_by_family[fid] ?: []
             def callable = members.findAll { barcode ->
@@ -2433,14 +2459,22 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             }
             def prefix = "${Sharding.getFamilyDir(params.data, fid)}/mei/megane/${fid}.${label}"
             def outputs_exist = Mei.FAMILY_SUFFIXES.every { ext -> new File("${prefix}.${ext}").exists() }
+            def snapshot = InputsSnapshot.render([step: 'mei', label: label.toString(), family: fid.toString()],
+                                                 FamilyPedigree.parentage(cohort_family_rows[fid] ?: []))
+            plan.mei.snapshots[fid] = snapshot
             if (fid in held) {
                 if (outputs_exist) plan.mei.family_existing.add(fid)
                 return
             }
-            if (outputs_exist && !callable.any { barcode -> barcode in plan.mei.needed }) {
+            def same_inputs = InputsSnapshot.matches("${prefix}.inputs.tsv", snapshot)
+            def recalled = callable.any { barcode -> barcode in plan.mei.needed }
+            if (outputs_exist && same_inputs && !recalled) {
                 plan.mei.family_existing.add(fid)
             } else {
                 plan.mei.need_family.add(fid)
+                if (outputs_exist && !same_inputs && !recalled) {
+                    plan.mei.edited.add(fid)
+                }
             }
         }
 
@@ -2471,15 +2505,28 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         def any_coverage = plan.cnv_coverage.existing || plan.cnv_coverage.needed
 
         // The fit depends on every sample, as the MEI cohort files do, so it is rebuilt whenever
-        // one is (re)computed. A new panel version is a new file name.
+        // one is (re)computed. A new panel version is a new file name. It holds each sample's
+        // coverage sex against its pedigree sex, so it is rebuilt too when its inputs snapshot -
+        // the family and the pedigree sex of every sample with coverage - is not the one beside it.
         def panel = ('cnv_coverage' in RunContext.steps) ? readCnvPanel() : null
         if (panel && !panel.error) {
             if (panel.tag != tag) {
                 plan.cnv_coverage.fit_skip = "the panel in ${panel.dir} is ${panel.tag}, and this cohort's coverage ${tag}".toString()
             } else {
                 plan.cnv_coverage.fit_path = "${params.data}/cohorts/${params.cohort_name}/coverage/${params.cohort_name}.${tag}.panel_v${panel.version}.fit.tsv".toString()
+                // Sorted by family, then sample: a pedigree whose rows are only reordered is the same
+                def fit_rows = (cohort_family_rows.keySet() as List).sort()
+                    .collectMany { fid -> cohort_family_rows[fid] }
+                    .findAll { row -> row[1] in plan.cnv_coverage.existing || row[1] in plan.cnv_coverage.needed }
+                    .collect { row -> [row[0], row[1], row[4]] }
+                plan.cnv_coverage.fit_snapshot = InputsSnapshot.render(
+                    [step: 'cnv_coverage_fit', cohort: params.cohort_name.toString(), tag: tag.toString(), panel: "v${panel.version}".toString()],
+                    fit_rows)
+                def fit_exists = new File(plan.cnv_coverage.fit_path).exists()
+                def fit_same = InputsSnapshot.matches(plan.cnv_coverage.fit_path.replaceAll(/\.tsv$/, '.inputs.tsv'), plan.cnv_coverage.fit_snapshot)
+                plan.cnv_coverage.fit_edited = fit_exists && !fit_same && plan.cnv_coverage.needed.size() == 0
                 plan.cnv_coverage.need_fit = any_coverage &&
-                    (!new File(plan.cnv_coverage.fit_path).exists() || plan.cnv_coverage.needed.size() > 0)
+                    (!fit_exists || !fit_same || plan.cnv_coverage.needed.size() > 0)
             }
         }
 
@@ -3365,9 +3412,9 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
     == Short Tandem Repeats ==
     EXPANSIONHUNTER: ${'expansionhunter' in RunContext.steps ? "${analysis_plan.expansionhunter.existing.size()} individuals done and ${analysis_plan.expansionhunter.needed.size()} to do (${analysis_plan.expansionhunter.no_cram.size()} with no CRAM), ${analysis_plan.expansionhunter.need_family.size()} families to merge, cohort merge: ${analysis_plan.expansionhunter.need_cohort_merge ? 'Yes' : 'No'}, ${analysis_plan.expansionhunter.need_reviewer.size()} individuals to draw with REViewer" : 'Skipped (step not requested)'}
     == Mobile Element Insertions ==
-    MEI (MEGAnE): ${'mei' in RunContext.steps ? "${analysis_plan.mei.existing.size()} individuals done and ${analysis_plan.mei.needed.size()} to do (${analysis_plan.mei.no_cram.size()} with no CRAM), ${analysis_plan.mei.need_family.size()} families to joint-call, cohort scoring: ${analysis_plan.mei.need_cohort_merge ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
+    MEI (MEGAnE): ${'mei' in RunContext.steps ? "${analysis_plan.mei.existing.size()} individuals done and ${analysis_plan.mei.needed.size()} to do (${analysis_plan.mei.no_cram.size()} with no CRAM), ${analysis_plan.mei.need_family.size()} families to joint-call (${analysis_plan.mei.edited.size()} with changed inputs), cohort scoring: ${analysis_plan.mei.need_cohort_merge ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
     == Coverage for CNV/SV ==
-    CNV_COVERAGE: ${'cnv_coverage' in RunContext.steps ? "${analysis_plan.cnv_coverage.existing.size()} individuals done and ${analysis_plan.cnv_coverage.needed.size()} to do (${analysis_plan.cnv_coverage.no_cram.size()} with no CRAM), cohort fit: ${analysis_plan.cnv_coverage.need_fit ? 'Yes' : (analysis_plan.cnv_coverage.fit_skip ? 'Skipped (panel of another tag)' : 'No')}" : 'Skipped (step not requested)'}
+    CNV_COVERAGE: ${'cnv_coverage' in RunContext.steps ? "${analysis_plan.cnv_coverage.existing.size()} individuals done and ${analysis_plan.cnv_coverage.needed.size()} to do (${analysis_plan.cnv_coverage.no_cram.size()} with no CRAM), cohort fit: ${analysis_plan.cnv_coverage.need_fit ? (analysis_plan.cnv_coverage.fit_edited ? 'Yes (changed inputs)' : 'Yes') : (analysis_plan.cnv_coverage.fit_skip ? 'Skipped (panel of another tag)' : 'No')}" : 'Skipped (step not requested)'}
     == SVengers ==
     SVENGERS: ${'svengers' in RunContext.steps ? "${analysis_plan.svengers.existing.size()} individuals called and ${analysis_plan.svengers.needed.size()} to do (${analysis_plan.svengers.no_cram.size()} with no CRAM, ${analysis_plan.svengers.no_vaf.size()} with no VAF track), depth tracks to make: ${analysis_plan.svengers.need_allmq.size()} every-MAPQ, ${analysis_plan.svengers.need_depth.size()} MAPQ 40" : 'Skipped (step not requested)'}
     CNV_PANEL: ${'cnv_panel' in RunContext.steps ? "v${params.cnv_panel_version}: ${analysis_plan.cnv_panel.existing ? 'done' : (analysis_plan.cnv_panel.needed ? 'to build' : 'nothing to build it from')}" : 'Skipped (step not requested)'}
@@ -3381,7 +3428,7 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
     FREQ: ${'freq' in RunContext.steps ? "${analysis_plan.freq.mask_existing.size()} masks done and ${analysis_plan.freq.mask_needed.size()} to make (${analysis_plan.freq.no_gvcf.size()} with no gVCF), ${analysis_plan.freq.family_existing.size()} family shares done and ${analysis_plan.freq.need_family.size()} to do (${analysis_plan.freq.edited.size()} with changed inputs, ${analysis_plan.freq.no_rare.size()} families with no rare split, ${analysis_plan.freq.excluded.size()} samples left out by QC), accumulators: ${analysis_plan.freq.need_cohort ? "v${analysis_plan.freq.next_version}${params.freq_rebuild ? ' from scratch' : ''}" : (analysis_plan.freq.current_version != null ? "v${analysis_plan.freq.current_version} current" : 'none')}, cohort Wombat tables with the frequencies: ${analysis_plan.freq.wombat_existing.size()} done and ${analysis_plan.freq.wombat_needed.size()} to do" : 'Skipped (step not requested)'}
     == Ancestry / PGS ==
     ANCESTRY: ${'ancestry' in RunContext.steps ? "${analysis_plan.ancestry.existing.size()} families done and ${analysis_plan.ancestry.needed.size()} to do (${analysis_plan.ancestry.need_extract.size()} samples needing panel extraction)" : 'Skipped (step not requested)'}
-    ROH: ${'roh' in RunContext.steps ? "${analysis_plan.roh.existing.size()} families done and ${analysis_plan.roh.needed.size()} to do (${analysis_plan.roh.from_ancestry.size()} waiting on this run's ancestry)" : 'Skipped (step not requested)'}
+    ROH: ${'roh' in RunContext.steps ? "${analysis_plan.roh.existing.size()} families done and ${analysis_plan.roh.needed.size()} to do (${analysis_plan.roh.from_ancestry.size()} waiting on this run's ancestry, ${analysis_plan.roh.edited.size()} for an edited pedigree)" : 'Skipped (step not requested)'}
     == Other ==
     EXTRACTOR: ${analysis_plan.extractor.tsv_count > 0 ? "${analysis_plan.extractor.tsv_count} TSV files to process on ${analysis_plan.extractor.families.size()} families / ${analysis_plan.extractor.samples.size()} samples" : 'Skipped (no TSV files provided)'}
     ========================================================================================
@@ -3415,6 +3462,9 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
     if (analysis_plan.roh.needed) {
         log.info "Families needing ROH/inbreeding: ${analysis_plan.roh.needed.join(', ')}"
     }
+    if (analysis_plan.roh.edited) {
+        log.info "Families whose ROH tables are redone for an edited pedigree: ${analysis_plan.roh.edited.take(50).join(', ')}${analysis_plan.roh.edited.size() > 50 ? ' and others' : ''}"
+    }
     if (analysis_plan.expansionhunter.needed) {
         log.info "Individuals needing ExpansionHunter: ${analysis_plan.expansionhunter.needed.join(', ')}"
     }
@@ -3427,6 +3477,9 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
     }
     if (analysis_plan.mei.needed) {
         log.info "Individuals needing MEI calls: ${analysis_plan.mei.needed.join(', ')}"
+    }
+    if (analysis_plan.mei.edited) {
+        log.info "Families whose MEI joint call and transmission table are redone for an edited pedigree, or have no record of theirs: ${analysis_plan.mei.edited.take(50).join(', ')}${analysis_plan.mei.edited.size() > 50 ? ' and others' : ''}"
     }
     if (analysis_plan.mei.no_cram) {
         // Not an error, as for expansionhunter: a gVCF-only sample has nothing to call insertions from

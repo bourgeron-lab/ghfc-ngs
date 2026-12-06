@@ -17,6 +17,10 @@ process CNV_COVERAGE_FIT {
   genetics-viz flags the samples that match the panel poorly from it. The file depends on
   every sample, so it is rebuilt whenever one is (re)computed.
 
+  The snapshot, built by the plan from the pedigree (lib/InputsSnapshot.groovy), is written
+  beside the table as .fit.inputs.tsv, so that the plan can tell an edit of a sample's family
+  or sex.
+
   Parameters
   ----------
   cohort_name : val
@@ -25,6 +29,8 @@ process CNV_COVERAGE_FIT {
     Every sample's bigWig and JSON
   pedigree : path
     The cohort pedigree
+  snapshot : val
+    The fit's inputs snapshot, as text
   panel_dir : path
     A panel version directory, as cnv_panel writes it
   tag : val
@@ -36,25 +42,26 @@ process CNV_COVERAGE_FIT {
 
   Returns
   -------
-  Tuple of cohort name and the fit table
+  Tuple of cohort name, the fit table and the snapshot
   */
 
   tag "${cohort_name}"
 
   publishDir "${params.data}/cohorts/${cohort_name}/coverage",
     mode: 'copy',
-    pattern: "${cohort_name}.${tag}.panel_v${panel_version}.fit.tsv"
+    pattern: "${cohort_name}.${tag}.panel_v${panel_version}.fit{,.inputs}.tsv"
 
   label 'cnv_coverage_fit'
 
   input:
   // In their own directory, so that a sample named after the cohort cannot collide with an output
-  tuple val(cohort_name), path(files, stageAs: 'inputs/*'), path(pedigree), path(panel_dir), val(tag), val(panel_version), path(script)
+  tuple val(cohort_name), path(files, stageAs: 'inputs/*'), path(pedigree), val(snapshot), path(panel_dir), val(tag), val(panel_version), path(script)
 
   output:
-  tuple val(cohort_name), path("${cohort_name}.${tag}.panel_v${panel_version}.fit.tsv"), emit: fit
+  tuple val(cohort_name), path("${prefix}.tsv"), path("${prefix}.inputs.tsv"), emit: fit
 
   script:
+  prefix = "${cohort_name}.${tag}.panel_v${panel_version}.fit"
   """
   set -euo pipefail
 
@@ -64,11 +71,15 @@ process CNV_COVERAGE_FIT {
       --tag ${tag} \\
       --panel-dir ${panel_dir} \\
       --threads ${task.cpus} \\
-      --out ${cohort_name}.${tag}.panel_v${panel_version}.fit.tsv
+      --out ${prefix}.tsv
+
+  ${InputsSnapshot.decodeCommand(snapshot, "${prefix}.inputs.tsv")}
   """
 
   stub:
+  prefix = "${cohort_name}.${tag}.panel_v${panel_version}.fit"
   """
-  printf 'family_id\\tsample\\tpedigree_sex\\tcoverage_sex\\tfit_mad\\tchrX_ratio\\tchrY_ratio\\n' > ${cohort_name}.${tag}.panel_v${panel_version}.fit.tsv
+  printf 'family_id\\tsample\\tpedigree_sex\\tcoverage_sex\\tfit_mad\\tchrX_ratio\\tchrY_ratio\\n' > ${prefix}.tsv
+  ${InputsSnapshot.decodeCommand(snapshot, "${prefix}.inputs.tsv")}
   """
 }

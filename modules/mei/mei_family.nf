@@ -27,6 +27,9 @@ process MEI_FAMILY {
   uncertain, or cannot tell because a parent is not genotyped. Insertions in centromeres
   and the acrocentric short arms (resources/GRCh38.mei_mask.bed) are flagged.
 
+  The snapshot, built by the plan from the pedigree (lib/InputsSnapshot.groovy), is written as
+  <prefix>.inputs.tsv, so that the plan can tell an edit of a member's parents.
+
   Parameters
   ----------
   fid : val
@@ -35,6 +38,8 @@ process MEI_FAMILY {
     The members' MEI_CALL outputs: VCFs and joint-calling inputs
   pedigree : path
     Cohort pedigree file; only the family's rows are read
+  snapshot : val
+    The family's inputs snapshot, as text
   ref : path
     The reference the members were called against
   ref_fai : path
@@ -49,7 +54,7 @@ process MEI_FAMILY {
   Returns
   -------
   Tuple of family ID, joint insertion VCF and its index, joint absent-ME VCF and its
-  index; and the transmission table
+  index; and the transmission table with the snapshot
   */
 
   tag "${fid}"
@@ -59,19 +64,19 @@ process MEI_FAMILY {
     "${params.data}/families/${s1}/${s2}/${fid}/mei/megane"
   },
     mode: 'copy',
-    pattern: "${fid}.${label}{.mei.vcf.gz,.mei.vcf.gz.tbi,.absent.vcf.gz,.absent.vcf.gz.tbi,.transmission.tsv}"
+    pattern: "${fid}.${label}{.mei.vcf.gz,.mei.vcf.gz.tbi,.absent.vcf.gz,.absent.vcf.gz.tbi,.transmission.tsv,.inputs.tsv}"
 
   label 'mei_family'
 
   input:
   // Staged into a subdirectory, so a family named after its only member cannot have its
   // input and its output under the same name
-  tuple val(fid), path(files, stageAs: 'inputs/*'), path(pedigree), path(ref), path(ref_fai), path(mask), val(label), path(transmission)
+  tuple val(fid), path(files, stageAs: 'inputs/*'), path(pedigree), val(snapshot), path(ref), path(ref_fai), path(mask), val(label), path(transmission)
 
   output:
   tuple val(fid), path("${prefix}.mei.vcf.gz"), path("${prefix}.mei.vcf.gz.tbi"),
         path("${prefix}.absent.vcf.gz"), path("${prefix}.absent.vcf.gz.tbi"), emit: vcfs
-  tuple val(fid), path("${prefix}.transmission.tsv"), emit: transmission
+  tuple val(fid), path("${prefix}.transmission.tsv"), path("${prefix}.inputs.tsv"), emit: transmission
 
   script:
   prefix = "${fid}.${label}"
@@ -141,6 +146,8 @@ process MEI_FAMILY {
       --mask ${mask} \\
       --label ${label} \\
       --out ${prefix}.transmission.tsv
+
+  ${InputsSnapshot.decodeCommand(snapshot, "${prefix}.inputs.tsv")}
   """
 
   stub:
@@ -151,5 +158,6 @@ process MEI_FAMILY {
     touch ${prefix}.\${kind}.vcf.gz.tbi
   done
   printf 'family_id\\tchild\\tfather\\tmother\\tmei_class\\tchrom\\tpos\\tmasked\\ttransmission\\n${fid}\\t${fid}_s1\\t${fid}_s2\\t${fid}_s3\\tALU\\tchr1\\t1000\\t0\\tinherited_father\\n' > ${prefix}.transmission.tsv
+  ${InputsSnapshot.decodeCommand(snapshot, "${prefix}.inputs.tsv")}
   """
 }

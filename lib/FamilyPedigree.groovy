@@ -75,6 +75,36 @@ class FamilyPedigree {
     }
 
     /**
+     * Who the parents are: [fid, sample, father, mother] of every member but the dummies, whose
+     * own rows no table reads. What a step that only reads the parents (roh, mei) records in its
+     * inputs snapshot, so that an edit of a sex or a phenotype rebuilds nothing there.
+     */
+    static List<List<String>> parentage(List<List<String>> rows) {
+        return rows.findAll { !DummyMember.isDummy(it[1]) }.collect { it.take(4) }
+    }
+
+    /**
+     * Whether a ROH table written before the roh step had inputs snapshots was built from this
+     * parentage. ancestry-pgs writes, in <FID>.<panel>.froh.tsv, each sample's father and mother
+     * as it read them from the pedigree ('.' for none), so the table is its own record: it was
+     * built from this parentage when every sample of the table is a member with those parents.
+     * Anything else - no such columns, a sample that is not a member, another parent - is not,
+     * and costs one call of the family, after which its snapshot is the record.
+     */
+    static boolean frohBuiltFrom(List<String> lines, List<List<String>> parentage) {
+        if (!lines) return false
+        def header = lines[0].split('\t', -1) as List
+        def cols = ['IID', 'father', 'mother'].collect { header.indexOf(it) }
+        if (cols.any { it < 0 }) return false
+        def parent = { String p -> p.trim() in ['', '0', '-9', '.', 'NA'] ? '0' : p.trim() }
+        def expected = parentage.collectEntries { [it[1], [it[2], it[3]]] }
+        def rows = lines.drop(1).findAll { it.trim() }.collect { it.split('\t', -1) as List }
+        return !rows.isEmpty() && rows.every { row ->
+            row.size() > cols.max() && expected[row[cols[0]].trim()] == [parent(row[cols[1]]), parent(row[cols[2]])]
+        }
+    }
+
+    /**
      * What differs between two versions of a family's rows, one clause per member, for the run
      * summary: "KID: father DAD -> 0", "NEW: added", "OLD: removed". Empty when they are the same.
      */
