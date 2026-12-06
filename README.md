@@ -1431,7 +1431,7 @@ Only processes that haven't completed successfully will be re-run.
 The pipeline uses the following containers by default:
 
 - **Alignment**: `fcliquet/align:1.0.0` (samtools 1.25, bwa-mem2 2.3, minibwa 0.7, samblaster 0.1.26; see `containers/align/Dockerfile`)
-- **DeepVariant**: `google/deepvariant:1.10.0-beta` for `MAKE_EXAMPLES`, `google/deepvariant:1.9.0` for `CALL_VARIANTS` and `POSTPROCESS_VARIANTS`
+- **DeepVariant**: `google/deepvariant:1.10.0-beta` for `MAKE_EXAMPLES`, `google/deepvariant:1.9.0` for `CALL_VARIANTS` and `POSTPROCESS_VARIANTS`. The mix gives the calls of 1.9.0 for the three stages; see [the DeepVariant versions](documentation/params.md#the-deepvariant-versions) before changing one
 - **GLnexus**: `cgrlab/glnexus:v1.4.1`
 - **VEP**: `fcliquet/ensembl-vep:release_115.0-samtools` (Ensembl's release 115 image plus samtools 1.24, which LOFTEE's `ANC_ALLELE` check needs; see `containers/vep/Dockerfile`)
 - **MEI**: `fcliquet/megane:1.1.1-1` (the [MEGAnE fork](https://github.com/fcliquet/MEGAnE), with samtools, bcftools, bedtools and python 3.7; its Dockerfile is in the fork)
