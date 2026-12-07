@@ -314,7 +314,7 @@ stub_pass rerun
 
 # The called samples are held against their coverage: none is diploid where it says haploid,
 # until BC001's record is taken away, which makes it a call from before the records. Planned only.
-if ! grep -qF 'of the 4 done: 0 diploid where the coverage says haploid' "${out}/rerun.out"; then
+if ! grep -qF 'of the 4 done: 0 diploid where the coverage says haploid, 1 kept diploid by a doubt (1 pedigree sex disagrees), 0 with no coverage' "${out}/rerun.out"; then
     echo "  FAIL  rerun: the summary does not report the called samples' chrX and chrY (see ${out}/rerun.out)"; fail=1
 fi
 mv "$(smp 1)" "${out}/BC001.ploidy.json.kept"
