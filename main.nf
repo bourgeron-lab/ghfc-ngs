@@ -2768,8 +2768,10 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
                         recall_candidates[barcode] = decision
                     }
                 }
-            } else if (!decision.haploid_contigs && Karyotype.haploidContigs(decision.karyotype)) {
-                // Its karyotype alone would be haploid: what keeps it diploid
+            } else if (!decision.haploid_contigs && decision.reason != 'karyotype') {
+                // Diploid for a doubt, not for its karyotype: a coverage that is not close to whole
+                // copy numbers (a partial loss of Y reads so), a pedigree sex that disagrees, a
+                // sample QC flag. Counted by reason, so that none stays diploid unseen.
                 def why = decision.reason.startsWith('pedigree') ? 'pedigree sex disagrees' : decision.reason
                 dv.haploid_report.vetoed[why] = (dv.haploid_report.vetoed[why] ?: 0) + 1
             }

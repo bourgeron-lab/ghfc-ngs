@@ -637,7 +637,9 @@ a diploid one, so nothing that reads the calls changes.
   from before this, diploid everywhere. Each family's joint call has
   `<FID>.norm.ploidy.tsv` beside it, with its members' haploid contigs as it saw them.
 - **Samples already called are not called again.** The plan summary counts those that are
-  diploid where their coverage now says haploid, and those a doubt keeps diploid.
+  diploid where their coverage now says haploid, and those a doubt keeps diploid, by reason:
+  `coverage ambiguous` (a male with a partial loss of Y reads so), `pedigree sex disagrees`, a
+  sample QC flag.
 
 #### Samples already called: `deepvariant_sex_recall`
 
