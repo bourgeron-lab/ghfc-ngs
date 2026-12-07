@@ -14,7 +14,8 @@ include { FAMILIAL_PEDIGREE } from '../modules/deepvariant_family/familial_pedig
 workflow DEEPVARIANT_FAMILY {
 
     take:
-    family_gvcfs        // channel: [fid, [barcodes], [gvcfs], [tbis]]
+    family_gvcfs        // channel: [fid, [barcodes], [gvcfs], [tbis], [haploid contigs]] - the last
+                        // each member's, as its gVCF was called: 'chrX,chrY', '' or '?'
     pedigree_file       // path: cohort pedigree file
     outdated_pedigrees  // list: families whose {FID}.pedigree.tsv does not hold their cohort rows,
                         // taken as missing so that it is written again
@@ -24,7 +25,7 @@ workflow DEEPVARIANT_FAMILY {
 
     // Check existing outputs for each family
     family_with_status = family_gvcfs
-        .map { fid, barcodes, gvcfs, tbis ->
+        .map { fid, barcodes, gvcfs, tbis, contigs ->
             def fam_dir = Sharding.getFamilyDir(params.data, fid)
             def norm_bcf = file("${fam_dir}/vcfs/${fid}.norm.bcf")
             def norm_csi = file("${fam_dir}/vcfs/${fid}.norm.bcf.csi")
@@ -35,7 +36,7 @@ workflow DEEPVARIANT_FAMILY {
             // nor an out-of-date one, which would be
             def has_pedigree = pedigree.exists() && pedigree.size() > 0 && !(fid in outdated_pedigrees)
             
-            [fid: fid, barcodes: barcodes, gvcfs: gvcfs, tbis: tbis,
+            [fid: fid, barcodes: barcodes, gvcfs: gvcfs, tbis: tbis, contigs: contigs,
              norm_bcf: norm_bcf, norm_csi: norm_csi, pedigree: pedigree,
              has_norm_bcf: has_norm_bcf, has_pedigree: has_pedigree]
         }
@@ -63,8 +64,14 @@ workflow DEEPVARIANT_FAMILY {
     // Run GLnexus for families that need it
     GLNEXUS_FAMILY(families_need_glnexus)
 
+    // What the joint call is built from on chrX and chrY: each member's haploid contigs,
+    // written beside it as <FID>.norm.ploidy.tsv (lib/Karyotype.groovy)
+    family_ploidy = family_with_status
+        .filter { rec -> !rec.has_norm_bcf }
+        .map { rec -> [rec.fid, Karyotype.familyRecord([rec.barcodes, rec.contigs].transpose().collectEntries())] }
+
     // Normalize family VCF files (only for newly created ones)
-    NORMALIZE(GLNEXUS_FAMILY.out.family_vcf)
+    NORMALIZE(GLNEXUS_FAMILY.out.family_vcf.join(family_ploidy))
 
     // Extract family-specific pedigree files
     // Include families that ran through GLnexus (need pedigree) + families that only need pedigree

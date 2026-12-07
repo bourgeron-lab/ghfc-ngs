@@ -1,5 +1,19 @@
 process POSTPROCESS_VARIANTS {
-    
+    /*
+    The sample's VCF and gVCF from call_variants' output, and the record of how chrX and chrY
+    were called.
+
+    With haploid contigs (decision.haploid_contigs, lib/Karyotype.groovy), postprocess_variants
+    genotypes them haploid outside the PARs of par_bed: a heterozygous call there becomes the
+    more likely of 0/0 and 1/1. Only this stage takes the flags. On make_examples they would
+    only change the gVCF's reference blocks, every one of which then reaches GQ 50 and merges
+    with its neighbours into 1 kb blocks that keep the lowest depth: measured on three fathers,
+    their chrX bases at GQ 20 and depth 10 fell from 84-89% to 27-45%, for the same variant calls.
+
+    <barcode>.ploidy.json holds the decision, and is the only record of it: no file name and no
+    header says how chrX and chrY were called.
+    */
+
     tag "$barcode"
     
     publishDir {
@@ -10,17 +24,25 @@ process POSTPROCESS_VARIANTS {
         def (s1, s2) = Sharding.getShards(barcode)
         "${params.data}/samples/${s1}/${s2}/${barcode}/deepvariant"
     }, pattern: "${barcode}.g.vcf.gz*", mode: 'copy'
-    
+    publishDir {
+        def (s1, s2) = Sharding.getShards(barcode)
+        "${params.data}/samples/${s1}/${s2}/${barcode}/deepvariant"
+    }, pattern: "${barcode}.ploidy.json", mode: 'copy'
+
     input:
-    tuple val(barcode), path(called_variants), path(gvcf_records), path(call_variant_outputs)
+    tuple val(barcode), path(called_variants), path(gvcf_records), path(call_variant_outputs), val(decision)
     val ref
-    
+    path par_bed
+
     output:
     tuple val(barcode), path("${barcode}.vcf.gz"), path("${barcode}.vcf.gz.tbi"), emit: vcf
     tuple val(barcode), path("${barcode}.g.vcf.gz"), path("${barcode}.g.vcf.gz.tbi"), emit: gvcf
-    
+    tuple val(barcode), path("${barcode}.ploidy.json"), emit: record
+
     script:
     num_threads = params.deepvariant_threads
+    def haploid = Karyotype.contigsArg(decision)
+    def haploid_args = haploid ? "--haploid_contigs \"${haploid}\" --par_regions_bed ${par_bed}" : ''
     """
     ulimit -v unlimited
 
@@ -35,7 +57,7 @@ process POSTPROCESS_VARIANTS {
         --cpus "${num_threads}" \\
         --small_model_cvo_records make_examples_call_variant_outputs.tfrecord@${num_threads}.gz \\
         --gvcf_outfile ${barcode}.g.vcf.gz \\
-        --nonvariant_site_tfrecord_path gvcf.tfrecord@${num_threads}.gz
+        --nonvariant_site_tfrecord_path gvcf.tfrecord@${num_threads}.gz ${haploid_args}
     
     # Index the output files only if index doesn't exist
     if [[ ! -f ${barcode}.vcf.gz.tbi ]]; then
@@ -45,6 +67,8 @@ process POSTPROCESS_VARIANTS {
     if [[ ! -f ${barcode}.g.vcf.gz.tbi ]]; then
         tabix -p vcf ${barcode}.g.vcf.gz
     fi
+
+    ${InputsSnapshot.decodeCommand(Karyotype.record(barcode, decision, 'call'), "${barcode}.ploidy.json")}
     """
     
     stub:
@@ -53,5 +77,6 @@ process POSTPROCESS_VARIANTS {
     touch ${barcode}.vcf.gz.tbi
     touch ${barcode}.g.vcf.gz
     touch ${barcode}.g.vcf.gz.tbi
+    ${InputsSnapshot.decodeCommand(Karyotype.record(barcode, decision, 'call', true), "${barcode}.ploidy.json")}
     """
 }

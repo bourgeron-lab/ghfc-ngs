@@ -402,7 +402,9 @@ Runs individual variant calling using Google DeepVariant's 3-stage pipeline:
 
 Also generates VAF (Variant Allele Frequency) bedgraph files for visualization.
 
-**Outputs:** VCF files, gVCF files, VAF bedgraph files
+**chrX and chrY.** With `deepvariant_haploid` (the default), `postprocess_variants` genotypes chrX and chrY as haploid outside the PARs, on the contigs the sample's coverage sex gives: both for XY and XYY, chrY for XXY, none for XX. An ambiguous coverage, a pedigree sex that disagrees with it, a sample QC flag on the sex chromosomes or no coverage at all keep the call diploid. The coverage comes from `cnv_coverage`, on disk or from the same run, so list that step with this one. What was decided is written beside the gVCF as `<barcode>.ploidy.json`; a gVCF without one was called diploid. Samples already called are left as they are, and counted in the plan summary. See [documentation/params.md](documentation/params.md#chrx-and-chry-deepvariant_haploid).
+
+**Outputs:** VCF files, gVCF files, the ploidy record, VAF bedgraph files
 
 #### DeepVariant Family Workflow
 
@@ -910,6 +912,7 @@ data/
 │               ├── deepvariant/   # DeepVariant outputs
 │               │   ├── BC001.g.vcf.gz
 │               │   ├── BC001.g.vcf.gz.tbi
+│               │   ├── BC001.ploidy.json                       # How chrX and chrY were called
 │               │   ├── BC001.vcf.gz
 │               │   └── BC001.vcf.gz.tbi
 │               ├── svs/           # SV calling outputs
@@ -965,6 +968,7 @@ data/
 │               ├── vcfs/
 │               │   ├── FID001.norm.bcf                                      # Normalized family BCF
 │               │   ├── FID001.norm.bcf.csi
+│               │   ├── FID001.norm.ploidy.tsv                               # Its members' haploid contigs
 │               │   ├── FID001.rare.vcf.gz                                   # Rare variants (pre-VEP)
 │               │   ├── FID001.rare.vcf.gz.tbi
 │               │   ├── FID001.common.bcf                                    # Common variants
@@ -1121,6 +1125,7 @@ All sample and family output paths include two shard levels (`{S1}/{S2}`) comput
 
 - **Individual VCF files**: `${data}/samples/{S1}/{S2}/${barcode}/deepvariant/${barcode}.vcf.gz`
 - **Individual gVCF files**: `${data}/samples/{S1}/{S2}/${barcode}/deepvariant/${barcode}.g.vcf.gz`
+- **Ploidy record**: `${barcode}.ploidy.json` beside them - `haploid_contigs` (the contigs of chrX and chrY called haploid, empty for a diploid call), `karyotype`, `chrX_ratio`, `chrY_ratio`, `pedigree_sex`, `qc_flags`, `evidence`, `reason` and `made_by`
 - **VCF indices**: `*.vcf.gz.tbi` and `*.g.vcf.gz.tbi`
 - **VAF bedgraph files**: `${data}/samples/{S1}/{S2}/${barcode}/sequences/${barcode}.vaf.bedgraph.gz`
 - **VAF bedgraph indices**: `${data}/samples/{S1}/{S2}/${barcode}/sequences/${barcode}.vaf.bedgraph.gz.tbi`
@@ -1128,6 +1133,7 @@ All sample and family output paths include two shard levels (`{S1}/{S2}`) comput
 ### DeepVariant Family Outputs
 
 - **Normalized BCF files**: `${data}/families/{S1}/{S2}/${FID}/vcfs/${FID}.norm.bcf`
+- **Joint call ploidy**: `${FID}.norm.ploidy.tsv` beside them - `sample haploid_contigs`, each member's haploid contigs as the joint call saw them (`-` for none)
 - **Normalized BCF indices**: `${data}/families/{S1}/{S2}/${FID}/vcfs/${FID}.norm.bcf.csi`
 - **Family pedigree files**: `${data}/families/{S1}/{S2}/${FID}/${FID}.pedigree.tsv`
 

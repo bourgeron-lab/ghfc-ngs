@@ -412,6 +412,36 @@ def normaliseSteps(value) {
 // arrives as exactly that string - measured on 26.04, for both `--flag false` and `--flag=false`.
 // Only a YAML params file yields a real Boolean. So a bare truth test on a flag reads the
 // operator's "off" as "on", which for a flag that deletes call sets is not survivable.
+// The chrX and chrY part of the DEEPVARIANT_SAMPLE summary line (lib/Karyotype.groovy): of the
+// samples to call, how many are haploid there, and of those called, how many are diploid where
+// their coverage says haploid, or kept diploid by a doubt. Empty when the step is not requested.
+def ploidySummary(plan) {
+    if (!('deepvariant_sample' in RunContext.steps)) return ''
+    def dv = plan.deepvariant_sample
+    def parts = []
+    if (dv.needed) {
+        def haploid = dv.ploidy.decided.count { _barcode, decision -> decision.haploid_contigs }
+        parts << "chrX/chrY of those to do: ${haploid} haploid, ${dv.ploidy.decided.size() - haploid} diploid, ${dv.ploidy.from_run.size()} decided on this run's coverage"
+    }
+    def report = dv.haploid_report
+    if (report.checked) {
+        def vetoed = report.vetoed.collect { why, n -> "${n} ${why}" }.sort().join(', ')
+        parts << "of the ${report.checked} done: ${report.upgradable.size()} diploid where the coverage says haploid, ${report.vetoed.values().sum() ?: 0} kept diploid by a doubt${vetoed ? " (${vetoed})" : ''}, ${report.no_coverage} with no coverage"
+    }
+    return parts ? " (${parts.join('; ')})" : ''
+}
+
+// A TSV with a header line as a list of rows, each a map of column -> value; [] with no file
+// or no line. Blank lines are skipped.
+def readTsvRows(String path) {
+    def f = new File(path)
+    if (!f.isFile()) return []
+    def lines = f.readLines().findAll { line -> line.trim() }
+    if (!lines) return []
+    def header = lines[0].split('\t', -1) as List
+    return lines.drop(1).collect { line -> [header, line.split('\t', -1) as List].transpose().collectEntries() }
+}
+
 def asBoolean(value) {
     if (value == null) return false
     if (value instanceof Boolean) return value
@@ -741,6 +771,24 @@ def validateParams() {
         }
     }
 
+    // deepvariant_sample calls chrX and chrY haploid outside GRCh38's PARs (a BED of the
+    // repository), on contigs of those names. Checked on the reference's index when there is
+    // one: a stub run's is empty, and DeepVariant itself stops on a missing one.
+    if ('deepvariant_sample' in RunContext.steps && params.ref &&
+            (params.deepvariant_haploid == null || asBoolean(params.deepvariant_haploid))) {
+        def fai = new File("${params.ref}.fai")
+        if (fai.length() > 0) {
+            def lengths = fai.readLines().collectEntries { line ->
+                def cols = line.split('\t')
+                [cols[0], cols.size() > 1 ? cols[1] : '']
+            }
+            if (lengths.chrX != '156040895' || lengths.chrY != '57227415') {
+                recordFailedRun("deepvariant_haploid needs GRCh38")
+                exit 1, "ERROR: deepvariant_haploid calls chrX and chrY haploid outside GRCh38's PARs, and ${params.ref} is not GRCh38 (chrX ${lengths.chrX ?: 'absent'}, chrY ${lengths.chrY ?: 'absent'}) - set deepvariant_haploid: false for this reference"
+            }
+        }
+    }
+
     // The cohort frequency step names every file after freq_label, and reads the reference's
     // index for the chromosome lengths of the AN arrays
     if ('freq' in RunContext.steps) {
@@ -967,6 +1015,35 @@ workflow {
     // Collect all available CRAM files (existing + newly aligned)
     all_available_crams = channels.existing_crams.mix(aligned_crams ?: Channel.empty())
     
+    // Run the CNV coverage if needed and allowed. Like mei it reads the CRAMs, existing and newly
+    // aligned; a sample with no CRAM is left out rather than sent to alignment. Before
+    // DeepVariant: a sample's coverage sex decides which of chrX and chrY are called haploid.
+    cnv_new_coverage = Channel.empty()
+    if ((analysis_plan.cnv_coverage.needed.size() > 0 || analysis_plan.cnv_coverage.need_fit) &&
+        'cnv_coverage' in RunContext.steps) {
+
+        def cnv_tasks = []
+        if (analysis_plan.cnv_coverage.needed.size() > 0) {
+            cnv_tasks.add("coverage for ${analysis_plan.cnv_coverage.needed.size()} individuals")
+        }
+        if (analysis_plan.cnv_coverage.need_fit) {
+            cnv_tasks.add("cohort fit")
+        }
+        log.info "Running CNV coverage: ${cnv_tasks.join(', ')}..."
+
+        def cnv_panel_ref = analysis_plan.cnv_coverage.need_fit ? readCnvPanel() : null
+        CNV_COVERAGE(
+            all_available_crams,
+            pedigree_file,
+            analysis_plan.cnv_coverage.needed,
+            analysis_plan.cnv_coverage.existing,
+            analysis_plan.cnv_coverage.need_fit,
+            analysis_plan.cnv_coverage.fit_snapshot,
+            cnv_panel_ref ? [dir: cnv_panel_ref.dir, version: cnv_panel_ref.version] : null
+        )
+        cnv_new_coverage = CNV_COVERAGE.out.coverage
+    }
+
     // Run DeepVariant sample workflow if needed and allowed
     if (analysis_plan.deepvariant_sample.needed.size() > 0 && 'deepvariant_sample' in RunContext.steps) {
         log.info "Running DeepVariant sample workflow for ${analysis_plan.deepvariant_sample.needed.size()} individuals..."
@@ -977,13 +1054,15 @@ workflow {
                 barcode in analysis_plan.deepvariant_sample.needed 
             }
         
-        DEEPVARIANT_SAMPLE(deepvariant_crams)
+        DEEPVARIANT_SAMPLE(deepvariant_crams, analysis_plan.deepvariant_sample.ploidy, cnv_new_coverage)
         
         deepvariant_gvcfs = DEEPVARIANT_SAMPLE.out.gvcf
         deepvariant_vafs = DEEPVARIANT_SAMPLE.out.vaf_bedgraph
+        deepvariant_ploidy = DEEPVARIANT_SAMPLE.out.ploidy
     } else {
         deepvariant_gvcfs = Channel.empty()
         deepvariant_vafs = Channel.empty()
+        deepvariant_ploidy = Channel.empty()
     }
     
     // Collect all available gVCF files (existing + newly created)
@@ -1000,19 +1079,23 @@ workflow {
     if ((analysis_plan.deepvariant_family.needed.size() > 0 || pedigree_rewrites) && 'deepvariant_family' in RunContext.steps) {
         log.info "Running family calling, normalization, and pedigree extraction for ${analysis_plan.deepvariant_family.needed.size()} families, and rewriting ${pedigree_rewrites.size()} out-of-date family pedigrees..."
         
+        // Each member's haploid contigs, as its gVCF was called (its record on disk) or is
+        // called in this run: written beside the joint call, as what it was built from
+        gvcf_ploidy = Channel.fromList(
+                analysis_plan.deepvariant_sample.recorded.collect { barcode, contigs -> tuple(barcode, contigs) })
+            .mix(deepvariant_ploidy)
+            .unique { barcode, _contigs -> barcode }
+
         // Group gVCF files by family
         family_gvcfs = all_available_gvcfs
-            .map { barcode, gvcf, tbi -> 
-                def fid = family_members[barcode]
-                [fid, barcode, gvcf, tbi]
+            .filter { barcode, _gvcf, _tbi ->
+                family_members[barcode] in analysis_plan.deepvariant_family.needed
             }
-            .filter { fid, barcode, gvcf, tbi -> 
-                fid in analysis_plan.deepvariant_family.needed 
+            .join(gvcf_ploidy)
+            .map { barcode, gvcf, tbi, contigs ->
+                [family_members[barcode], barcode, gvcf, tbi, contigs]
             }
             .groupTuple(by: 0)
-            .map { fid, barcodes, gvcfs, tbis ->
-                [fid, barcodes, gvcfs, tbis]
-            }
         
         DEEPVARIANT_FAMILY(family_gvcfs, pedigree_file, outdated_pedigrees, pedigree_rewrites)
         family_vcfs_output = DEEPVARIANT_FAMILY.out.family_vcfs
@@ -1229,34 +1312,6 @@ workflow {
             rohGeneBeds()[0],
             meiExonBed()
         )
-    }
-
-    // Run the CNV coverage if needed and allowed. Like mei it reads the CRAMs, existing and newly
-    // aligned; a sample with no CRAM is left out rather than sent to alignment.
-    cnv_new_coverage = Channel.empty()
-    if ((analysis_plan.cnv_coverage.needed.size() > 0 || analysis_plan.cnv_coverage.need_fit) &&
-        'cnv_coverage' in RunContext.steps) {
-
-        def cnv_tasks = []
-        if (analysis_plan.cnv_coverage.needed.size() > 0) {
-            cnv_tasks.add("coverage for ${analysis_plan.cnv_coverage.needed.size()} individuals")
-        }
-        if (analysis_plan.cnv_coverage.need_fit) {
-            cnv_tasks.add("cohort fit")
-        }
-        log.info "Running CNV coverage: ${cnv_tasks.join(', ')}..."
-
-        def cnv_panel_ref = analysis_plan.cnv_coverage.need_fit ? readCnvPanel() : null
-        CNV_COVERAGE(
-            all_available_crams,
-            pedigree_file,
-            analysis_plan.cnv_coverage.needed,
-            analysis_plan.cnv_coverage.existing,
-            analysis_plan.cnv_coverage.need_fit,
-            analysis_plan.cnv_coverage.fit_snapshot,
-            cnv_panel_ref ? [dir: cnv_panel_ref.dir, version: cnv_panel_ref.version] : null
-        )
-        cnv_new_coverage = CNV_COVERAGE.out.coverage
     }
 
     // Build the CNV control panel if needed and allowed, from every sample's coverage, this run's
@@ -1787,7 +1842,14 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         // not anything will be scheduled for it. It is the set the input scan probes, which is
         // what lets the run report on samples that nothing would otherwise look at.
         alignment: [needed: planBucket(), existing: planBucket(), need_bedgraph: planBucket(), no_cram: planBucket(), no_cram_with_gvcf: planBucket()],
-        deepvariant_sample: [needed: planBucket(), existing: planBucket()],
+        // ploidy: how the samples to call get their chrX and chrY (lib/Karyotype.groovy). decided:
+        // barcode -> the decision, taken from a coverage JSON on disk, or diploid with none;
+        // from_run: barcode -> [sex, flags] of those whose coverage JSON this run writes, decided
+        // when it arrives. recorded: barcode -> the haploid contigs of the called members of the
+        // families to joint-call, as their records say. haploid_report: of the called samples.
+        deepvariant_sample: [needed: planBucket(), existing: planBucket(),
+                             ploidy: [decided: [:], from_run: [:], tag: null], recorded: [:],
+                             haploid_report: [checked: 0, upgradable: planBucket(), vetoed: [:], no_coverage: 0, unreadable: planBucket()]],
         // bcf_samples: the samples each called family's norm.bcf holds, read from its header.
         // unreadable: the called families whose header could not be read.
         deepvariant_family: [needed: planBucket(), existing: planBucket(), bcf_samples: [:], unreadable: planBucket()],
@@ -2557,6 +2619,97 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         }
     }
 
+    // How chrX and chrY are called (lib/Karyotype.groovy). A sample to call is haploid on the
+    // contigs its coverage sex gives, read from its coverage JSON: on disk, or written by this
+    // run's cnv_coverage, in which case the decision waits for it. A pedigree sex that disagrees,
+    // an ambiguous coverage and a sample QC flag on the sex chromosomes all keep it diploid, and
+    // so does having no coverage at all. Planned after the CNV coverage for that reason.
+    //
+    // A called sample keeps what its record says (no record: diploid, a call from before them).
+    // The members' recorded contigs go beside each family's joint call, and the summary counts
+    // the called samples that are diploid where their coverage now says haploid.
+    if ('deepvariant_sample' in RunContext.steps || 'deepvariant_family' in RunContext.steps) {
+        def dv = plan.deepvariant_sample
+        def haploid_calling = params.deepvariant_haploid == null ? true : asBoolean(params.deepvariant_haploid)
+        def cov_tag = cnvTag()
+        def pedigree_sex = RunContext.state.pedigree_data?.sex ?: [:]
+        def stub_run = workflow.stubRun
+        dv.ploidy.tag = cov_tag
+
+        def coverage_json = { barcode ->
+            def f = new File("${Sharding.getSampleDir(params.data, barcode)}/coverage/${barcode}.${cov_tag}.json")
+            if (f.length() == 0) return null
+            try {
+                def parsed = new groovy.json.JsonSlurper().parse(f)
+                return parsed instanceof Map ? parsed : null
+            } catch (Exception ignored) {
+                return null
+            }
+        }
+        // The sample QC flags of a family's members, from its table on disk, read once
+        def family_flags = [:]
+        def qc_flags = { barcode ->
+            if (!params.sampleqc_label) return []
+            def fid = family_members[barcode]
+            if (!family_flags.containsKey(fid)) {
+                def rows = readTsvRows("${Sharding.getFamilyDir(params.data, fid)}/qc/${fid}.${params.sampleqc_label}.samples.tsv".toString())
+                family_flags[fid] = rows.collectEntries { r -> [r.sample, (r.flags ?: '.') == '.' ? [] : r.flags.split(',') as List] }
+            }
+            return family_flags[fid][barcode] ?: []
+        }
+        def record_path = { barcode -> "${Sharding.getSampleDir(params.data, barcode)}/deepvariant/${barcode}.ploidy.json".toString() }
+
+        if ('deepvariant_sample' in RunContext.steps) {
+            dv.needed.each { barcode ->
+                def sex = (pedigree_sex[barcode] ?: '').toString()
+                if (!haploid_calling) {
+                    dv.ploidy.decided[barcode] = Karyotype.decide(null, sex, [], cov_tag) + [reason: 'deepvariant_haploid is off']
+                    return
+                }
+                def coverage = coverage_json.call(barcode)
+                if (coverage != null) {
+                    dv.ploidy.decided[barcode] = Karyotype.decide(coverage, sex, qc_flags.call(barcode), cov_tag)
+                } else if ('cnv_coverage' in RunContext.steps && barcode in plan.cnv_coverage.needed) {
+                    dv.ploidy.from_run[barcode] = [sex: sex, flags: qc_flags.call(barcode)]
+                } else {
+                    dv.ploidy.decided[barcode] = Karyotype.decide(null, sex, [], cov_tag)
+                }
+            }
+        }
+
+        // Read only when there is something to do with them: a record per called sample is a
+        // round trip each on network storage
+        def joint_calling = 'deepvariant_family' in RunContext.steps
+        def reporting = haploid_calling && 'deepvariant_sample' in RunContext.steps
+        dv.existing.each { barcode ->
+            def to_joint_call = joint_calling && family_members[barcode] in plan.deepvariant_family.needed
+            if (!to_joint_call && !reporting) return
+            def recorded = Karyotype.recorded(record_path.call(barcode), stub_run)
+            if (to_joint_call) {
+                dv.recorded[barcode] = recorded == null ? '?' : recorded.join(',')
+            }
+            if (!reporting) return
+            dv.haploid_report.checked += 1
+            if (recorded == null) {
+                dv.haploid_report.unreadable.add(barcode)
+                return
+            }
+            def coverage = coverage_json.call(barcode)
+            if (coverage == null) {
+                dv.haploid_report.no_coverage += 1
+                return
+            }
+            def decision = Karyotype.decide(coverage, (pedigree_sex[barcode] ?: '').toString(), qc_flags.call(barcode), cov_tag)
+            if (decision.haploid_contigs && !recorded) {
+                dv.haploid_report.upgradable.add(barcode)
+            } else if (!decision.haploid_contigs && Karyotype.haploidContigs(decision.karyotype)) {
+                // Its karyotype alone would be haploid: what keeps it diploid
+                def why = decision.reason.startsWith('pedigree') ? 'pedigree sex disagrees' : decision.reason
+                dv.haploid_report.vetoed[why] = (dv.haploid_report.vetoed[why] ?: 0) + 1
+            }
+        }
+    }
+
     // Check existing SVengers calls, only when the step is requested, with svengers_label in every
     // file name as the only record of how a sample was called. A sample is called when its VCF,
     // index and a store marked complete are there. One to call needs a CRAM and a VAF track, on
@@ -3148,14 +3301,7 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         // Strata labels (raw): the platform from the genome QC table, the ancestry region from
         // each family's ancestry table below
         def platforms = [:]
-        def read_tsv = { String path ->
-            def f = new File(path)
-            if (!f.isFile()) return []
-            def lines = f.readLines().findAll { line -> line.trim() }
-            if (!lines) return []
-            def header = lines[0].split('\t', -1) as List
-            return lines.drop(1).collect { line -> [header, line.split('\t', -1) as List].transpose().collectEntries() }
-        }
+        def read_tsv = { String path -> readTsvRows(path) }
         if (params.genomeqc_label) {
             read_tsv.call("${cohort_qc}.${params.genomeqc_label}.samples.tsv").each { row ->
                 if ((row.flags ?: '').split(',').contains('CELL_LINE')) excluded[row.sample] = 'cell_line'
@@ -3400,7 +3546,7 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
     ALIGNMENT: ${analysis_plan.alignment.existing.size()} individuals done, ${analysis_plan.alignment.needed.size()} to align, ${analysis_plan.alignment.need_bedgraph.size()} needing bedgraph only
     SAMPLES WITHOUT CRAM: ${no_cram.size()}${no_cram ? " (${no_cram_gvcf} with a gVCF so nothing needs one, ${no_cram_blocked == null ? 'inputs not scanned' : "${no_cram_blocked} with no usable input"})" : ''}
     == SNVs/INDELs Calling ==
-    DEEPVARIANT_SAMPLE: ${analysis_plan.deepvariant_sample.existing.size()} individuals done and ${analysis_plan.deepvariant_sample.needed.size()} to do
+    DEEPVARIANT_SAMPLE: ${analysis_plan.deepvariant_sample.existing.size()} individuals done and ${analysis_plan.deepvariant_sample.needed.size()} to do${ploidySummary(analysis_plan)}
     DEEPVARIANT_FAMILY: ${analysis_plan.deepvariant_family.existing.size()} families done and ${analysis_plan.deepvariant_family.needed.size()} to do
     ANNOTATION: ${analysis_plan.annotation.existing.size()} families done and ${analysis_plan.annotation.needed.size()} to do
     WOMBAT: ${analysis_plan.wombat.existing.size()} families done and ${analysis_plan.wombat.needed.size()} to do (${analysis_plan.wombat.edited.size()} for an edited pedigree)
@@ -3442,6 +3588,22 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
     }
     if (analysis_plan.deepvariant_sample.needed) {
         log.info "Individuals needing variant calling: ${analysis_plan.deepvariant_sample.needed.join(', ')}"
+    }
+    if ('deepvariant_sample' in RunContext.steps) {
+        // Why a sample to call stays diploid on chrX and chrY when it is not its karyotype's doing
+        def kept_diploid = analysis_plan.deepvariant_sample.ploidy.decided
+            .findAll { _barcode, decision -> !(decision.reason in ['karyotype', 'deepvariant_haploid is off']) }
+        if (kept_diploid) {
+            def shown = kept_diploid.take(50).collect { barcode, decision -> "${barcode} (${decision.reason})" }
+            log.warn "${kept_diploid.size()} individuals are called diploid on chrX and chrY for want of a clear sex: ${shown.join(', ')}${kept_diploid.size() > 50 ? ' and others' : ''}"
+        }
+        def report = analysis_plan.deepvariant_sample.haploid_report
+        if (report.upgradable) {
+            log.info "Called individuals that are diploid on chrX and chrY where their coverage now says haploid: ${report.upgradable.take(50).join(', ')}${report.upgradable.size() > 50 ? ' and others' : ''}"
+        }
+        if (report.unreadable) {
+            log.warn "${report.unreadable.size()} individuals have a ploidy record that cannot be read, and are left as they are: ${report.unreadable.take(50).join(', ')}${report.unreadable.size() > 50 ? ' and others' : ''}"
+        }
     }
     if (analysis_plan.deepvariant_family.needed) {
         log.info "Families needing family calling, normalization, and pedigree: ${analysis_plan.deepvariant_family.needed.join(', ')}"

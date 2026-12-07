@@ -7,7 +7,11 @@
 #      then the Slurm options of a task under the slurm profile, with and without exclude_nodes,
 #      read from what a fake sbatch is given;
 #   2. fresh      - all 20 steps with -stub-run on the untouched cohort;
-#   3. rerun      - the same again, on the tree the fresh run published;
+#                   Its ploidy records are read back: a sample whose coverage is on disk and XY
+#                   is haploid on chrX and chrY, one decided on this run's coverage (XX) is
+#                   diploid, and one whose pedigree sex disagrees with it is diploid for that;
+#   3. rerun      - the same again, on the tree the fresh run published; then, planned only,
+#                   with a sample's ploidy record taken away, which the summary must report;
 #   4. addfamily  - the same again, after a new family (FAM03, a FASTQ singleton) is added to
 #                   the pedigree;
 #   5. editpedigree - the same again, after FAM01's child loses its recorded father: every file
@@ -185,6 +189,21 @@ expect_refusal aligner_unknown "aligner is 'bwa': it must be one of bwa-mem2, mi
 # The fresh cohort has samples to align, and the stub refs hold no minibwa index
 expect_refusal minibwa_no_index "aligner is minibwa but its index is missing" "${v[@]}" 'aligner: "minibwa"'
 
+# deepvariant_haploid on a reference that is not GRCh38. The reference is one of the base keys,
+# so this scenario's file has that line replaced rather than a second one added.
+haploid_file=$(params validation_haploid_reference "${v[@]}")
+sed "s#^ref: .*#ref: \"${fixture}/refs/small.fa\"#" "${haploid_file}" > "${haploid_file}.tmp" && mv "${haploid_file}.tmp" "${haploid_file}"
+haploid_status=0
+(cd "${out}" && "${nextflow}" run "${root}/main.nf" -preview -params-file "${haploid_file}" \
+    -c "${here}/ci.config" > "${out}/validation_haploid_reference.out" 2>&1) || haploid_status=$?
+if (( haploid_status == 0 )); then
+    echo "  FAIL  validation haploid_reference: the run was accepted"; fail=1
+elif ! grep -qF "is not GRCh38 (chrX 5000, chrY 3000)" "${out}/validation_haploid_reference.out"; then
+    echo "  FAIL  validation haploid_reference: refused, but not for the reference (see ${out}/validation_haploid_reference.out)"; fail=1
+else
+    echo "  ok    validation haploid_reference"
+fi
+
 # --- cluster options ------------------------------------------------------------------------
 
 # The clusterOptions every task is submitted with, under the slurm profile: a fake sbatch records
@@ -268,7 +287,42 @@ stub_pass() {
 }
 
 stub_pass fresh
+
+# chrX and chrY (lib/Karyotype.groovy): BC001's coverage is on disk and XY, so its record says
+# haploid on both; BC002 and BC003 are decided on the coverage this run wrote, XX for both, which
+# BC003's pedigree sex disagrees with. FAM01's joint call records what it was built from.
+smp() { echo "${fixture}/data/samples/$1/0/BC00$1/deepvariant/BC00$1.ploidy.json"; }
+if ! grep -q '"chrX"' "$(smp 1)" || ! grep -q '"chrY"' "$(smp 1)" || ! grep -q '"reason": "karyotype"' "$(smp 1)" ||
+   ! grep -q '"stub": true' "$(smp 1)"; then
+    echo "  FAIL  fresh: BC001's ploidy record is not haploid chrX, chrY by its karyotype (see $(smp 1))"; fail=1
+elif grep -q '"chrX"' "$(smp 2)" || ! grep -q '"karyotype": "XX"' "$(smp 2)" || ! grep -q '"reason": "karyotype"' "$(smp 2)"; then
+    echo "  FAIL  fresh: BC002's ploidy record is not diploid by its XX karyotype (see $(smp 2))"; fail=1
+elif grep -q '"chrX"' "$(smp 3)" || ! grep -q '"reason": "pedigree male, coverage XX"' "$(smp 3)"; then
+    echo "  FAIL  fresh: BC003's ploidy record is not diploid for its pedigree sex (see $(smp 3))"; fail=1
+elif [[ "$(cat "${fixture}/data/families/1/0/FAM01/vcfs/FAM01.norm.ploidy.tsv" 2> /dev/null)" != \
+        $'sample\thaploid_contigs\nBC001\tchrX,chrY\nBC002\t-\nBC003\t-' ]]; then
+    echo "  FAIL  fresh: FAM01.norm.ploidy.tsv does not hold its members' haploid contigs"; fail=1
+else
+    echo "  ok    fresh: ploidy records of BC001 (haploid), BC002 and BC003 (diploid), and of FAM01's joint call"
+fi
+
 stub_pass rerun
+
+# The called samples are held against their coverage: none is diploid where it says haploid,
+# until BC001's record is taken away, which makes it a call from before the records. Planned only.
+if ! grep -qF 'of the 4 done: 0 diploid where the coverage says haploid' "${out}/rerun.out"; then
+    echo "  FAIL  rerun: the summary does not report the called samples' chrX and chrY (see ${out}/rerun.out)"; fail=1
+fi
+mv "$(smp 1)" "${out}/BC001.ploidy.json.kept"
+(cd "${out}/launch" && "${nextflow}" run "${root}/main.nf" -preview -stub-run -params-file "${file}" \
+    -c "${here}/ci.config" > "${out}/ploidyreport.out" 2>&1) || true
+mv "${out}/BC001.ploidy.json.kept" "$(smp 1)"
+if ! grep -qF 'of the 4 done: 1 diploid where the coverage says haploid' "${out}/ploidyreport.out" ||
+   ! grep -qF 'diploid on chrX and chrY where their coverage now says haploid: BC001' "${out}/ploidyreport.out"; then
+    echo "  FAIL  ploidyreport: BC001 without its record is not reported as diploid where its coverage says haploid (see ${out}/ploidyreport.out)"; fail=1
+else
+    echo "  ok    ploidyreport: a call with no record is reported where its coverage says haploid"
+fi
 
 # --- 4. a family added to a cohort that is done -------------------------------------------
 
