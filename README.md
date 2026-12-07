@@ -402,7 +402,7 @@ Runs individual variant calling using Google DeepVariant's 3-stage pipeline:
 
 Also generates VAF (Variant Allele Frequency) bedgraph files for visualization.
 
-**chrX and chrY.** With `deepvariant_haploid` (the default), `postprocess_variants` genotypes chrX and chrY as haploid outside the PARs, on the contigs the sample's coverage sex gives: both for XY and XYY, chrY for XXY, none for XX. An ambiguous coverage, a pedigree sex that disagrees with it, a sample QC flag on the sex chromosomes or no coverage at all keep the call diploid. The coverage comes from `cnv_coverage`, on disk or from the same run, so list that step with this one. What was decided is written beside the gVCF as `<barcode>.ploidy.json`; a gVCF without one was called diploid. Samples already called are left as they are, and counted in the plan summary. See [documentation/params.md](documentation/params.md#chrx-and-chry-deepvariant_haploid).
+**chrX and chrY.** With `deepvariant_haploid` (the default), `postprocess_variants` genotypes chrX and chrY as haploid outside the PARs, on the contigs the sample's coverage sex gives: both for XY and XYY, chrY for XXY, none for XX. An ambiguous coverage, a pedigree sex that disagrees with it, a sample QC flag on the sex chromosomes or no coverage at all keep the call diploid. The coverage comes from `cnv_coverage`, on disk or from the same run, so list that step with this one. What was decided is written beside the gVCF as `<barcode>.ploidy.json`; a gVCF without one was called diploid. Samples already called are left as they are, and counted in the plan summary; `deepvariant_sex_recall` calls their chrX and chrY again and splices them into the files they have, and `clean_ploidy_stale_families` rebuilds the families built before. See [documentation/params.md](documentation/params.md#chrx-and-chry-deepvariant_haploid).
 
 **Outputs:** VCF files, gVCF files, the ploidy record, VAF bedgraph files
 
@@ -1125,6 +1125,7 @@ All sample and family output paths include two shard levels (`{S1}/{S2}`) comput
 
 - **Individual VCF files**: `${data}/samples/{S1}/{S2}/${barcode}/deepvariant/${barcode}.vcf.gz`
 - **Individual gVCF files**: `${data}/samples/{S1}/{S2}/${barcode}/deepvariant/${barcode}.g.vcf.gz`
+- **After a chrX and chrY re-call**: `${barcode}.sexrecall.report.json` and `${barcode}.sexchr_before.vcf.gz` (and `.tbi`) beside them, the splice's report and the old variant records of the two contigs
 - **Ploidy record**: `${barcode}.ploidy.json` beside them - `haploid_contigs` (the contigs of chrX and chrY called haploid, empty for a diploid call), `karyotype`, `chrX_ratio`, `chrY_ratio`, `pedigree_sex`, `qc_flags`, `evidence`, `reason` and `made_by`
 - **VCF indices**: `*.vcf.gz.tbi` and `*.g.vcf.gz.tbi`
 - **VAF bedgraph files**: `${data}/samples/{S1}/{S2}/${barcode}/sequences/${barcode}.vaf.bedgraph.gz`

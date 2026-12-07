@@ -48,7 +48,7 @@ The example files are full of `""`, and it means three different things:
 
 ## Every key, A to Z
 
-100 keys are read by the code; 20 more are in circulation and do nothing. Everything either
+104 keys are read by the code; 20 more are in circulation and do nothing. Everything either
 program can see is in this table. A key that is not here is not read by anything.
 
 📄 marks a key whose value becomes part of output filenames — see
@@ -77,6 +77,7 @@ program can see is in this table. A key that is not here is not read by anything
 | `bin` 📄 | `alignment`; `svengers`, which needs `1000` | [Alignment tools and coverage](#alignment-tools-and-coverage) |
 | `bin_size` ✗ | never — you want `bin` | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
 | `bwa_mem2` | `alignment` | [Alignment tools and coverage](#alignment-tools-and-coverage) |
+| `clean_ploidy_stale_families` | optional — a repair flag, not a run setting | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
 | `clean_stale_families` | optional — a repair flag, not a run setting | [Core paths and identity](#core-paths-and-identity) |
 | `cnv_cov_bin` 📄 | `cnv_coverage`, `cnv_panel`; `sampleqc`, `upd`, to find the coverage JSONs | [CNV coverage and control panel](#cnv-coverage-and-control-panel) |
 | `cnv_cov_mapq` 📄 | `cnv_coverage`, `cnv_panel`; `sampleqc`, `upd`, to find the coverage JSONs | [CNV coverage and control panel](#cnv-coverage-and-control-panel) |
@@ -88,6 +89,9 @@ program can see is in this table. A key that is not here is not read by anything
 | `cram4realignment_pattern` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
 | `data` | always — **required** | [Core paths and identity](#core-paths-and-identity) |
 | `deepvariant_haploid` | `deepvariant_sample` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
+| `deepvariant_sex_recall` | `deepvariant_sample` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
+| `deepvariant_sex_recall_limit` | `deepvariant_sample` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
+| `deepvariant_sex_recall_threads` | `deepvariant_sample` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
 | `deepvariant_threads` | `deepvariant_sample` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
 | `denovo_label` 📄 | `denovo` | [De novo](#de-novo) |
 | `denovo_masks` | `denovo` — **required** | [De novo](#de-novo) |
@@ -560,6 +564,10 @@ handle ALT contigs: use it only with a reference without them, such as the GIAB 
 |---|---|---|---|
 | `deepvariant_threads` | integer | `96` | Number of `make_examples` shards, each a process of its own in the one `MAKE_EXAMPLES` task (`--task <i>` on `@<n>` sharded files), which `call_variants` and `postprocess_variants` then read; also `postprocess_variants --cpus`. |
 | `deepvariant_haploid` | boolean | `true` | Call chrX and chrY haploid, outside the PARs, on the contigs each sample's coverage sex gives. `false` calls every sample diploid everywhere, as before. GRCh38 only: the run is refused on another reference. See below. |
+| `deepvariant_sex_recall` | boolean | `false` | Call chrX and chrY again, haploid, for the samples already called that are diploid where their coverage says haploid, and splice them into their gVCF and VCF. See below. |
+| `deepvariant_sex_recall_threads` | integer | `8` | Number of `make_examples` shards of such a call; keep it at the CPUs of `MAKE_EXAMPLES_SEX`. |
+| `deepvariant_sex_recall_limit` | integer | `0` | At most this many samples called again in a run, the first by barcode; `0` for all. For a pilot. |
+| `clean_ploidy_stale_families` | boolean | `false` | Delete the joint call, annotation and Wombat outputs of the families built before a member's chrX and chrY were called again, so that they are rebuilt. A choice for one run. See below. |
 | `glnexus_config` | string | `"DeepVariant_unfiltered"` | GLnexus preset for joint calling. `DeepVariant` applies quality filters; `gatk` is for GATK gVCFs. |
 | `glnexus_bed` | path | `""` | BED of the ranges to joint-call, passed to GLnexus as `--bed`. Empty calls the whole genome. For exome cohorts. |
 | `vaf_bedgraph` | boolean | `true` | Whether a sample's VAF bedgraph is one of its `deepvariant_sample` outputs. Set `false` for a cohort that arrives as gVCFs only. |
@@ -630,6 +638,54 @@ a diploid one, so nothing that reads the calls changes.
   `<FID>.norm.ploidy.tsv` beside it, with its members' haploid contigs as it saw them.
 - **Samples already called are not called again.** The plan summary counts those that are
   diploid where their coverage now says haploid, and those a doubt keeps diploid.
+
+#### Samples already called: `deepvariant_sex_recall`
+
+A sample called before `deepvariant_haploid` is not called again in full. With
+`deepvariant_sex_recall`, the run calls its chrX and chrY alone (`make_examples --regions`, about
+50 minutes on 8 cores, against a hundred CPU hours for a genome) and writes its gVCF and VCF
+again from what it has: the old records of every other contig, the new ones of those two. A
+regional DeepVariant call gives, on its contigs, the records of a whole-genome call byte for
+byte, so the files are those a whole call would write.
+
+- **Which samples.** Those the plan summary counts as diploid where their coverage says
+  haploid, when they also have a CRAM, a gVCF that is a regular file (an imported one is a link
+  to someone else's file), and a row in their family's sample QC table that reads the same
+  karyotype. The others are counted with the reason. Only upgrades: a sample recorded haploid
+  is never called again because its coverage or its pedigree row now says otherwise; that is
+  reported, and settled by hand.
+- **The checks** (`modules/deepvariant_sample/scripts/sex_splice`). The new call must be the old
+  one made again: the same variant records, the same genotypes in the PARs, the same bases
+  covered. No heterozygous genotype may be left outside the PARs on a haploid contig. The files
+  written must hold, contig by contig, exactly the records they were built from. Any failure
+  stops that sample, and its files are untouched.
+- **In place, safely** (`DEEPVARIANT_SEX_PROMOTE`). The new files are copied beside the old
+  ones, checked, then renamed over them, index first removed: a reader has the old file or the
+  new one, never a part, and an interrupted replacement is redone to the same result. This is
+  the one task that writes the data tree without `publishDir`, which deletes a file before
+  copying the new one.
+- **What it leaves.** `<barcode>.ploidy.json` (`made_by: sex_recall`),
+  `<barcode>.sexrecall.report.json` (counts and concordances), and
+  `<barcode>.sexchr_before.vcf.gz`, the old variant records of chrX and chrY (a few MB; their
+  gVCF records are not kept, a diploid call of the two contigs gives them again exactly). The
+  gVCF and VCF headers gain a `##ghfc_ngs_sex_recall=` line. The VAF bedgraph is made again.
+- **What follows by itself:** the `freq` masks and shares, on the next run (a mask older than
+  its gVCF is remade). **What does not:** the family's joint call, and existing SVengers calls.
+
+#### Families built before: `clean_ploidy_stale_families`
+
+A family's `norm.bcf`, annotation and Wombat tables are built from its members' gVCFs once, and
+nothing rebuilds them when a member's chrX and chrY are called again: they keep that member's
+old heterozygous calls there. Such a family is **ploidy-stale**: `<FID>.norm.ploidy.tsv` (or its
+absence, for a call from before the records) no longer says what its members' records say. The
+plan lists these families under `PLOIDY-STALE FAMILY OUTPUTS`, and does nothing else: their
+calls are noisier than they could be, not wrong, and nearly every family has a male.
+
+`clean_ploidy_stale_families` rebuilds them, by the deletion `clean_stale_families` does for a
+drifted pedigree (the same files, the same refusal to delete what the run cannot rebuild, the
+same rehearsal under `-preview`): list `deepvariant_family`, `annotation`, `wombat` and the cohort
+merges with it. A family rebuilt through one cohort leaves the merged tables of the other cohorts
+that list it behind: run their merges afterwards.
 
 What it changes, measured on three 1000 Genomes fathers and their daughters (2026-12-06): no
 heterozygous call is left outside the PARs; about half of the former ones become `1/1` and half

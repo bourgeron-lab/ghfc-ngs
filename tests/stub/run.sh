@@ -12,6 +12,10 @@
 #                   diploid, and one whose pedigree sex disagrees with it is diploid for that;
 #   3. rerun      - the same again, on the tree the fresh run published; then, planned only,
 #                   with a sample's ploidy record taken away, which the summary must report;
+#   3b. sexrecall - with deepvariant_sex_recall, after a called sample's coverage and sample QC
+#                   row are made XY: its chrX and chrY alone are called again, spliced and put in
+#                   place, and nothing else runs. Then, planned only: its family is reported as
+#                   built before that, and clean_ploidy_stale_families rehearses its deletion;
 #   4. addfamily  - the same again, after a new family (FAM03, a FASTQ singleton) is added to
 #                   the pedigree;
 #   5. editpedigree - the same again, after FAM01's child loses its recorded father: every file
@@ -322,6 +326,65 @@ if ! grep -qF 'of the 4 done: 1 diploid where the coverage says haploid' "${out}
     echo "  FAIL  ploidyreport: BC001 without its record is not reported as diploid where its coverage says haploid (see ${out}/ploidyreport.out)"; fail=1
 else
     echo "  ok    ploidyreport: a call with no record is reported where its coverage says haploid"
+fi
+
+# --- 3b. chrX and chrY called again for a sample that has its gVCF ---------------------------
+
+# BC003 was called diploid: male in the pedigree, XX by the coverage the stub measured. Its
+# coverage and its sample QC row now say XY, so it is diploid where its coverage says haploid,
+# and with deepvariant_sex_recall its chrX and chrY are called again and spliced in. Only for
+# it; its own files are not published over (a stub's are empty, and stay the same files).
+# Run with the two DeepVariant steps alone, and the sample QC table put back afterwards: freq
+# reads its karyotypes too, and would rebuild FAM01's share here and again when the table returns.
+bc3="${fixture}/data/samples/3/0/BC003"
+qc_table="${fixture}/data/families/1/0/FAM01/qc/FAM01.sqc_stub.samples.tsv"
+printf '{"sample": "BC003", "tag": "cov_b250q1", "chrX_ratio": 0.5, "chrY_ratio": 0.5}\n' > "${bc3}/coverage/BC003.cov_b250q1.json"
+cp -p "${qc_table}" "${out}/kept.samples.tsv"
+printf 'family_id\tsample\tkaryotype\tflags\nFAM01\tBC001\tXY\t.\nFAM01\tBC002\tXX\t.\nFAM01\tBC003\tXY\t.\n' > "${qc_table}"
+gvcf_before=$(ls -i "${bc3}/deepvariant/BC003.g.vcf.gz" | awk '{ print $1 }')
+stub_file=${file}
+file=$(params stub_sexrecall "${valid_scenario[0]}" 'steps: ["deepvariant_sample", "deepvariant_family"]' \
+    "${valid_scenario[@]:2}" 'deepvariant_sex_recall: true')
+stub_pass sexrecall
+for task in 'DEEPVARIANT_SEX_RECALL:MAKE_EXAMPLES_SEX (BC003)' 'DEEPVARIANT_SEX_RECALL:CALL_VARIANTS_SEX (BC003)' \
+            'DEEPVARIANT_SEX_RECALL:POSTPROCESS_VARIANTS_SEX (BC003)' 'DEEPVARIANT_SEX_RECALL:DEEPVARIANT_SEX_SPLICE (BC003)' \
+            'DEEPVARIANT_SEX_RECALL:DEEPVARIANT_SEX_PROMOTE (BC003)' 'DEEPVARIANT_SEX_RECALL:VCF2BEDGRAPH_VAF_SEX (BC003)'; do
+    if ! grep -qxF -- "${task}" "${out}/sexrecall.tasks.txt"; then
+        echo "  FAIL  sexrecall: ${task} was not run"; fail=1
+    fi
+done
+if grep -E '_SEX \(BC00[1245]\)|DEEPVARIANT_SAMPLE:|GLNEXUS|VEP_ANNOTATION|PYWOMBAT' "${out}/sexrecall.tasks.txt"; then
+    echo "  FAIL  sexrecall: another sample was called again, or a whole call, a joint call or an annotation ran"; fail=1
+fi
+if ! grep -q '"chrX"' "${bc3}/deepvariant/BC003.ploidy.json" || ! grep -q '"made_by": "sex_recall"' "${bc3}/deepvariant/BC003.ploidy.json"; then
+    echo "  FAIL  sexrecall: BC003's record does not say haploid by a sex re-call"; fail=1
+elif [[ "$(ls -i "${bc3}/deepvariant/BC003.g.vcf.gz" | awk '{ print $1 }')" != "${gvcf_before}" ]] ||
+     compgen -G "${bc3}/deepvariant/*.sexrecall.*vcf.gz*" > /dev/null; then
+    echo "  FAIL  sexrecall: the regional call was published over, or beside, BC003's own files"; fail=1
+else
+    echo "  ok    sexrecall: BC003's chrX and chrY called again, its record written, its own files not published over"
+fi
+
+# Planned again: nothing more to call, and FAM01's joint call is reported as built before
+# BC003's re-call. With the clean flag, FAM01 is what would be deleted (a rehearsal deletes nothing).
+(cd "${out}/launch" && "${nextflow}" run "${root}/main.nf" -preview -stub-run -params-file "${file}" \
+    -c "${here}/ci.config" > "${out}/ploidystale.out" 2>&1) || true
+clean_file=$(params stub_ploidyclean "${valid_scenario[0]}" 'steps: ["deepvariant_sample", "deepvariant_family", "annotation", "wombat"]' \
+    "${valid_scenario[@]:2}" 'deepvariant_sex_recall: true' 'clean_ploidy_stale_families: true')
+(cd "${out}/launch" && "${nextflow}" run "${root}/main.nf" -preview -stub-run -params-file "${clean_file}" \
+    -c "${here}/ci.config" > "${out}/ploidyclean.out" 2>&1) || true
+file=${stub_file}
+cp -p "${out}/kept.samples.tsv" "${qc_table}"
+if grep -qF 'chrX and chrY called again for' "${out}/ploidystale.out"; then
+    echo "  FAIL  ploidystale: BC003 is planned to be called again a second time (see ${out}/ploidystale.out)"; fail=1
+elif ! grep -qF 'PLOIDY-STALE FAMILY OUTPUTS: 1 family has' "${out}/ploidystale.out" ||
+     ! grep -qF 'FAM01: BC003: diploid -> chrX,chrY' "${out}/ploidystale.out"; then
+    echo "  FAIL  ploidystale: FAM01 is not reported as built before BC003's re-call (see ${out}/ploidystale.out)"; fail=1
+elif ! grep -qF 'Family FAM01: would delete the outputs of a joint call made before chrX and chrY were called again' "${out}/ploidyclean.out" ||
+     ! [[ -e "${fixture}/data/families/1/0/FAM01/vcfs/FAM01.norm.bcf" ]]; then
+    echo "  FAIL  ploidyclean: the clean does not rehearse FAM01's deletion, or deleted it (see ${out}/ploidyclean.out)"; fail=1
+else
+    echo "  ok    ploidystale: FAM01 reported, nothing called twice, and the clean rehearsed for it alone"
 fi
 
 # --- 4. a family added to a cohort that is done -------------------------------------------

@@ -73,13 +73,16 @@ workflow DEEPVARIANT_SAMPLE {
     // Make examples from CRAM files (only for samples needing full processing)
     MAKE_EXAMPLES(
         crams_need_deepvariant,
-        params.ref
+        params.ref,
+        '',
+        params.deepvariant_threads
     )
     
     // Call variants using the examples
     CALL_VARIANTS(
         MAKE_EXAMPLES.out.examples,
-        MAKE_EXAMPLES.out.examples_info
+        MAKE_EXAMPLES.out.examples_info,
+        params.deepvariant_threads
     )
     
     // Each sample's decision on chrX and chrY: the plan's, or taken here from the coverage
@@ -101,7 +104,10 @@ workflow DEEPVARIANT_SAMPLE {
             .join(MAKE_EXAMPLES.out.call_variant_outputs)
             .join(ploidy),
         params.ref,
-        par_bed
+        par_bed,
+        params.deepvariant_threads,
+        '',
+        ''
     )
     
     // Generate VAF bedgraphs from VCF files (newly created + existing without VAF)

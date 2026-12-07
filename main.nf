@@ -13,6 +13,7 @@ nextflow.enable.dsl = 2
 // Include workflows
 include { ALIGNMENT } from './workflows/alignment'
 include { DEEPVARIANT_SAMPLE } from './workflows/deepvariant_sample'
+include { DEEPVARIANT_SEX_RECALL } from './workflows/deepvariant_sex_recall'
 include { DEEPVARIANT_FAMILY } from './workflows/deepvariant_family'
 include { ANNOTATION } from './workflows/annotation'
 include { SNVS_COHORT } from './workflows/snvs_cohort'
@@ -427,6 +428,10 @@ def ploidySummary(plan) {
     if (report.checked) {
         def vetoed = report.vetoed.collect { why, n -> "${n} ${why}" }.sort().join(', ')
         parts << "of the ${report.checked} done: ${report.upgradable.size()} diploid where the coverage says haploid, ${report.vetoed.values().sum() ?: 0} kept diploid by a doubt${vetoed ? " (${vetoed})" : ''}, ${report.no_coverage} with no coverage"
+    }
+    if (dv.sex_recall || dv.sex_recall_blocked || dv.sex_recall_waiting) {
+        def blocked = dv.sex_recall_blocked.collect { why, n -> "${n} ${why}" }.sort().join(', ')
+        parts << "chrX and chrY called again for ${dv.sex_recall.size()}${dv.sex_recall_waiting ? ", ${dv.sex_recall_waiting} left for a later run by deepvariant_sex_recall_limit" : ''}${blocked ? ", not for ${blocked}" : ''}"
     }
     return parts ? " (${parts.join('; ')})" : ''
 }
@@ -959,6 +964,23 @@ workflow {
             log.info "clean_stale_families is set, but no family has stale outputs - nothing to clean"
         }
     }
+    // clean_ploidy_stale_families: the same clean, for the families whose joint call was built
+    // before a member's chrX and chrY were called again. A flag of its own: nearly every family
+    // has a male, so this is most of a cohort, and repairing a drifted pedigree must not start it.
+    if (asBoolean(params.clean_ploidy_stale_families)) {
+        if (!params.vep_config_name) {
+            recordFailedRun("clean_ploidy_stale_families requires vep_config_name")
+            exit 1, "ERROR: clean_ploidy_stale_families needs vep_config_name to know which annotation and wombat outputs belong to a family - set it in the parameters file"
+        }
+        if (analysis_plan.ploidy_stale) {
+            def ploidy_clean = cleanStaleFamilies(analysis_plan, resolved_inputs, family_members, analysis_plan.ploidy_stale)
+            if (ploidy_clean.families_cleaned && !ploidy_clean.rehearsal) {
+                analysis_plan = createAnalysisPlan(families, individuals, family_members)
+            }
+        } else {
+            log.info "clean_ploidy_stale_families is set, but no family's joint call is behind its members' chrX and chrY - nothing to clean"
+        }
+    }
     RunContext.state.plan = analysis_plan
 
     // Display analysis summary. After a clean this describes the tree the run will actually
@@ -1065,8 +1087,21 @@ workflow {
         deepvariant_ploidy = Channel.empty()
     }
     
+    // chrX and chrY of samples called before they were genotyped haploid, called again and
+    // spliced into the files they have (deepvariant_sex_recall). Their gVCFs reach the steps
+    // below from this workflow, once they are the new ones.
+    def sex_recalled = analysis_plan.deepvariant_sample.sex_recall
+    if (sex_recalled && 'deepvariant_sample' in RunContext.steps) {
+        log.info "Calling chrX and chrY again for ${sex_recalled.size()} individuals..."
+        DEEPVARIANT_SEX_RECALL(all_available_crams, analysis_plan.deepvariant_sample.ploidy.recall)
+        deepvariant_gvcfs = deepvariant_gvcfs.mix(DEEPVARIANT_SEX_RECALL.out.gvcf)
+        deepvariant_ploidy = deepvariant_ploidy.mix(DEEPVARIANT_SEX_RECALL.out.ploidy)
+    }
+
     // Collect all available gVCF files (existing + newly created)
-    all_available_gvcfs = channels.existing_gvcfs.mix(deepvariant_gvcfs ?: Channel.empty())
+    all_available_gvcfs = channels.existing_gvcfs
+        .filter { barcode, _gvcf, _tbi -> !(barcode in sex_recalled) }
+        .mix(deepvariant_gvcfs ?: Channel.empty())
     
     // Run family calling, normalization, and pedigree extraction if needed and allowed
     family_vcfs_output = Channel.empty()
@@ -1847,9 +1882,18 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         // from_run: barcode -> [sex, flags] of those whose coverage JSON this run writes, decided
         // when it arrives. recorded: barcode -> the haploid contigs of the called members of the
         // families to joint-call, as their records say. haploid_report: of the called samples.
+        // sex_recall: the called samples whose chrX and chrY are called again in this run
+        // (deepvariant_sex_recall), with their decisions in ploidy.recall; sex_recall_blocked:
+        // why -> how many of those diploid where the coverage says haploid cannot be;
+        // sex_recall_waiting: how many the limit leaves for a later run.
         deepvariant_sample: [needed: planBucket(), existing: planBucket(),
-                             ploidy: [decided: [:], from_run: [:], tag: null], recorded: [:],
-                             haploid_report: [checked: 0, upgradable: planBucket(), vetoed: [:], no_coverage: 0, unreadable: planBucket()]],
+                             ploidy: [decided: [:], from_run: [:], recall: [:], tag: null], recorded: [:],
+                             haploid_report: [checked: 0, upgradable: planBucket(), vetoed: [:], no_coverage: 0, unreadable: planBucket()],
+                             sex_recall: planBucket(), sex_recall_blocked: [:], sex_recall_waiting: 0],
+        // Families whose joint call was built before a member's chrX and chrY were called
+        // again: fid -> [members, missing, extra, without_gvcf, ploidy], shaped as a
+        // pedigree_drift entry so that the same clean handles both. ploidy says what changed.
+        ploidy_stale: [:],
         // bcf_samples: the samples each called family's norm.bcf holds, read from its header.
         // unreadable: the called families whose header could not be read.
         deepvariant_family: [needed: planBucket(), existing: planBucket(), bcf_samples: [:], unreadable: planBucket()],
@@ -2646,17 +2690,20 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
                 return null
             }
         }
-        // The sample QC flags of a family's members, from its table on disk, read once
-        def family_flags = [:]
-        def qc_flags = { barcode ->
-            if (!params.sampleqc_label) return []
+        // A family's sample QC rows, from its table on disk, read once: barcode -> [flags, karyotype]
+        def family_qc = [:]
+        def qc_row = { barcode ->
+            if (!params.sampleqc_label) return null
             def fid = family_members[barcode]
-            if (!family_flags.containsKey(fid)) {
+            if (!family_qc.containsKey(fid)) {
                 def rows = readTsvRows("${Sharding.getFamilyDir(params.data, fid)}/qc/${fid}.${params.sampleqc_label}.samples.tsv".toString())
-                family_flags[fid] = rows.collectEntries { r -> [r.sample, (r.flags ?: '.') == '.' ? [] : r.flags.split(',') as List] }
+                family_qc[fid] = rows.collectEntries { r ->
+                    [r.sample, [flags: (r.flags ?: '.') == '.' ? [] : r.flags.split(',') as List, karyotype: r.karyotype]]
+                }
             }
-            return family_flags[fid][barcode] ?: []
+            return family_qc[fid][barcode]
         }
+        def qc_flags = { barcode -> qc_row.call(barcode)?.flags ?: [] }
         def record_path = { barcode -> "${Sharding.getSampleDir(params.data, barcode)}/deepvariant/${barcode}.ploidy.json".toString() }
 
         if ('deepvariant_sample' in RunContext.steps) {
@@ -2677,15 +2724,21 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             }
         }
 
-        // Read only when there is something to do with them: a record per called sample is a
-        // round trip each on network storage
+        // A called sample's record is read once here, for three things: the family record of a
+        // joint call to make, the families whose joint call it is no longer what was built
+        // from, and the report. With deepvariant_sex_recall, those the report finds diploid
+        // where their coverage says haploid are called again on chrX and chrY - when they can
+        // be: a CRAM, a regular file for a gVCF (an imported one is a link to someone else's
+        // file), and a sample QC row that reads the same karyotype off its own evidence.
         def joint_calling = 'deepvariant_family' in RunContext.steps
         def reporting = haploid_calling && 'deepvariant_sample' in RunContext.steps
+        def sex_recall = reporting && asBoolean(params.deepvariant_sex_recall)
+        def recorded_now = [:]
+        def recall_candidates = [:]
         dv.existing.each { barcode ->
-            def to_joint_call = joint_calling && family_members[barcode] in plan.deepvariant_family.needed
-            if (!to_joint_call && !reporting) return
             def recorded = Karyotype.recorded(record_path.call(barcode), stub_run)
-            if (to_joint_call) {
+            recorded_now[barcode] = recorded
+            if (joint_calling && family_members[barcode] in plan.deepvariant_family.needed) {
                 dv.recorded[barcode] = recorded == null ? '?' : recorded.join(',')
             }
             if (!reporting) return
@@ -2702,10 +2755,58 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             def decision = Karyotype.decide(coverage, (pedigree_sex[barcode] ?: '').toString(), qc_flags.call(barcode), cov_tag)
             if (decision.haploid_contigs && !recorded) {
                 dv.haploid_report.upgradable.add(barcode)
+                if (sex_recall) {
+                    def qc = qc_row.call(barcode)
+                    def gvcf = new File("${Sharding.getSampleDir(params.data, barcode)}/deepvariant/${barcode}.g.vcf.gz")
+                    def blocked = !(barcode in plan.alignment.existing) ? 'no CRAM' :
+                        qc == null ? 'no sample QC row' :
+                        qc.karyotype != decision.karyotype ? 'sample QC reads another karyotype' :
+                        java.nio.file.Files.isSymbolicLink(gvcf.toPath()) ? 'the gVCF is a link' : null
+                    if (blocked) {
+                        dv.sex_recall_blocked[blocked] = (dv.sex_recall_blocked[blocked] ?: 0) + 1
+                    } else {
+                        recall_candidates[barcode] = decision
+                    }
+                }
             } else if (!decision.haploid_contigs && Karyotype.haploidContigs(decision.karyotype)) {
                 // Its karyotype alone would be haploid: what keeps it diploid
                 def why = decision.reason.startsWith('pedigree') ? 'pedigree sex disagrees' : decision.reason
                 dv.haploid_report.vetoed[why] = (dv.haploid_report.vetoed[why] ?: 0) + 1
+            }
+        }
+
+        // The samples to call again: all of them, or the first of them with a limit, for a pilot
+        def limit = (params.deepvariant_sex_recall_limit ?: 0) as int
+        def chosen = (recall_candidates.keySet() as List).sort()
+        if (limit > 0 && chosen.size() > limit) {
+            dv.sex_recall_waiting = chosen.size() - limit
+            chosen = chosen.take(limit)
+        }
+        chosen.each { barcode ->
+            dv.sex_recall.add(barcode)
+            dv.ploidy.recall[barcode] = recall_candidates[barcode]
+            // Its family record, if its family is joint-called in this run, is this run's
+            dv.recorded.remove(barcode)
+        }
+
+        // A family's joint call is stale on chrX and chrY when a member's record no longer says
+        // what <FID>.norm.ploidy.tsv says the call was built from (no file: everyone diploid,
+        // a call from before the records). Reported, and rebuilt only on request
+        // (clean_ploidy_stale_families): the calls are noisier than they could be, not wrong.
+        if (joint_calling) {
+            plan.deepvariant_family.existing.each { fid ->
+                if (fid in held) return
+                def built = readTsvRows("${Sharding.getFamilyDir(params.data, fid)}/vcfs/${fid}.norm.ploidy.tsv".toString())
+                    .collectEntries { r -> [r.sample, r.haploid_contigs == '-' ? '' : r.haploid_contigs] }
+                def changed = (members_by_family[fid] ?: []).findAll { barcode -> recorded_now[barcode] != null }
+                    .collect { barcode -> [barcode, built[barcode] ?: '', recorded_now[barcode].join(',')] }
+                    .findAll { _barcode, before, now -> before != '?' && before != now }
+                if (changed) {
+                    plan.ploidy_stale[fid] = [
+                        members: members_by_family[fid] ?: [], missing: [], extra: [], without_gvcf: [],
+                        ploidy : changed.collect { barcode, before, now -> "${barcode}: ${before ?: 'diploid'} -> ${now ?: 'diploid'}" }.join(', ').toString()
+                    ]
+                }
             }
         }
     }
@@ -3601,9 +3702,22 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
         if (report.upgradable) {
             log.info "Called individuals that are diploid on chrX and chrY where their coverage now says haploid: ${report.upgradable.take(50).join(', ')}${report.upgradable.size() > 50 ? ' and others' : ''}"
         }
+        if (analysis_plan.deepvariant_sample.sex_recall) {
+            log.info "Individuals whose chrX and chrY are called again: ${analysis_plan.deepvariant_sample.sex_recall.take(50).join(', ')}${analysis_plan.deepvariant_sample.sex_recall.size() > 50 ? ' and others' : ''}"
+        }
         if (report.unreadable) {
             log.warn "${report.unreadable.size()} individuals have a ploidy record that cannot be read, and are left as they are: ${report.unreadable.take(50).join(', ')}${report.unreadable.size() > 50 ? ' and others' : ''}"
         }
+    }
+    if (analysis_plan.ploidy_stale) {
+        def stale = analysis_plan.ploidy_stale
+        def noun = stale.size() == 1 ? 'family has' : 'families have'
+        log.warn """PLOIDY-STALE FAMILY OUTPUTS: ${stale.size()} ${noun} a joint call built before a member's chrX and chrY were called again.
+    Their norm.bcf, annotation and Wombat tables still hold that member's old genotypes on chrX and chrY:
+    heterozygous calls outside the PARs that the sample's own files no longer have. They are not
+    rebuilt by themselves. To rebuild them, run with --clean_ploidy_stale_families and with
+    deepvariant_family, annotation and wombat in steps (-preview first shows what would go).
+      ${stale.take(50).collect { fid, entry -> "${fid}: ${entry.ploidy}" }.join('\n      ')}${stale.size() > 50 ? '\n      and others' : ''}"""
     }
     if (analysis_plan.deepvariant_family.needed) {
         log.info "Families needing family calling, normalization, and pedigree: ${analysis_plan.deepvariant_family.needed.join(', ')}"
@@ -3862,7 +3976,11 @@ def deleteWithinData(String path, String data_root, boolean rehearsal, List dele
 // left completely untouched.
 //
 // Returns a JSON-safe report for the run-state file. Never throws.
-def cleanStaleFamilies(analysis_plan, resolved_inputs, family_members) {
+def cleanStaleFamilies(analysis_plan, resolved_inputs, family_members, stale_families = null) {
+    // The families to clean: those whose joint call no longer matches the pedigree, or the
+    // ones given - those built before a member's chrX and chrY were called again
+    // (clean_ploidy_stale_families), entries of the same shape with what changed in `ploidy`
+    def to_clean = stale_families != null ? stale_families : analysis_plan.pedigree_drift
     def rehearsal = isRehearsalRun()
     def report = [
         // On a rehearsal these say what *would* happen. The flag is what stops the caller
@@ -3890,7 +4008,7 @@ def cleanStaleFamilies(analysis_plan, resolved_inputs, family_members) {
     // Every path below is built by interpolation from params.data, which is user-supplied
     def data_root = new File(params.data as String).canonicalPath
 
-    analysis_plan.pedigree_drift.each { fid, drift ->
+    to_clean.each { fid, drift ->
         def verdict = StaleFamily.recovery(drift.without_gvcf,
                                            analysis_plan.alignment.existing as Set,
                                            resolved_inputs.resolvable as Set,
@@ -3908,7 +4026,9 @@ def cleanStaleFamilies(analysis_plan, resolved_inputs, family_members) {
                                               wombat_configs, with_wisecondorx)
         def deleted = []
         def failed = [:]
-        log.info "Family ${fid}: ${verb} the outputs of a joint call that no longer matches the pedigree: ${StaleFamily.describe(drift)}"
+        log.info(drift.ploidy ?
+            "Family ${fid}: ${verb} the outputs of a joint call made before chrX and chrY were called again: ${drift.ploidy}" :
+            "Family ${fid}: ${verb} the outputs of a joint call that no longer matches the pedigree: ${StaleFamily.describe(drift)}")
         paths.each { path -> deleteWithinData(path, data_root, rehearsal, deleted, failed) }
 
         // The norm.bcf is what makes the family look done. If it survived, the family was not

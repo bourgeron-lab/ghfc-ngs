@@ -6,6 +6,8 @@ process MAKE_EXAMPLES {
     input:
     tuple val(barcode), path(cram_file), path(crai_file)
     val ref
+    val regions   // '' for the whole genome, or the contigs to call, as --regions takes them
+    val shards    // the number of make_examples processes, and of the files each stage reads
     
     output:
     tuple val(barcode), path("make_examples.tfrecord-*-of-*.gz"), emit: examples
@@ -14,9 +16,10 @@ process MAKE_EXAMPLES {
     tuple val(barcode), path("make_examples_call_variant_outputs.tfrecord-*-of-*.gz"), emit: call_variant_outputs
     
     script:
-    num_threads = params.deepvariant_threads
+    num_threads = shards as int
     num_threads_str = String.format("%05d", num_threads)
     max_task_id = num_threads - 1
+    def regions_arg = regions ? "--regions \"${regions}\"" : ''
     """
     # Run all ${num_threads} tasks in parallel using background processes
     pids=()
@@ -36,7 +39,7 @@ process MAKE_EXAMPLES {
                 --small_model_vaf_context_window_size "51" \\
                 --nosmall_model_call_multiallelics \\
                 --track_ref_reads \\
-                --trained_small_model_path "/opt/smallmodels/wgs" \\
+                --trained_small_model_path "/opt/smallmodels/wgs" ${regions_arg} \\
                 --task \$i
         ) &
         pids+=(\$!)
@@ -65,7 +68,7 @@ process MAKE_EXAMPLES {
     """
     
     stub:
-    num_threads = params.deepvariant_threads
+    num_threads = shards as int
     num_threads_str = String.format("%05d", num_threads)
     max_task_id = num_threads - 1
     """

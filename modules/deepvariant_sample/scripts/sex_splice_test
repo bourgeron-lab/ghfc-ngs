@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+
+# Self-contained check of sex_splice, on a toy reference of chr1, chrX, chrY and chrM with a PAR
+# at the start of chrX and chrY. Needs python3, bgzip, tabix and bcftools.
+#
+# The old files are a diploid call of a male: heterozygous records on chrX and chrY outside the
+# PAR. The new ones are chrX and chrY called again haploid: the same records, those genotypes
+# made 0/0 or 1/1. The splice must give the old chr1 and chrM and the new chrX and chrY, in the
+# header's order, keep the old chrX and chrY aside, and refuse every input that is not that.
+#
+#   modules/deepvariant_sample/scripts/sex_splice_test
+
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+script="${here}/sex_splice"
+for tool in bgzip tabix bcftools; do
+    command -v "${tool}" > /dev/null || { echo "sex_splice_test: ${tool} is not on PATH" >&2; exit 1; }
+done
+work=$(mktemp -d)
+trap 'rm -rf "${work}"' EXIT
+cd "${work}"
+
+printf 'chrX\t0\t100\nchrY\t0\t100\n' > par.bed
+
+python3 - <<'PY'
+import subprocess
+
+HEAD = """##fileformat=VCFv4.2
+##FILTER=<ID=PASS,Description="All filters passed">
+##FILTER=<ID=RefCall,Description="Genotyping model thinks this site is reference.">
+##INFO=<ID=END,Number=1,Type=Integer,Description="End position">
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Genotype quality">
+##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description="Minimum DP">
+{version}##contig=<ID=chr1,length=1000>
+##contig=<ID=chrX,length=1000>
+##contig=<ID=chrY,length=500>
+##contig=<ID=chrM,length=100>
+##contig=<ID=chrUn_empty,length=50>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample}
+"""
+
+def block(chrom, start, end):
+    return "{}\t{}\t.\tA\t<*>\t0\t.\tEND={}\tGT:GQ:MIN_DP\t0/0:30:20".format(chrom, start, end)
+
+def variant(chrom, pos, gt, gvcf, alt="C"):
+    return "{}\t{}\t.\tA\t{}\t40\tPASS\t.\tGT:GQ\t{}:35".format(chrom, pos, alt + (",<*>" if gvcf else ""), gt)
+
+def write(name, sites, gvcf, sample="S1", version="##DeepVariant_version=1.9.0\n", head=HEAD):
+    """sites: chrom -> (length, {pos: gt}); reference blocks fill the rest in a gVCF."""
+    lines = []
+    for chrom in ("chr1", "chrX", "chrY", "chrM"):
+        if chrom not in sites:
+            continue
+        length, calls = sites[chrom]
+        at = 1
+        for pos in sorted(calls):
+            if gvcf and pos > at:
+                lines.append(block(chrom, at, pos - 1))
+            lines.append(variant(chrom, pos, calls[pos], gvcf))
+            at = pos + 1
+        if gvcf and at <= length:
+            lines.append(block(chrom, at, length))
+    with open(name, "w") as fh:
+        fh.write(head.format(version=version, sample=sample) + "\n".join(lines) + "\n")
+    subprocess.check_call(["bgzip", "-f", name])
+    subprocess.check_call(["tabix", "-f", "-p", "vcf", name + ".gz"])
+
+# chrX: PAR is 1-100. Outside it, the diploid call has hets at 300 and 500 and a hom at 700
+old = {"chr1": (1000, {50: "0/1", 400: "1/1"}),
+       "chrX": (1000, {40: "0/1", 300: "0/1", 500: "0/1", 700: "1/1"}),
+       "chrY": (500, {30: "0/1", 250: "0/1"}),
+       "chrM": (100, {10: "1/1"})}
+new = {"chrX": (1000, {40: "0/1", 300: "1/1", 500: "0/0", 700: "1/1"}),
+       "chrY": (500, {30: "0/1", 250: "1/1"})}
+for suffix, gvcf in (("g.vcf", True), ("vcf", False)):
+    write("old." + suffix, old, gvcf)
+    write("new." + suffix, new, gvcf)
+    # the ways a new call can be wrong
+    write("het." + suffix, dict(new, chrX=(1000, {40: "0/1", 300: "0/1", 500: "0/0", 700: "1/1"})), gvcf)
+    write("other." + suffix, {"chrX": (1000, {41: "0/1", 301: "1/1", 501: "0/0", 701: "1/1"}), "chrY": new["chrY"]}, gvcf)
+    write("par." + suffix, dict(new, chrX=(1000, {40: "1/1", 300: "1/1", 500: "0/0", 700: "1/1"}),
+                                chrY=(500, {30: "1/1", 250: "1/1"})), gvcf)
+    write("sample." + suffix, new, gvcf, sample="S2")
+    write("noversion." + suffix, old, gvcf, version="")
+    write("clash." + suffix, new, gvcf, head=HEAD.replace("ID=GQ,Number=1,Type=Integer", "ID=GQ,Number=1,Type=Float"))
+# a gVCF that does not cover what the old one covers, and one that disagrees with its VCF
+write("short.g.vcf", dict(new, chrY=(400, {30: "0/1", 250: "1/1"})), True)
+write("extra.g.vcf", dict(new, chrY=(500, {30: "0/1", 250: "1/1", 260: "1/1"})), True)
+PY
+
+fail=0
+splice() {  # name, new gVCF, new VCF, extra arguments
+    local name=$1 gvcf=$2 vcf=$3; shift 3
+    python3 "${script}" --sample S1 --old-gvcf old.g.vcf.gz --old-vcf old.vcf.gz --new-gvcf "${gvcf}" --new-vcf "${vcf}" \
+        --contigs chrX,chrY --haploid chrX,chrY --par-bed par.bed --out-dir "out_${name}" --before-dir "before_${name}" \
+        --report "${name}.json" "$@" > "${name}.log" 2>&1
+}
+refused() {  # name, message, new gVCF, new VCF, extra arguments
+    local name=$1 message=$2; shift 2
+    if splice "${name}" "$@"; then
+        echo "  FAIL  ${name}: accepted"; fail=1
+    elif ! grep -qF -- "${message}" "${name}.log"; then
+        echo "  FAIL  ${name}: refused, but without '${message}'"; sed 's/^/        /' "${name}.log"; fail=1
+    else
+        echo "  ok    refused: ${name}"
+    fi
+}
+
+# --- the splice ----------------------------------------------------------------------------------
+if ! splice good new.g.vcf.gz new.vcf.gz; then
+    echo "  FAIL  the splice of a good re-call stopped:"; sed 's/^/        /' good.log; exit 1
+fi
+python3 - <<'PY'
+import gzip, json, os, subprocess
+
+def rows(path, region=None):
+    cmd = ["bcftools", "view", "-H", path] + ([region] if region else [])
+    return [l.split("\t") for l in subprocess.check_output(cmd, universal_newlines=True).splitlines()]
+
+def body(path, region):
+    return subprocess.check_output(["tabix", path, region], universal_newlines=True)
+
+fail = []
+def check(ok, what):
+    if not ok:
+        fail.append(what)
+
+for suffix in ("g.vcf.gz", "vcf.gz"):
+    out, old, new = "out_good/S1." + suffix, "old." + suffix, "new." + suffix
+    before = "before_good/S1.sexchr_before." + suffix
+    check([r[0] for r in rows(out)] == sorted([r[0] for r in rows(out)], key=["chr1", "chrX", "chrY", "chrM"].index),
+          suffix + ": contigs out of the header's order")
+    for c in ("chr1", "chrM"):
+        check(body(out, c) == body(old, c) and body(out, c), "{}: {} is not the old one".format(suffix, c))
+    for c in ("chrX", "chrY"):
+        check(body(out, c) == body(new, c) and body(out, c), "{}: {} is not the new one".format(suffix, c))
+        if suffix == "vcf.gz":
+            check(body(before, c) == body(old, c), "the kept-aside {} is not the old one".format(c))
+    if suffix == "vcf.gz":
+        check(len(rows(before, "chr1")) == 0, "the kept-aside file holds other contigs")
+    else:
+        check(not os.path.exists(before), "the old gVCF records are kept aside too")
+    head = [l for l in gzip.open(out, "rt") if l.startswith("#")]
+    check(head.count("##ghfc_ngs_sex_recall=contigs=chrX,chrY;haploid=chrX,chrY\n") == 1, suffix + ": no provenance line")
+    check("##DeepVariant_version=1.9.0\n" in head and head[-1].rstrip().endswith("\tS1"), suffix + ": the old header is not kept")
+    check(subprocess.call(["tabix", out, "chrY:250-250"], stdout=subprocess.DEVNULL) == 0, suffix + ": no usable index")
+gts = {(r[0], r[1]): r[9].split(":")[0] for r in rows("out_good/S1.vcf.gz")}
+check(gts[("chrX", "300")] == "1/1" and gts[("chrX", "500")] == "0/0" and gts[("chrY", "250")] == "1/1", "haploid genotypes")
+check(gts[("chrX", "40")] == "0/1" and gts[("chr1", "50")] == "0/1", "the PAR and the autosomes keep their heterozygotes")
+r = json.load(open("good.json"))
+check(r["heterozygous_outside_par"] == {"chrX": {"old": 2, "new": 0}, "chrY": {"old": 1, "new": 0}}, "report: hets {}".format(r["heterozygous_outside_par"]))
+check(r["site_concordance"] == 1.0 and r["par_genotype_concordance"] == 1.0, "report: concordances")
+check(r["covered_bases"] == {"chrX": {"old": 1000, "new": 1000}, "chrY": {"old": 500, "new": 500}}, "report: covered bases")
+check(r["kept_records"]["vcf"] == 3 and r["recalled_records"]["vcf"] == 6, "report: record counts {}".format(r))
+if fail:
+    print("\n".join("  FAIL  splice: " + f for f in fail))
+    raise SystemExit(1)
+print("  ok    the spliced files, the kept-aside records and the report")
+PY
+
+# Spliced again from its own output, as a retry after an interrupted replacement does: the same files
+python3 "${script}" --sample S1 --old-gvcf out_good/S1.g.vcf.gz --old-vcf out_good/S1.vcf.gz --new-gvcf new.g.vcf.gz \
+    --new-vcf new.vcf.gz --contigs chrX,chrY --haploid chrX,chrY --par-bed par.bed --out-dir out_again \
+    --before-dir before_again --report again.json > again.log 2>&1 || { echo "  FAIL  a second splice stopped"; cat again.log; exit 1; }
+for suffix in g.vcf.gz vcf.gz; do
+    if [[ "$(bgzip -dc "out_again/S1.${suffix}" | md5sum)" != "$(bgzip -dc "out_good/S1.${suffix}" | md5sum)" ]]; then
+        echo "  FAIL  a second splice does not give the same ${suffix}"; fail=1
+    fi
+done
+(( fail )) || echo "  ok    a second splice of its own output gives the same files, with one provenance line"
+
+# chrX called again diploid (an XXY sample): only chrY is haploid, and chrX may keep its heterozygotes
+if splice xxy het.g.vcf.gz het.vcf.gz --haploid chrY; then
+    echo "  ok    a contig called again diploid keeps its heterozygotes"
+else
+    echo "  FAIL  chrX called again diploid was refused:"; sed 's/^/        /' xxy.log; fail=1
+fi
+
+# --- the refusals --------------------------------------------------------------------------------
+refused het_left "heterozygous genotypes left outside the PARs on a haploid contig: chrX 1" het.g.vcf.gz het.vcf.gz
+refused other_call "of the variant records of chrX,chrY are in both" other.g.vcf.gz other.vcf.gz
+refused par_genotypes "of the shared PAR records have the same genotype" par.g.vcf.gz par.vcf.gz
+refused other_sample "its sample is S2, not S1" sample.g.vcf.gz sample.vcf.gz
+refused definitions "define FORMAT GQ differently" clash.g.vcf.gz clash.vcf.gz
+refused coverage "chrY: the new gVCF covers 400 bases and the old one 500" short.g.vcf.gz new.vcf.gz
+refused vcf_gvcf "chrY: the new VCF has 2 records and the new gVCF 3 variant records" extra.g.vcf.gz new.vcf.gz
+if python3 "${script}" --sample S1 --old-gvcf noversion.g.vcf.gz --old-vcf noversion.vcf.gz --new-gvcf new.g.vcf.gz \
+        --new-vcf new.vcf.gz --contigs chrX,chrY --haploid chrX,chrY --par-bed par.bed --out-dir out_nv \
+        --before-dir before_nv --report nv.json > nv.log 2>&1; then
+    echo "  FAIL  not_deepvariant: accepted"; fail=1
+elif ! grep -qF "has no ##DeepVariant_version line" nv.log; then
+    echo "  FAIL  not_deepvariant: refused, but not for that"; cat nv.log; fail=1
+else
+    echo "  ok    refused: not_deepvariant"
+fi
+
+exit "${fail}"
