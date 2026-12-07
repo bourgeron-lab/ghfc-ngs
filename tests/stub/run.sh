@@ -359,7 +359,7 @@ fi
 if ! grep -q '"chrX"' "${bc3}/deepvariant/BC003.ploidy.json" || ! grep -q '"made_by": "sex_recall"' "${bc3}/deepvariant/BC003.ploidy.json"; then
     echo "  FAIL  sexrecall: BC003's record does not say haploid by a sex re-call"; fail=1
 elif [[ "$(ls -i "${bc3}/deepvariant/BC003.g.vcf.gz" | awk '{ print $1 }')" != "${gvcf_before}" ]] ||
-     ls "${bc3}/deepvariant" | grep -q 'sexrecall\.\(g\.\)\?vcf'; then
+     compgen -G "${bc3}/deepvariant/*.sexrecall.*vcf.gz*" > /dev/null; then
     echo "  FAIL  sexrecall: the regional call was published over, or beside, BC003's own files"; fail=1
 else
     echo "  ok    sexrecall: BC003's chrX and chrY called again, its record written, its own files not published over"
