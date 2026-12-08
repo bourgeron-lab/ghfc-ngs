@@ -19,7 +19,8 @@
 #     de_novo with father_carrier, uncertain (a LOW child level), uncertain with doubtful_call (a
 #     child-only call on an artefact site or filtered by GATK), lost, and a level read from the
 #     counts for a member without the call; with a cell-line mother, a heteroplasmy lost or
-#     gained is uncertain with mother_not_ok, a homoplasmy still inherited;
+#     gained is uncertain with mother_not_ok, a homoplasmy still inherited, and a child's SNV that
+#     Mutect2 wrote as an MNV (AA>CA) read base by base in the mother's counts: inherited;
 #   - cohort: family and founder columns, HYPERMUTATED, hom and het counts and denominators (a
 #     CONTAMINATED sample in neither, a LOW_MTCN one in the hom denominator only), and the
 #     artefacts: numt_like for a level that follows 1 / (1 + mtCN), recurrent_low otherwise.
@@ -274,8 +275,10 @@ check("artefacts", (artefacts.get("7000"), artefacts.get("7100")), ("numt_like",
 check("site flag", sites[("7000", "G")]["flags"], "numt_like")
 
 # --- family with a cell-line mother (after the cohort, which keeps its counts) ---------------
-sample("MOMLCL", [(750, "A", "G", 0.99, "PASS"), (9471, "T", "C", 0.22, "PASS")], mtcn=1000.0, ebv=60.0)
-sample("KID2", [(750, "A", "G", 0.99, "PASS"), (15226, "A", "G", 0.29, "PASS")], alts={9471: {"G": 0}})
+sample("MOMLCL", [(750, "A", "G", 0.99, "PASS"), (9471, "T", "C", 0.22, "PASS"), (16263, "A", "C", 0.999, "PASS")],
+       mtcn=1000.0, ebv=60.0, alts={16263: {"C": 2997}})
+sample("KID2", [(750, "A", "G", 0.99, "PASS"), (15226, "A", "G", 0.29, "PASS"), (16263, "AA", "CA", 0.999, "PASS")],
+       alts={9471: {"G": 0}})
 with open(path("ped2.tsv"), "w") as h:
     h.write("FID\tIID\tPAT\tMAT\tSEX\tPHENO\n")
     h.write("FAM2\tKID2\t0\tMOMLCL\t1\t2\nFAM2\tMOMLCL\t0\t0\t2\t1\n")
@@ -288,6 +291,11 @@ check("lost from a cell-line mother", (t["transmission"], t["transmission_flags"
 t = trans2[("15226", "KID2")]
 check("gained against a cell-line mother", (t["transmission"], t["transmission_flags"]), ("uncertain", "mother_not_ok"))
 check("inherited kept", trans2[("750", "KID2")]["transmission"], "inherited")
+# The child's SNV written as an MNV with a reference base beside it: read base by base in the mother
+t = [r for r in read(path("out", "FAM2.mt_t.transmission.tsv")) if r["pos"] == "16263" and r["alt"] == "CA"
+     and r["sample"] == "KID2"][0]
+check("mnv read in the mother", (t["transmission"], t["mother_depth"]), ("inherited", "3000"))
+close("mnv mother level", t["mother_level"], 0.999)
 
 if failures:
     print("\n".join(f"FAIL {f}" for f in failures))
