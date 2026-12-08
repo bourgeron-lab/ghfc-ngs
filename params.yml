@@ -18,9 +18,10 @@ steps: [
     # "cnv_panel", # only in the controls cohort's file
     # "sampleqc",
     # "genomeqc",
+    # "mito",
     # "upd",
     # "denovo",
-  ] # Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, mei, cnv_coverage, cnv_panel, sampleqc, genomeqc, upd, denovo
+  ] # Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, mei, cnv_coverage, cnv_panel, sampleqc, genomeqc, mito, upd, denovo
 
 # Input/Output paths
 data: "/pasteur/helix/projects/ghfc_wgs/WGS/test-GRCh38/"
@@ -201,6 +202,13 @@ sampleqc_label: "somalier_hg38" # Label baked into output file names; one per si
 genomeqc_label: "gqc_v1" # Label baked into output file names; must differ from sampleqc_label (default: gqc_v1)
 genomeqc_tr_bed: "" # Tandem repeats and homopolymers, bgzipped BED, e.g. the denovo mask bundle's tr_homopolymer.bed.gz; empty = none
 genomeqc_sample_info: "" # TSV of sample, library (pcr, pcr_free), dna_source; sets the _pcr of seq_class; empty = none
+
+# Mitochondrial DNA (step "mito")
+# Each sample's chrM variants with their heteroplasmy level, haplogroup, mtDNA mixture and copy number
+# from its CRAM (gnomAD's Mutect2 recipe); each family's maternal lineage and transmission table; the
+# cohort's samples, sites and artefacts. Report-only: read families/.../mito/<FID>.<label>.transmission.tsv
+# and cohorts/<cohort>/mito/<cohort>.<label>.samples.tsv.
+mito_label: "mt_v1" # Label baked into output file names; a new one calls every sample again (default: mt_v1)
 
 # UPD (step "upd")
 # Uniparental disomy segments of every member, from the family norm.bcf: with both parents in it, one

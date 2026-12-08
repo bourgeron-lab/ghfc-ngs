@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+
+# Self-contained check of mito_tables. Needs python3 only.
+#
+# Asserts that:
+#   - refs: the shifted chrM starts 8,000 bp in, and both references carry the sinks;
+#   - lift: shifted positions come back on chrM (8570 -> 1, 1 -> 8001);
+#   - counts: an mpileup bases string gives the reference base's reads, the other bases, the
+#     deletions and insertions that start after the base, and '*' in the depth; the control
+#     region is read from the shifted pileup, the rest from the normal one;
+#   - sample: mtCN is 2 x chrM depth / nuclear depth; the NUMT floor max(0.01, 3 / (1 + mtCN));
+#     tiers HOM, HET, LOW and below_floor against it, a call under 1% dropped; the flags
+#     artefact_site and length_heteroplasmy; GATK's filter kept, and n_* counting only PASS calls
+#     without a flag; the haplogroup and haplocheck read from their quoted tables; the statuses
+#     CONTAMINATED and LOW_MTCN, a low mtCN raising the floor so that 10% is below it;
+#   - family: lineage PASS for a child and its mother, MISMATCH for a child whose homoplasmies
+#     differ at two positions, and the sibling named; transmission inherited (with the shift),
+#     de_novo with father_carrier, uncertain (a LOW child level), lost, and a level read from the
+#     counts for a member without the call;
+#   - cohort: family and founder columns, HYPERMUTATED, hom and het counts and denominators (a
+#     CONTAMINATED sample in neither, a LOW_MTCN one in the hom denominator only), and the
+#     artefacts: numt_like for a level that follows 1 / (1 + mtCN), recurrent_low otherwise.
+
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "${work}"' EXIT
+
+python3 - "${here}/mito_tables" "${work}" <<'EOF'
+import csv
+import gzip
+import os
+import subprocess
+import sys
+
+script, work = sys.argv[1], sys.argv[2]
+failures = []
+
+
+def check(name, got, want):
+    if got != want:
+        failures.append(f"{name}: got {got!r}, want {want!r}")
+
+
+def close(name, got, want, tol=1e-3):
+    try:
+        ok = abs(float(got) - want) <= tol
+    except (TypeError, ValueError):
+        ok = False
+    if not ok:
+        failures.append(f"{name}: got {got!r}, want {want}")
+
+
+def run(*args):
+    subprocess.run([sys.executable, script, *args], check=True)
+
+
+def read(path):
+    opener = gzip.open if path.endswith(".gz") else open
+    with opener(path, "rt") as handle:
+        return list(csv.DictReader(handle, delimiter="\t"))
+
+
+def path(*parts):
+    p = os.path.join(work, *parts)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    return p
+
+
+# --- refs and lift -------------------------------------------------------------------------
+chrm = "".join("ACGT"[(i * 7) % 4] for i in range(16569))
+with open(path("chrM.fa"), "w") as h:
+    h.write(">chrM\n" + "\n".join(chrm[i:i + 60] for i in range(0, len(chrm), 60)) + "\n")
+with open(path("sinks.fa"), "w") as h:
+    h.write(">chr1:629084-634422\nACGTACGT\n>chr17:22521366-22521502\nTTTTGGGG\n")
+run("refs", "--chrm", path("chrM.fa"), "--sinks", path("sinks.fa"), "--out-dir", os.path.dirname(path("refs", "x")))
+
+
+def fasta(p):
+    seqs, name = {}, None
+    for line in open(p):
+        line = line.strip()
+        if line.startswith(">"):
+            name = line[1:].split()[0]
+            seqs[name] = []
+        elif line:
+            seqs[name].append(line)
+    return {k: "".join(v) for k, v in seqs.items()}
+
+
+normal, shifted = fasta(path("refs", "normal.fa")), fasta(path("refs", "shifted.fa"))
+check("refs normal chrM", normal.get("chrM"), chrm)
+check("refs shifted chrM", shifted.get("chrM"), chrm[8000:] + chrm[:8000])
+check("refs sinks", sorted(k for k in shifted if k != "chrM"), ["numt_chr1", "numt_chr17"])
+
+with open(path("shifted.vcf"), "w") as h:
+    h.write("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
+    h.write("chrM\t8570\t.\tG\tA\t.\t.\t.\nchrM\t1\t.\tC\tT\t.\t.\t.\nnumt_chr1\t5\t.\tA\tG\t.\t.\t.\n")
+run("lift", "--vcf", path("shifted.vcf"), "--out", path("lifted.vcf"))
+lifted = [line.split("\t")[1] for line in open(path("lifted.vcf")) if not line.startswith("#")]
+check("lift positions", lifted, ["1", "8001"])
+
+# --- counts --------------------------------------------------------------------------------
+with open(path("normal.pileup"), "w") as h:
+    h.write("chrM\t1000\tA\t7\t^I..,,+2AC.-1T*G$\tIIIIIII\n")
+    h.write("chrM\t300\tC\t3\t...\tIII\n")
+with open(path("shifted.pileup"), "w") as h:
+    # shifted 8869 is chrM 300, in the control region
+    h.write("chrM\t8869\tC\t4\t..TT\tIIII\n")
+run("counts", "--normal", path("normal.pileup"), "--shifted", path("shifted.pileup"), "--out", path("counts.tsv.gz"))
+counts = {int(r["pos"]): r for r in read(path("counts.tsv.gz"))}
+check("counts rows", len(counts), 16569)
+check("counts 1000", {k: counts[1000][k] for k in ("ref", "depth", "A", "G", "del", "ins")},
+      {"ref": "A", "depth": "7", "A": "5", "G": "1", "del": "1", "ins": "1"})
+check("counts control from shifted", (counts[300]["depth"], counts[300]["C"], counts[300]["T"]), ("4", "2", "2"))
+check("counts uncovered", counts[5000]["depth"], "0")
+
+
+# --- sample --------------------------------------------------------------------------------
+def write_counts(p, depth=3000, alts=None):
+    """Every position at depth reads of A, but the given {pos: {column: reads}}."""
+    alts = alts or {}
+    with gzip.open(p, "wt") as h:
+        h.write("pos\tref\tdepth\tA\tC\tG\tT\tdel\tins\n")
+        for pos in range(1, 16570):
+            row = {"A": depth, "C": 0, "G": 0, "T": 0, "del": 0, "ins": 0}
+            for col, n in alts.get(pos, {}).items():
+                row[col] = n
+                if col in "CGT":
+                    row["A"] -= n
+            h.write(f"{pos}\tA\t{depth}\t{row['A']}\t{row['C']}\t{row['G']}\t{row['T']}\t{row['del']}\t{row['ins']}\n")
+
+
+def write_vcf(p, calls):
+    """calls: (pos, ref, alt, af, filter)."""
+    with open(p, "w") as h:
+        h.write("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n")
+        for pos, ref, alt, af, flt in calls:
+            alt_reads = round(af * 3000)
+            h.write(f"chrM\t{pos}\t.\t{ref}\t{alt}\t.\t{flt}\t.\tGT:AD:AF:DP\t0/1:{3000 - alt_reads},{alt_reads}:{af}:3000\n")
+
+
+def sample(name, calls, mtcn=200.0, alts=None, contamination=None, haplogroup="H1"):
+    d = path("s", name, "x")
+    d = os.path.dirname(d)
+    write_vcf(f"{d}/calls.vcf", calls)
+    write_counts(f"{d}/counts.tsv.gz", alts=alts)
+    with open(f"{d}/coverage.txt", "w") as h:
+        h.write(f"chrM {mtcn * 15} 100000\nnuclear 30 200000\n")
+    with open(f"{d}/haplogrep.txt", "w") as h:
+        h.write('"SampleID"\t"Haplogroup"\t"Rank"\t"Quality"\t"Range"\n')
+        h.write(f'"{name}"\t"{haplogroup}"\t"1"\t"0.9512"\t"1-16569"\n')
+    with open(f"{d}/haplocheck.txt", "w") as h:
+        h.write('"Sample"\t"Contamination Status"\t"Contamination Level"\t"Distance"\t"Sample Coverage"\n')
+        status, level = ("YES", contamination) if contamination else ("NO", "ND")
+        h.write(f'"{name}"\t"{status}"\t"{level}"\t"2"\t"3000"\n')
+    prefix = path("out", "samples", f"{name}.mt_t")
+    run("sample", "--sample", name, "--vcf", f"{d}/calls.vcf", "--counts", f"{d}/counts.tsv.gz",
+        "--coverage", f"{d}/coverage.txt", "--haplogrep", f"{d}/haplogrep.txt", "--haplocheck",
+        f"{d}/haplocheck.txt", "--out-prefix", prefix)
+    for kind, src in (("calls", f"{prefix}.calls.tsv"), ("counts", f"{d}/counts.tsv.gz")):
+        dst = path("out", kind, os.path.basename(src) if kind == "calls" else f"{name}.mt_t.counts.tsv.gz")
+        with open(src, "rb") as a, open(dst, "wb") as b:
+            b.write(a.read())
+    return read(f"{prefix}.tsv")[0], {(r["pos"], r["alt"]): r for r in read(f"{prefix}.calls.tsv")}
+
+
+# The child: one call of each tier, one under 1%, an artefact indel and a filtered call
+child, child_calls = sample("CHILD", [
+    (750, "A", "G", 0.995, "PASS"), (3243, "A", "G", 0.20, "PASS"), (5000, "A", "G", 0.03, "PASS"),
+    (6000, "A", "G", 0.012, "PASS"), (8001, "A", "G", 0.005, "PASS"), (302, "A", "AC", 0.30, "PASS"),
+    (9000, "A", "G", 0.50, "weak_evidence"), (12000, "A", "G", 0.30, "PASS"),
+], alts={14000: {"G": 0}})
+close("sample mtcn", child["mtcn"], 200.0)
+close("sample numt_floor", child["numt_floor"], 3 / 201, 1e-4)
+check("sample tiers", {k[0]: v["tier"] for k, v in child_calls.items()},
+      {"302": "HET", "750": "HOM", "3243": "HET", "5000": "LOW", "6000": "below_floor", "9000": "HET", "12000": "HET"})
+check("sample 302 flags", child_calls[("302", "AC")]["flags"], "artefact_site,length_heteroplasmy")
+check("sample 302 type", child_calls[("302", "AC")]["variant_type"], "ins")
+check("sample 3243 gene", (child_calls[("3243", "G")]["gene"], child_calls[("3243", "G")]["locus_class"]),
+      ("MT-TL1", "tRNA"))
+check("sample 9000 filter", child_calls[("9000", "G")]["gatk_filter"], "weak_evidence")
+check("sample counts n", [child[k] for k in ("n_hom", "n_het", "n_low", "n_below_floor", "n_gatk_filtered")],
+      ["1", "2", "1", "1", "1"])
+check("sample haplogroup", (child["haplogroup"], child["haplogroup_quality"], child["haplocheck_status"]),
+      ("H1", "0.9512", "NO"))
+check("sample status", (child["status"], child["status_flags"]), ("OK", "."))
+
+dirty, _ = sample("DIRTY", [(750, "A", "G", 0.99, "PASS")], contamination="0.05")
+check("contaminated", (dirty["status"], dirty["contamination_level"]), ("CONTAMINATED", "0.05"))
+low, low_calls = sample("LOWCN", [(3243, "A", "G", 0.20, "PASS"), (4000, "A", "G", 0.10, "PASS"),
+                                  (750, "A", "G", 0.99, "PASS")], mtcn=20.0)
+check("low mtcn status", low["status"], "LOW_MTCN")
+check("low mtcn tiers", (low_calls[("3243", "G")]["tier"], low_calls[("4000", "G")]["tier"]), ("HET", "below_floor"))
+
+# --- family --------------------------------------------------------------------------------
+sample("MOTHER", [(750, "A", "G", 0.99, "PASS"), (3243, "A", "G", 0.10, "PASS"), (14000, "A", "G", 0.25, "PASS")],
+       alts={12000: {"G": 0}, 5000: {"G": 0}})
+sample("FATHER", [], alts={12000: {"G": 300}})
+sample("SIB", [(15000, "A", "G", 0.99, "PASS"), (16000, "A", "G", 0.99, "PASS")])
+with open(path("ped.tsv"), "w") as h:
+    h.write("FID\tIID\tPAT\tMAT\tSEX\tPHENO\n")
+    for row in (("FAM", "CHILD", "FATHER", "MOTHER", "1", "2"), ("FAM", "SIB", "FATHER", "MOTHER", "2", "1"),
+                ("FAM", "FATHER", "0", "0", "1", "1"), ("FAM", "MOTHER", "0", "0", "2", "1")):
+        h.write("\t".join(row) + "\n")
+run("family", "--family", "FAM", "--pedigree", path("ped.tsv"), "--samples", path("out", "samples"),
+    "--calls", path("out", "calls"), "--counts", path("out", "counts"), "--label", "mt_t",
+    "--out-prefix", path("out", "lineage", "FAM.mt_t"))
+lineage = {r["sample"]: r for r in read(path("out", "lineage", "FAM.mt_t.lineage.tsv"))}
+check("lineage members", sorted(lineage), ["CHILD", "FATHER", "MOTHER", "SIB"])
+check("lineage child", (lineage["CHILD"]["maternal_check"], lineage["CHILD"]["sibling_mismatch"]), ("PASS", "SIB"))
+check("lineage sib", lineage["SIB"]["maternal_check"], "MISMATCH")
+check("lineage founder", lineage["MOTHER"]["maternal_check"], "NO_MOTHER")
+trans = {(r["pos"], r["sample"]): r for r in read(path("out", "lineage", "FAM.mt_t.transmission.tsv"))}
+t = trans[("3243", "CHILD")]
+check("inherited", t["transmission"], "inherited")
+close("inherited shift", t["shift"], 0.10)
+t = trans[("12000", "CHILD")]
+check("de novo", (t["transmission"], t["transmission_flags"]), ("de_novo", "father_carrier"))
+close("de novo father level", t["father_level"], 0.10)
+check("uncertain", trans[("5000", "CHILD")]["transmission"], "uncertain")
+t = trans[("14000", "CHILD")]
+check("lost", (t["transmission"], t["called"], t["tier"]), ("lost", "no", "not_called"))
+t = trans[("12000", "FATHER")]
+check("father from counts", (t["called"], t["transmission"]), ("no", "."))
+close("father level from counts", t["level"], 0.10)
+check("below_floor not a site", ("6000", "CHILD") in trans, False)
+
+# --- cohort --------------------------------------------------------------------------------
+# Six unrelated samples: a low allele whose level follows 1 / (1 + mtCN), and one that does not;
+# and one with 30 heteroplasmies
+peds = []
+for i, mtcn in enumerate((100, 150, 200, 250, 300, 400)):
+    sample(f"U{i}", [(7000, "A", "G", round(4 / (1 + mtcn), 4), "PASS"),
+                     (7100, "A", "G", round(0.02 + 0.004 * i, 4), "PASS")], mtcn=mtcn)
+    peds.append((f"FU{i}", f"U{i}", "0", "0", "1", "1"))
+sample("HYPER", [(1000 + 100 * i, "A", "G", 0.2, "PASS") for i in range(30)])
+peds += [("FH", "HYPER", "0", "0", "1", "1"), ("FD", "DIRTY", "0", "0", "2", "1"), ("FL", "LOWCN", "0", "0", "2", "1")]
+with open(path("ped.tsv"), "a") as h:
+    for row in peds:
+        h.write("\t".join(row) + "\n")
+run("cohort", "--pedigree", path("ped.tsv"), "--samples", path("out", "samples"), "--calls", path("out", "calls"),
+    "--lineage", path("out", "lineage"), "--label", "mt_t", "--out-prefix", path("out", "C.mt_t"))
+samples = {r["sample"]: r for r in read(path("out", "C.mt_t.samples.tsv"))}
+check("cohort samples", len(samples), 13)
+check("cohort child", (samples["CHILD"]["family_id"], samples["CHILD"]["founder"], samples["CHILD"]["maternal_check"]),
+      ("FAM", "no", "PASS"))
+check("cohort hyper", samples["HYPER"]["status"], "HYPERMUTATED")
+check("cohort status kept", (samples["DIRTY"]["status"], samples["LOWCN"]["status"]), ("CONTAMINATED", "LOW_MTCN"))
+sites = {(r["pos"], r["alt"]): r for r in read(path("out", "C.mt_t.sites.tsv"))}
+s = sites[("750", "G")]
+# 13 samples, DIRTY out of hom_an; CHILD, MOTHER and LOWCN homoplasmic (DIRTY is not counted)
+check("site 750 hom", (s["hom_ac"], s["hom_an"]), ("3", "12"))
+s = sites[("3243", "G")]
+# het_an: the OK and HYPERMUTATED samples (not DIRTY, not LOWCN)
+check("site 3243 het", (s["het_ac"], s["het_an"], s["founders_het_ac"]), ("2", "11", "1"))
+artefacts = {r["pos"]: r["reason"] for r in read(path("out", "C.mt_t.artefacts.tsv"))}
+check("artefacts", (artefacts.get("7000"), artefacts.get("7100")), ("numt_like", "recurrent_low"))
+check("site flag", sites[("7000", "G")]["flags"], "numt_like")
+
+if failures:
+    print("\n".join(f"FAIL {f}" for f in failures))
+    sys.exit(1)
+print("mito_tables: all checks passed")
+EOF

@@ -33,6 +33,7 @@ include { SAMPLEQC } from './workflows/sampleqc'
 include { UPD } from './workflows/upd'
 include { DENOVO } from './workflows/denovo'
 include { GENOMEQC } from './workflows/genomeqc'
+include { MITO } from './workflows/mito'
 
 /*
 ========================================================================================
@@ -134,6 +135,10 @@ def buildCompletionBlock(plan, Integer n_families, Integer n_individuals) {
         // Samples measured; the family and cohort tables follow from them and the family BCFs
         genomeqc:           ('genomeqc' in RunContext.steps)
                                 ? CohortState.progress(plan.genomeqc.existing.size(), n_individuals)
+                                : null,
+        // Samples called; the family and cohort tables follow from them and the pedigree
+        mito:               ('mito' in RunContext.steps)
+                                ? CohortState.progress(plan.mito.existing.size(), n_individuals)
                                 : null,
         // Families with their tables built from the current snapshot
         upd:                ('upd' in RunContext.steps)
@@ -473,11 +478,11 @@ def validateParams() {
 
     if (RunContext.steps.isEmpty()) {
         recordFailedRun("no steps requested")
-        exit 1, "ERROR: --steps parameter is required. Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, mei, cnv_coverage, cnv_panel, svengers, sampleqc, genomeqc, upd, denovo, freq"
+        exit 1, "ERROR: --steps parameter is required. Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, mei, cnv_coverage, cnv_panel, svengers, sampleqc, genomeqc, mito, upd, denovo, freq"
     }
 
     // Validate steps
-    def valid_steps = ['alignment', 'deepvariant_sample', 'deepvariant_family', 'annotation', 'wombat', 'wombat_cohort', 'snvs_cohort', 'wisecondorx', 'extractor', 'ancestry', 'roh', 'expansionhunter', 'mei', 'cnv_coverage', 'cnv_panel', 'svengers', 'sampleqc', 'genomeqc', 'upd', 'denovo', 'freq']
+    def valid_steps = ['alignment', 'deepvariant_sample', 'deepvariant_family', 'annotation', 'wombat', 'wombat_cohort', 'snvs_cohort', 'wisecondorx', 'extractor', 'ancestry', 'roh', 'expansionhunter', 'mei', 'cnv_coverage', 'cnv_panel', 'svengers', 'sampleqc', 'genomeqc', 'mito', 'upd', 'denovo', 'freq']
     // MEGAnE replaced MELT: the calls, family and cohort files of MELT stay where they are
     if ('melt' in RunContext.steps) {
         recordFailedRun("the melt step is now mei")
@@ -725,6 +730,24 @@ def validateParams() {
         if (absent) {
             recordFailedRun("genomeqc inputs not found: ${absent.keySet().join(', ')}")
             exit 1, "ERROR: the 'genomeqc' step cannot find ${absent.collect { key, path -> "${key} (${path})" }.join(', ')}"
+        }
+    }
+    // The mito step reads each CRAM against the reference, and names every file after mito_label
+    if ('mito' in RunContext.steps) {
+        def missing_mito_params = ['mito_label', 'ref'].findAll { key -> !params[key] }
+        if (missing_mito_params) {
+            recordFailedRun("mito step is missing ${missing_mito_params.join(', ')}")
+            exit 1, "ERROR: the 'mito' step requires ${missing_mito_params.join(', ')} to be set"
+        }
+        if (!(params.mito_label.toString() ==~ /[A-Za-z0-9_.-]+/)) {
+            recordFailedRun("invalid mito_label")
+            exit 1, "ERROR: mito_label '${params.mito_label}' may only hold letters, digits, '.', '_' and '-': it is part of every mito file name"
+        }
+        def mito_files = [ref: params.ref, 'ref .fai': "${params.ref}.fai"]
+        def mito_absent = mito_files.findAll { _key, path -> !new File(path.toString()).exists() }
+        if (mito_absent) {
+            recordFailedRun("mito inputs not found: ${mito_absent.keySet().join(', ')}")
+            exit 1, "ERROR: the 'mito' step cannot find ${mito_absent.collect { key, path -> "${key} (${path})" }.join(', ')}"
         }
     }
 
@@ -1446,6 +1469,29 @@ workflow {
         genomeqc_cohort_samples = GENOMEQC.out.cohort_tables
             .map { _cohort, samples, _flags, _inputs -> samples }
     }
+
+    // Run the mito step if needed and allowed. It reads the CRAMs, existing and newly aligned
+    if ((analysis_plan.mito.needed.size() > 0 ||
+         analysis_plan.mito.need_family.size() > 0 ||
+         analysis_plan.mito.need_cohort) && 'mito' in RunContext.steps) {
+
+        def mt_tasks = []
+        if (analysis_plan.mito.needed.size() > 0) {
+            mt_tasks.add("calls of ${analysis_plan.mito.needed.size()} individuals")
+        }
+        if (analysis_plan.mito.need_family.size() > 0) {
+            mt_tasks.add("lineage and transmission of ${analysis_plan.mito.need_family.size()} families")
+        }
+        if (analysis_plan.mito.need_cohort) {
+            mt_tasks.add("cohort tables")
+        }
+        log.info "Running mito: ${mt_tasks.join(', ')}..."
+
+        MITO(
+            all_available_crams,
+            analysis_plan.mito
+        )
+    }
     
     // Run Extractor if TSV files are provided and step is allowed
     if (analysis_plan.extractor.tsv_count > 0 && 'extractor' in RunContext.steps) {
@@ -1957,6 +2003,12 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
                    units_needed: planBucket(), units_existing: planBucket(),
                    family_existing: planBucket(), edited: planBucket(), need_cohort: false, cohort_edited: false,
                    snapshots: [:], cohort_snapshot: null],
+        // needed/existing/no_cram are samples, by their three tables; need_family, family_existing and
+        // edited are families with a member that has them. members: family -> its members with
+        // tables, snapshots: family -> its inputs snapshot (lib/InputsSnapshot.groovy).
+        mito: [needed: planBucket(), existing: planBucket(), no_cram: planBucket(), need_family: planBucket(),
+               family_existing: planBucket(), edited: planBucket(), need_cohort: false, cohort_edited: false,
+               members: [:], snapshots: [:], cohort_snapshot: null],
         // need_family, family_existing and edited are families, as for sampleqc. coverage_members:
         // family -> its members in the BCF with a coverage JSON; coverage_from_run: members whose
         // JSON the cnv_coverage step makes in this run; roh_families: families whose roh tables are
@@ -3044,6 +3096,82 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         }
     }
 
+    // Check existing mito tables, as for genomeqc: only when the step is requested, with mito_label
+    // in every file name. A sample is called once, from its CRAM on disk or aligned in this run. A
+    // family with a member that has tables is redone when its inputs snapshot - its pedigree rows,
+    // its members with tables and the checksum of mito_tables - differs from the one on disk, or
+    // when a member is called in this run or its tables are newer than the family's. The cohort's
+    // snapshot names its samples and families and the checksum of mito_tables.
+    if ('mito' in RunContext.steps) {
+        def mt = plan.mito
+        def label = params.mito_label.toString()
+        def aligning = 'alignment' in RunContext.steps
+        def rules_key = CohortState.sha256("${projectDir}/modules/mito/scripts/mito_tables".toString()).take(16)
+        def sample_prefix = { barcode -> "${Sharding.getSampleDir(params.data, barcode)}/mito/${barcode}.${label}" }
+
+        individuals.each { barcode ->
+            def prefix = sample_prefix.call(barcode)
+            def has_cram = barcode in plan.alignment.existing || (aligning && barcode in plan.alignment.needed)
+            if (['tsv', 'calls.tsv', 'counts.tsv.gz'].every { suffix -> new File("${prefix}.${suffix}").length() > 0 }) {
+                mt.existing.add(barcode)
+            } else if (has_cram) {
+                mt.needed.add(barcode)
+            } else {
+                mt.no_cram.add(barcode)
+            }
+        }
+
+        def with_tables = (mt.existing + mt.needed) as Set
+        def rows_by_family = [:]
+        InputsSnapshot.pedigreeRows(new File(RunContext.state.pedigree_file.toString()).readLines()).each { row ->
+            rows_by_family.get(row[0], []) << row
+        }
+        families.each { fid ->
+            def rows = rows_by_family[fid] ?: []
+            def members = rows.collect { row -> row[1].toString() }.findAll { barcode -> barcode in with_tables }.unique().sort()
+            if (!members) {
+                return
+            }
+            mt.members[fid] = members
+            def snapshot = InputsSnapshot.render([step: 'mito', label: label, family: fid.toString(),
+                                                  members: members.join(','), rules: rules_key],
+                                                 rows)
+            mt.snapshots[fid] = snapshot
+            def prefix = "${Sharding.getFamilyDir(params.data, fid)}/mito/${fid}.${label}"
+            def table = new File("${prefix}.transmission.tsv")
+            def done = table.length() > 0 && new File("${prefix}.lineage.tsv").length() > 0
+            def same_inputs = InputsSnapshot.matches("${prefix}.inputs.tsv", snapshot)
+            def from_run = members.any { barcode -> barcode in mt.needed }
+            def newer = done && members.any { barcode -> new File("${sample_prefix.call(barcode)}.calls.tsv").lastModified() > table.lastModified() }
+            if (fid in held) {
+                if (done) mt.family_existing.add(fid)
+                return
+            }
+            if (done && same_inputs && !from_run && !newer) {
+                mt.family_existing.add(fid)
+            } else {
+                mt.need_family.add(fid)
+                if (done && new File("${prefix}.inputs.tsv").exists() && !same_inputs) {
+                    mt.edited.add(fid)
+                }
+            }
+        }
+
+        if (with_tables) {
+            def cohort_rows = (with_tables as List).collect { barcode -> ['sample', barcode.toString()] }.sort() +
+                (mt.snapshots.keySet() as List).collect { fid -> ['family', fid.toString()] }.sort()
+            mt.cohort_snapshot = InputsSnapshot.render([step: 'mito', label: label, cohort: params.cohort_name.toString(),
+                                                        rules: rules_key],
+                                                       cohort_rows)
+            def cohort_prefix = "${params.data}/cohorts/${params.cohort_name}/mito/${params.cohort_name}.${label}"
+            def cohort_exist = ['samples', 'sites', 'artefacts'].every { kind -> new File("${cohort_prefix}.${kind}.tsv").exists() } &&
+                new File("${cohort_prefix}.samples.tsv").length() > 0
+            def cohort_same = InputsSnapshot.matches("${cohort_prefix}.inputs.tsv", mt.cohort_snapshot)
+            mt.cohort_edited = cohort_exist && new File("${cohort_prefix}.inputs.tsv").exists() && !cohort_same
+            mt.need_cohort = !cohort_exist || !cohort_same || mt.needed.size() > 0 || mt.need_family.size() > 0
+        }
+    }
+
     // Check existing UPD tables, as for sampleqc: only when the step is requested, with upd_label in
     // every file name, and against the inputs snapshot they were built from - the pedigree rows,
     // which members are in the family BCF and have a coverage JSON, which ROH tables are read, the
@@ -3670,6 +3798,7 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
     == Sample QC ==
     SAMPLEQC: ${'sampleqc' in RunContext.steps ? "${analysis_plan.sampleqc.existing.size()} individuals extracted and ${analysis_plan.sampleqc.needed.size()} to do (${analysis_plan.sampleqc.no_cram.size()} with no CRAM), ${analysis_plan.sampleqc.need_family.size()} families to check (${analysis_plan.sampleqc.edited.size()} with changed inputs), cohort tables: ${analysis_plan.sampleqc.need_cohort ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
     GENOMEQC: ${'genomeqc' in RunContext.steps ? "${analysis_plan.genomeqc.existing.size()} individuals measured and ${analysis_plan.genomeqc.needed.size()} to do (${analysis_plan.genomeqc.no_cram.size()} with no CRAM), units of ${analysis_plan.genomeqc.units_needed.size()} to read, ${analysis_plan.genomeqc.need_family.size()} families to profile (${analysis_plan.genomeqc.edited.size()} with changed inputs), cohort tables: ${analysis_plan.genomeqc.need_cohort ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
+    MITO: ${'mito' in RunContext.steps ? "${analysis_plan.mito.existing.size()} individuals called and ${analysis_plan.mito.needed.size()} to do (${analysis_plan.mito.no_cram.size()} with no CRAM), ${analysis_plan.mito.need_family.size()} families to compare (${analysis_plan.mito.edited.size()} with changed inputs), cohort tables: ${analysis_plan.mito.need_cohort ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
     UPD: ${'upd' in RunContext.steps ? "${analysis_plan.upd.family_existing.size()} families done and ${analysis_plan.upd.need_family.size()} to do (${analysis_plan.upd.edited.size()} with changed inputs, ${analysis_plan.upd.roh_families.size()} with ROH tables for their members without a parent), cohort tables: ${analysis_plan.upd.need_cohort ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
     == De novo ==
     DENOVO: ${'denovo' in RunContext.steps ? "${analysis_plan.denovo.family_existing.size()} families done and ${analysis_plan.denovo.need_family.size()} to do (${analysis_plan.denovo.edited.size()} with changed inputs, ${analysis_plan.denovo.waiting.size()} waiting for their Wombat table), cohort tables: ${analysis_plan.denovo.need_cohort ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
@@ -3852,6 +3981,10 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
     if (analysis_plan.sampleqc.no_cram) {
         // Not an error, as for mei: a gVCF-only sample has nothing to extract from
         log.warn "${analysis_plan.sampleqc.no_cram.size()} individuals have no ${params.ref_name} CRAM and no somalier extract, and are left out of their families' and the cohort's sample QC: ${analysis_plan.sampleqc.no_cram.take(50).join(', ')}${analysis_plan.sampleqc.no_cram.size() > 50 ? ' and others' : ''}"
+    }
+    if (analysis_plan.mito.no_cram) {
+        // Not an error, as for sampleqc: a gVCF-only sample has no reads to call chrM from
+        log.warn "${analysis_plan.mito.no_cram.size()} individuals have no ${params.ref_name} CRAM and no mito tables, and are left out of their families' and the cohort's mito tables: ${analysis_plan.mito.no_cram.take(50).join(', ')}${analysis_plan.mito.no_cram.size() > 50 ? ' and others' : ''}"
     }
     if (analysis_plan.cnv_panel.stale_controls) {
         def stale = analysis_plan.cnv_panel.stale_controls
@@ -4194,7 +4327,7 @@ def validateStepsAvailability(analysis_plan, resolved_inputs, family_members) {
         ${errors.join('\n        ')}
         
         Please add the required steps to your parameters or ensure all required files exist.
-        Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, mei, cnv_coverage, cnv_panel, svengers, sampleqc, genomeqc, upd, denovo, freq
+        Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, mei, cnv_coverage, cnv_panel, svengers, sampleqc, genomeqc, mito, upd, denovo, freq
         ========================================================================================
         """
         recordFailedRun("${errors.size()} unmet step requirement${errors.size() == 1 ? '' : 's'}")

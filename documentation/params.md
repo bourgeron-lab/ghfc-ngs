@@ -48,7 +48,7 @@ The example files are full of `""`, and it means three different things:
 
 ## Every key, A to Z
 
-104 keys are read by the code; 20 more are in circulation and do nothing. Everything either
+105 keys are read by the code; 20 more are in circulation and do nothing. Everything either
 program can see is in this table. A key that is not here is not read by anything.
 
 📄 marks a key whose value becomes part of output filenames — see
@@ -115,6 +115,7 @@ program can see is in this table. A key that is not here is not read by anything
 | `genomeqc_label` 📄 | `genomeqc`; `denovo`, to find the cohort's genome QC table | [Genome QC](#genome-qc) |
 | `genomeqc_sample_info` | `genomeqc` | [Genome QC](#genome-qc) |
 | `genomeqc_tr_bed` | `genomeqc` | [Genome QC](#genome-qc) |
+| `mito_label` 📄 | `mito` | [Mitochondrial DNA](#mitochondrial-dna) |
 | `glnexus_bed` | `deepvariant_family`; `svengers`, which refuses an exome cohort | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
 | `glnexus_config` | `deepvariant_family` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
 | `gnomad_file` | `annotation`; `upd` — **required** | [Annotation](#annotation) |
@@ -262,6 +263,7 @@ the command line. Every entry must be one of these twenty:
 | `svengers` | SVengers' evidence store and raw CNV/SV calls per sample, from the CRAM, the 1 kb depth bedgraphs and the VAF bedgraph, plus each sample's every-MAPQ depth bedgraph |
 | `sampleqc` | Relatedness (IBS0, IBS2, KING kinship) against the pedigree within each family and between families, sex and sex-chromosome karyotype, and Mendelian errors, as per-family and cohort tables of flags |
 | `genomeqc` | What kind of DNA and library each sample is: EBV genomes per cell (cell lines), read length and PCR (`seq_class`), the sequencing platform, runs and flowcells (from the read names), duplicates, mismatches, insert size and indels in the alignments, from each CRAM's chr20; each member's SNV and indel profile from the family BCF; per sample, per family and per cohort with flags against each `seq_class` |
+| `mito` | Mitochondrial DNA: each sample's chrM variants with their heteroplasmy level, haplogroup, mtDNA mixture and copy number from its CRAM (gnomAD's Mutect2 recipe), each family's maternal lineage and transmission of every variant from mother to child, and the cohort's samples, sites and artefacts |
 | `denovo` | Evidence on every de novo candidate of the Wombat de novo table: region masks, clusters, a pileup of every family member (parental and sibling reads, mosaic child, strand, read quality), parent of origin with Unfazed, and a per-child count against the callable genome, per family and per cohort with recurrence |
 | `freq` | Cohort allele frequencies with denominators: each sample's callable mask from its gVCF, each family's counts at its rare variants, and the cohort's accumulators (counts, a per-base AN array, a sites table), updated by what changed rather than rebuilt |
 | `upd` | Uniparental disomy segments of every member, with coordinates, type (isodisomy, heterodisomy or mixed), parent of origin and a score, from the family BCF with both parents, one, or none (isodisomy only, from the `roh` tables), per family and per cohort |
@@ -353,6 +355,9 @@ holds for `steps: ["ancestry", "roh"]`, since `roh` reads only what `ancestry` w
 | `ERROR: the 'genomeqc' step cannot find ...` | the reference, its `.fai`, `genomeqc_tr_bed` or `genomeqc_sample_info` does not exist |
 | `ERROR: genomeqc_label '...' may only hold ...` | as for `expansionhunter_catalog_name` |
 | `ERROR: genomeqc_label and sampleqc_label are both '...'` | the two steps write to the same `qc/` directories, so their labels must differ |
+| `ERROR: the 'mito' step requires ...` | `mito` listed without `mito_label` or `ref` |
+| `ERROR: the 'mito' step cannot find ...` | the reference or its `.fai` does not exist |
+| `ERROR: mito_label '...' may only hold ...` | as for `expansionhunter_catalog_name` |
 | `ERROR: the 'upd' step requires ...` | `upd` listed without `upd_label`, `upd_af_field` or `gnomad_file` |
 | `ERROR: upd_label '...' may only hold ...` | as for `expansionhunter_catalog_name` |
 | `ERROR: the 'freq' step requires ...` | `freq` listed without `freq_label` or `ref` |
@@ -1092,6 +1097,58 @@ hundreds of extra de novo calls, and culture can make CNVs and isodisomies of it
   one is added or removed, when a sample's units are read, or when `genomeqc_sample_info` or the
   flag rules (the checksum of `genomeqc_tables`, which holds the platform rules) change. A member
   with no CRAM has no sample table and no units.
+
+### Mitochondrial DNA
+
+| Key | Type | Default | Effect |
+|---|---|---|---|
+| `mito_label` 📄 | string | `"mt_v1"` | Label for the tables in every output file name. Letters, digits, `.`, `_` and `-` only. A new label calls every sample again. |
+
+Also read: `ref` (**required**, the reference the CRAMs were aligned to, with its `.fai`; its
+chrM is rCRS, as in GRCh38). The step is report-only. Every task runs in `fcliquet/mito:1.0.0`
+(samtools, bcftools and htslib 1.24, bwa-mem2 2.3, GATK 4.6.2.0, HaploGrep 3.2.2 with the
+`phylotree-fu-rcrs@1.2` tree, haplocheck 1.3.3, Python). The rules are in
+`modules/mito/scripts/mito_tables`, and their sources in the vault note `ghfc-ngs - mito - Design`.
+
+- **Per sample:** `samples/{S1}/{S2}/<ID>/mito/<ID>.<label>.{tsv,calls.tsv,counts.tsv.gz,vcf.gz,vcf.gz.tbi}`.
+  gnomAD's recipe: the CRAM's primary, non-duplicate reads on chrM and on two NUMTs
+  (chr1:629084-634422, chr17:22521366-22521502, which take back the reads that fit them better)
+  are realigned with bwa-mem2 to chrM and to chrM shifted by 8 kb, and called by Mutect2 in
+  mitochondria mode, the control region (16024-576) from the shifted alignment; FilterMutectCalls
+  with a 1% floor (GATK 4.6 has no NuMT filter: the sinks and the NUMT floor stand in for it). The `.vcf.gz` has one allele per
+  row. The `.counts.tsv.gz` holds the allele counts at every position (MAPQ and base quality 20),
+  which the family reads for members a call is missing from. mtCN is 2 × the chrM depth over
+  chr20:30-40 Mb's.
+- **Heteroplasmy tiers.** A heterozygous NUMT read mapped to chrM shows at about 1 / (1 + mtCN),
+  so each sample has a NUMT floor of max(1%, 3 / (1 + mtCN)). An allele is `HOM` at 95% or more,
+  `HET` at max(5%, floor) or more, `LOW` from the floor to 5%, `below_floor` under it. `LOW` is
+  written and used by nothing until it is calibrated on the cohort's trios.
+- **Sample status**, the first that applies (all in `status_flags`): `CONTAMINATED` (haplocheck
+  finds two mtDNA haplotypes mixed at more than 2%), `CELL_LINE` (1 EBV genome per cell or more),
+  `LOW_DEPTH` (median chrM depth under 100), `LOW_MTCN` (under 50: NUMT reads reach 15%),
+  `HIGH_MTCN` (over 500), `NO_MTCN`, else `OK`. Only `OK` samples have usable heteroplasmies;
+  every sample but a `CONTAMINATED` one has usable homoplasmies.
+- **Per family:** `families/{S1}/{S2}/<FID>/mito/<FID>.<label>.{lineage,transmission,inputs}.tsv`,
+  for a family with a member that has tables. The lineage table checks that a child and its
+  mother, and children of one mother, share their homoplasmies: `PASS`, `ONE_DIFFERENCE` (a
+  germline shift is possible), `MISMATCH` (a swap, another mother, a contamination),
+  `NO_MOTHER`, `NOT_TESTED`. The transmission table has a row per member for every allele any
+  member carries at the `LOW` tier or more, with the member's level (from its counts when it has
+  no call), and for a child the mother's level, the shift and a class: `inherited`, `de_novo`
+  (5% or more, the mother under 1% at 100 reads or more), `uncertain`, `lost`, `no_mother`. A
+  de novo allele the father carries is flagged `father_carrier`.
+- **Per cohort:** `cohorts/<cohort_name>/mito/<cohort_name>.<label>.{samples,sites,artefacts,inputs}.tsv`.
+  Every sample's metrics with its family, founder status and lineage checks; `HYPERMUTATED` for
+  an `OK` sample with more heteroplasmies than max(20, the median + 10 scaled MADs). Per allele,
+  its homoplasmic and heteroplasmic counts and denominators, among all samples and among
+  founders. Artefacts: the alleles under 5% in 1% of the usable samples or 5 of them, whichever
+  is more (`recurrent_low`), and `numt_like` when their level rises with 1 / (1 + mtCN).
+- **What reruns.** The label is the cache for the sample tables: a sample is called once. A
+  family is redone when its `inputs.tsv` (its pedigree rows, its members with tables and the
+  checksum of `mito_tables`) changes, or when a member is called in the run or its calls are
+  newer than the family's tables. The cohort is redone when any sample or family is, or its
+  snapshot (the samples, the families and the checksum of `mito_tables`) changes. A member with
+  no CRAM has no tables, and is left out of its family's and the cohort's.
 
 ### UPD
 
