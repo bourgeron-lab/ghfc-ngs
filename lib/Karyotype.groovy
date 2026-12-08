@@ -150,6 +150,24 @@ class Karyotype {
     }
 
     /**
+     * Why a sample's chrX and chrY re-call was refused, from its <barcode>.sexrecall.refused.json
+     * (modules/deepvariant_sample/scripts/sex_splice): the reasons joined, '' when the file
+     * gives none or cannot be read, null with no file. The file alone keeps the sample from
+     * being called again; what it says is for the reader.
+     */
+    static String refusal(String path) {
+        def file = new File(path)
+        if (!file.isFile()) return null
+        try {
+            def body = new JsonSlurper().parse(file)
+            def reasons = body instanceof Map ? body.refused : null
+            return reasons instanceof List ? reasons.collect { it.toString() }.join('; ') : ''
+        } catch (Exception ignored) {
+            return ''
+        }
+    }
+
+    /**
      * A family's <FID>.norm.ploidy.tsv: each member's haploid contigs as its joint call saw
      * them, '-' for none, sorted by sample. members: barcode -> 'chrX,chrY', '' or null.
      */

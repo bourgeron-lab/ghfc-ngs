@@ -21,12 +21,19 @@ bcftools on PATH.
 Nothing is written over an input. The script stops, before or after writing, when:
   - the old gVCF is not a DeepVariant one, or a file's sample is not --sample;
   - old and new do not have the same contigs, or define a FORMAT, INFO or FILTER differently;
-  - the new call is not the old one made again: under 99% of the variant records of the
-    re-called contigs are in both, under 99% of the shared ones in the PARs have the same
-    genotype (another CRAM, another sample), or the gVCFs do not cover the same bases;
   - a heterozygous genotype is left on a haploid contig outside the PARs;
   - the new VCF and gVCF disagree on the variant records;
   - the files written do not hold, contig by contig, exactly the records they were built from.
+
+And it refuses the re-call, before writing anything, when the new call is not the old one made
+again, exactly: a variant record of the re-called contigs is in one call and not in the other,
+a shared record has another genotype where both calls are diploid (the PARs of a haploid
+contig, the whole of a contig called again diploid), or the gVCFs do not cover the same bases.
+DeepVariant gives the same records from the same reads, so any difference says the old gVCF
+was not called from this CRAM (a sample aligned again since, another sample), and a splice
+would join two calls of different reads. With --refusal the reasons and the counts are written
+there and the script ends with status 0, for the caller to leave the sample as it is and go
+on; without it a refusal is an error like the others.
 
 Python 3.6, standard library only.
 """
@@ -39,13 +46,23 @@ import subprocess
 import sys
 
 PROVENANCE = "##ghfc_ngs_sex_recall="
-MIN_SITE_CONCORDANCE = 0.99
-MIN_PAR_GT_CONCORDANCE = 0.99
 
 
 def die(msg):
     print("ERROR: " + msg, file=sys.stderr)
     sys.exit(1)
+
+
+def refuse(a, report, reasons):
+    """The new call is not the old one made again: nothing is spliced, and why is written."""
+    msg = "not the old call made again: " + "; ".join(reasons)
+    if not a.refusal:
+        die(msg)
+    with open(a.refusal, "w") as fh:
+        json.dump(dict(report, refused=reasons), fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    print("REFUSED {}: {}".format(a.sample, msg), file=sys.stderr)
+    sys.exit(0)
 
 
 def run(cmd, **kw):
@@ -179,6 +196,8 @@ def main():
     for name in ("sample", "old-gvcf", "old-vcf", "new-gvcf", "new-vcf", "contigs", "par-bed", "out-dir", "before-dir", "report"):
         ap.add_argument("--" + name, required=True)
     ap.add_argument("--haploid", default="", help="the re-called contigs genotyped haploid, comma-separated; empty for none")
+    ap.add_argument("--refusal", default="", help="where to write why a re-call that is not the old call made again is refused; "
+                                                  "with it such a refusal ends with status 0, without it with an error")
     a = ap.parse_args()
 
     recalled = [c for c in a.contigs.split(",") if c]
@@ -225,6 +244,9 @@ def main():
     par_shared = [k for k in shared if in_par(par, k[0], k[1])]
     par_same = sum(1 for k in par_shared if old_calls[k] == new_calls[k])
     par_concordance = par_same / float(len(par_shared)) if par_shared else 1.0
+    # Where both calls are diploid, a genotype has no reason to change
+    diploid_shared = [k for k in shared if k[0] not in haploid or in_par(par, k[0], k[1])]
+    diploid_changed = sum(1 for k in diploid_shared if old_calls[k] != new_calls[k])
     old_cov, _ = scan_gvcf(a.old_gvcf, bed_recalled)
     new_cov, new_gvcf_variants = scan_gvcf(a.new_gvcf, bed_recalled)
     left = {c: new_hets.get((c, "nonPAR"), 0) for c in haploid}
@@ -234,18 +256,24 @@ def main():
         "variant_records": {"old": len(old_calls), "new": len(new_calls), "shared": len(shared)},
         "site_concordance": round(site_concordance, 6),
         "par_genotype_concordance": round(par_concordance, 6), "par_shared_records": len(par_shared),
+        "differences": {"records_only_old": len(old_calls) - len(shared), "records_only_new": len(new_calls) - len(shared),
+                        "diploid_shared_records": len(diploid_shared), "diploid_genotypes_changed": diploid_changed},
         "covered_bases": {c: {"old": old_cov.get(c, 0), "new": new_cov.get(c, 0)} for c in recalled},
         "heterozygous_outside_par": {c: {"old": old_hets.get((c, "nonPAR"), 0), "new": new_hets.get((c, "nonPAR"), 0)} for c in recalled},
         "heterozygous_in_par": {c: {"old": old_hets.get((c, "PAR"), 0), "new": new_hets.get((c, "PAR"), 0)} for c in recalled},
     }
-    if site_concordance < MIN_SITE_CONCORDANCE:
-        die("only {:.1%} of the variant records of {} are in both the old and the new call: not the same call made again".format(
-            site_concordance, ",".join(recalled)))
-    if par_concordance < MIN_PAR_GT_CONCORDANCE:
-        die("only {:.1%} of the shared PAR records have the same genotype in the old and the new call: another sample or CRAM".format(par_concordance))
+    reasons = []
+    if len(shared) != len(union):
+        reasons.append("{} variant records of {} are only in the old call and {} only in the new one, of {}".format(
+            len(old_calls) - len(shared), ",".join(recalled), len(new_calls) - len(shared), len(union)))
+    if diploid_changed:
+        reasons.append("{} of the {} shared records where both calls are diploid have another genotype".format(
+            diploid_changed, len(diploid_shared)))
     for c in recalled:
         if old_cov.get(c, 0) != new_cov.get(c, 0):
-            die("{}: the new gVCF covers {} bases and the old one {}".format(c, new_cov.get(c, 0), old_cov.get(c, 0)))
+            reasons.append("{}: the new gVCF covers {} bases and the old one {}".format(c, new_cov.get(c, 0), old_cov.get(c, 0)))
+    if reasons:
+        refuse(a, report, reasons)
     if any(left.values()):
         die("heterozygous genotypes left outside the PARs on a haploid contig: {}".format(
             ", ".join("{} {}".format(c, n) for c, n in sorted(left.items()) if n)))

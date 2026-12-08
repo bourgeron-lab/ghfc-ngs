@@ -14,7 +14,9 @@
 #                   with a sample's ploidy record taken away, which the summary must report;
 #   3b. sexrecall - with deepvariant_sex_recall, after a called sample's coverage and sample QC
 #                   row are made XY: its chrX and chrY alone are called again, spliced and put in
-#                   place, and nothing else runs. Then, planned only: its family is reported as
+#                   place, and nothing else runs. A second sample, whose new call is not its old
+#                   one made again, is refused: left as it is, recorded, not planned again, and
+#                   the run goes on. Then, planned only: its family is reported as
 #                   built before that, and clean_ploidy_stale_families rehearses its deletion;
 #   4. addfamily  - the same again, after a new family (FAM03, a FASTQ singleton) is added to
 #                   the pedigree;
@@ -336,6 +338,16 @@ fi
 # it; its own files are not published over (a stub's are empty, and stay the same files).
 # Run with the two DeepVariant steps alone, and the sample QC table put back afterwards: freq
 # reads its karyotypes too, and would rebuild FAM01's share here and again when the table returns.
+#
+# BC001 goes with it as a call from before the records (its record put aside), with a gVCF that
+# stands for one called from other reads than its CRAM holds: the splice refuses it, so it is
+# called again as far as the splice and no further, keeps its files, and gets the refusal's
+# record. The gVCF keeps its date: a newer one would have its freq mask made again later.
+bc1="${fixture}/data/samples/1/0/BC001"
+mv "$(smp 1)" "${out}/BC001.ploidy.json.kept"
+cp -p "${bc1}/deepvariant/BC001.g.vcf.gz" "${out}/BC001.g.vcf.gz.kept"
+printf 'STUB_REFUSE\n' > "${bc1}/deepvariant/BC001.g.vcf.gz"
+touch -r "${out}/BC001.g.vcf.gz.kept" "${bc1}/deepvariant/BC001.g.vcf.gz"
 bc3="${fixture}/data/samples/3/0/BC003"
 qc_table="${fixture}/data/families/1/0/FAM01/qc/FAM01.sqc_stub.samples.tsv"
 printf '{"sample": "BC003", "tag": "cov_b250q1", "chrX_ratio": 0.5, "chrY_ratio": 0.5}\n' > "${bc3}/coverage/BC003.cov_b250q1.json"
@@ -353,8 +365,20 @@ for task in 'DEEPVARIANT_SEX_RECALL:MAKE_EXAMPLES_SEX (BC003)' 'DEEPVARIANT_SEX_
         echo "  FAIL  sexrecall: ${task} was not run"; fail=1
     fi
 done
-if grep -E '_SEX \(BC00[1245]\)|DEEPVARIANT_SAMPLE:|GLNEXUS|VEP_ANNOTATION|PYWOMBAT' "${out}/sexrecall.tasks.txt"; then
+if grep -E '_SEX \(BC00[245]\)|DEEPVARIANT_SAMPLE:|GLNEXUS|VEP_ANNOTATION|PYWOMBAT' "${out}/sexrecall.tasks.txt"; then
     echo "  FAIL  sexrecall: another sample was called again, or a whole call, a joint call or an annotation ran"; fail=1
+fi
+# BC001, refused: called as far as the splice, nothing put in place, the others not held back
+if ! grep -qxF 'DEEPVARIANT_SEX_RECALL:DEEPVARIANT_SEX_SPLICE (BC001)' "${out}/sexrecall.tasks.txt" ||
+   grep -E 'DEEPVARIANT_SEX_PROMOTE \(BC001\)|VCF2BEDGRAPH_VAF_SEX \(BC001\)' "${out}/sexrecall.tasks.txt"; then
+    echo "  FAIL  sexrecall: BC001's refused re-call was not spliced, or was put in place"; fail=1
+elif ! grep -q '"refused"' "${bc1}/deepvariant/BC001.sexrecall.refused.json" 2> /dev/null || [[ -e "$(smp 1)" ]] ||
+     ! grep -q STUB_REFUSE "${bc1}/deepvariant/BC001.g.vcf.gz"; then
+    echo "  FAIL  sexrecall: BC001 has no refusal record, or a ploidy record, or another gVCF"; fail=1
+elif ! grep -qF 'chrX and chrY of BC001 are left as they are: the new call is not the old one made again' "${out}/sexrecall.out"; then
+    echo "  FAIL  sexrecall: the run does not say BC001 was refused (see ${out}/sexrecall.out)"; fail=1
+else
+    echo "  ok    sexrecall: BC001, whose new call is not its old one, is left as it is with a record, and the run goes on"
 fi
 if ! grep -q '"chrX"' "${bc3}/deepvariant/BC003.ploidy.json" || ! grep -q '"made_by": "sex_recall"' "${bc3}/deepvariant/BC003.ploidy.json"; then
     echo "  FAIL  sexrecall: BC003's record does not say haploid by a sex re-call"; fail=1
@@ -364,6 +388,21 @@ elif [[ "$(ls -i "${bc3}/deepvariant/BC003.g.vcf.gz" | awk '{ print $1 }')" != "
 else
     echo "  ok    sexrecall: BC003's chrX and chrY called again, its record written, its own files not published over"
 fi
+
+# Planned again with BC001 as the refusal left it: it is not called a second time, and counted
+# as refused. Then BC001 is put back as it was, record and gVCF.
+(cd "${out}/launch" && "${nextflow}" run "${root}/main.nf" -preview -stub-run -params-file "${file}" \
+    -c "${here}/ci.config" > "${out}/sexrefused.out" 2>&1) || true
+if grep -qF 'Calling chrX and chrY again' "${out}/sexrefused.out" ||
+   ! grep -qF 'not for 1 refused by an earlier re-call' "${out}/sexrefused.out" ||
+   ! grep -qE '1 individuals are not called again on chrX and chrY: an earlier run refused them.* BC001' "${out}/sexrefused.out"; then
+    echo "  FAIL  sexrefused: a refused sample is planned again, or not reported (see ${out}/sexrefused.out)"; fail=1
+else
+    echo "  ok    sexrefused: a refused sample is not called again, and is reported"
+fi
+rm -f "${bc1}/deepvariant/BC001.sexrecall.refused.json"
+cp -p "${out}/BC001.g.vcf.gz.kept" "${bc1}/deepvariant/BC001.g.vcf.gz"
+mv "${out}/BC001.ploidy.json.kept" "$(smp 1)"
 
 # Planned again: nothing more to call, and FAM01's joint call is reported as built before
 # BC003's re-call. With the clean flag, FAM01 is what would be deleted (a rehearsal deletes nothing).

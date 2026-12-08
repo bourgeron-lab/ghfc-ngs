@@ -1885,11 +1885,13 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         // sex_recall: the called samples whose chrX and chrY are called again in this run
         // (deepvariant_sex_recall), with their decisions in ploidy.recall; sex_recall_blocked:
         // why -> how many of those diploid where the coverage says haploid cannot be;
+        // sex_recall_refused: those an earlier run refused, their new call not being the old
+        // one made again (<barcode>.sexrecall.refused.json), with the reasons;
         // sex_recall_waiting: how many the limit leaves for a later run.
         deepvariant_sample: [needed: planBucket(), existing: planBucket(),
                              ploidy: [decided: [:], from_run: [:], recall: [:], tag: null], recorded: [:],
                              haploid_report: [checked: 0, upgradable: planBucket(), vetoed: [:], no_coverage: 0, unreadable: planBucket()],
-                             sex_recall: planBucket(), sex_recall_blocked: [:], sex_recall_waiting: 0],
+                             sex_recall: planBucket(), sex_recall_blocked: [:], sex_recall_refused: [:], sex_recall_waiting: 0],
         // Families whose joint call was built before a member's chrX and chrY were called
         // again: fid -> [members, missing, extra, without_gvcf, ploidy], shaped as a
         // pedigree_drift entry so that the same clean handles both. ploidy says what changed.
@@ -2729,7 +2731,9 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         // from, and the report. With deepvariant_sex_recall, those the report finds diploid
         // where their coverage says haploid are called again on chrX and chrY - when they can
         // be: a CRAM, a regular file for a gVCF (an imported one is a link to someone else's
-        // file), and a sample QC row that reads the same karyotype off its own evidence.
+        // file), and a sample QC row that reads the same karyotype off its own evidence. And
+        // not those an earlier run refused, its new call not being the old one made again:
+        // the same reads give the same answer, so they wait for whoever removes the record.
         def joint_calling = 'deepvariant_family' in RunContext.steps
         def reporting = haploid_calling && 'deepvariant_sample' in RunContext.steps
         def sex_recall = reporting && asBoolean(params.deepvariant_sex_recall)
@@ -2762,6 +2766,12 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
                         qc == null ? 'no sample QC row' :
                         qc.karyotype != decision.karyotype ? 'sample QC reads another karyotype' :
                         java.nio.file.Files.isSymbolicLink(gvcf.toPath()) ? 'the gVCF is a link' : null
+                    def refused = blocked ? null :
+                        Karyotype.refusal("${Sharding.getSampleDir(params.data, barcode)}/deepvariant/${barcode}.sexrecall.refused.json".toString())
+                    if (refused != null) {
+                        blocked = 'refused by an earlier re-call'
+                        dv.sex_recall_refused[barcode] = refused
+                    }
                     if (blocked) {
                         dv.sex_recall_blocked[blocked] = (dv.sex_recall_blocked[blocked] ?: 0) + 1
                     } else {
@@ -3706,6 +3716,12 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
         }
         if (analysis_plan.deepvariant_sample.sex_recall) {
             log.info "Individuals whose chrX and chrY are called again: ${analysis_plan.deepvariant_sample.sex_recall.take(50).join(', ')}${analysis_plan.deepvariant_sample.sex_recall.size() > 50 ? ' and others' : ''}"
+        }
+        def refused = analysis_plan.deepvariant_sample.sex_recall_refused
+        if (refused) {
+            log.warn "${refused.size()} individuals are not called again on chrX and chrY: an earlier run refused them, the new call not being the old one made again " +
+                "(a gVCF that was not called from the CRAM the sample has now). The reasons are in {barcode}.sexrecall.refused.json beside each gVCF; " +
+                "remove that file to have one tried again. ${refused.keySet().take(50).join(', ')}${refused.size() > 50 ? ' and others' : ''}"
         }
         if (report.unreadable) {
             log.warn "${report.unreadable.size()} individuals have a ploidy record that cannot be read, and are left as they are: ${report.unreadable.take(50).join(', ')}${report.unreadable.size() > 50 ? ' and others' : ''}"

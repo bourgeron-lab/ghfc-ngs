@@ -6,7 +6,8 @@
 # The old files are a diploid call of a male: heterozygous records on chrX and chrY outside the
 # PAR. The new ones are chrX and chrY called again haploid: the same records, those genotypes
 # made 0/0 or 1/1. The splice must give the old chr1 and chrM and the new chrX and chrY, in the
-# header's order, keep the old chrX and chrY aside, and refuse every input that is not that.
+# header's order, keep the old chrX and chrY aside, and refuse every input that is not that -
+# down to one record or one diploid genotype that is not the old call's.
 #
 #   modules/deepvariant_sample/scripts/sex_splice_test
 
@@ -80,8 +81,12 @@ for suffix, gvcf in (("g.vcf", True), ("vcf", False)):
     # the ways a new call can be wrong
     write("het." + suffix, dict(new, chrX=(1000, {40: "0/1", 300: "0/1", 500: "0/0", 700: "1/1"})), gvcf)
     write("other." + suffix, {"chrX": (1000, {41: "0/1", 301: "1/1", 501: "0/0", 701: "1/1"}), "chrY": new["chrY"]}, gvcf)
-    write("par." + suffix, dict(new, chrX=(1000, {40: "1/1", 300: "1/1", 500: "0/0", 700: "1/1"}),
-                                chrY=(500, {30: "1/1", 250: "1/1"})), gvcf)
+    write("par." + suffix, dict(new, chrX=(1000, {40: "1/1", 300: "1/1", 500: "0/0", 700: "1/1"})), gvcf)
+    # one record of chrX at another place, as a sample aligned again since its call gives
+    write("onesite." + suffix, dict(new, chrX=(1000, {40: "0/1", 300: "1/1", 500: "0/0", 701: "1/1"})), gvcf)
+    # chrX called again diploid (an XXY sample): the old chrX as it is, and one with a genotype changed
+    write("xxy." + suffix, dict(new, chrX=old["chrX"]), gvcf)
+    write("xxy_changed." + suffix, dict(new, chrX=(1000, {40: "0/1", 300: "0/1", 500: "0/0", 700: "1/1"})), gvcf)
     write("sample." + suffix, new, gvcf, sample="S2")
     write("noversion." + suffix, old, gvcf, version="")
     write("clash." + suffix, new, gvcf, head=HEAD.replace("ID=GQ,Number=1,Type=Integer", "ID=GQ,Number=1,Type=Float"))
@@ -171,8 +176,8 @@ for suffix in g.vcf.gz vcf.gz; do
 done
 (( fail )) || echo "  ok    a second splice of its own output gives the same files, with one provenance line"
 
-# chrX called again diploid (an XXY sample): only chrY is haploid, and chrX may keep its heterozygotes
-if splice xxy het.g.vcf.gz het.vcf.gz --haploid chrY; then
+# chrX called again diploid (an XXY sample): only chrY is haploid, and chrX keeps its heterozygotes
+if splice xxy xxy.g.vcf.gz xxy.vcf.gz --haploid chrY; then
     echo "  ok    a contig called again diploid keeps its heterozygotes"
 else
     echo "  FAIL  chrX called again diploid was refused:"; sed 's/^/        /' xxy.log; fail=1
@@ -180,11 +185,13 @@ fi
 
 # --- the refusals --------------------------------------------------------------------------------
 refused het_left "heterozygous genotypes left outside the PARs on a haploid contig: chrX 1" het.g.vcf.gz het.vcf.gz
-refused other_call "of the variant records of chrX,chrY are in both" other.g.vcf.gz other.vcf.gz
-refused par_genotypes "of the shared PAR records have the same genotype" par.g.vcf.gz par.vcf.gz
+refused other_call "4 variant records of chrX,chrY are only in the old call and 4 only in the new one, of 10" other.g.vcf.gz other.vcf.gz
+refused one_record "1 variant records of chrX,chrY are only in the old call and 1 only in the new one, of 7" onesite.g.vcf.gz onesite.vcf.gz
+refused par_genotype "1 of the 2 shared records where both calls are diploid have another genotype" par.g.vcf.gz par.vcf.gz
+refused diploid_contig_genotype "1 of the 5 shared records where both calls are diploid have another genotype" xxy_changed.g.vcf.gz xxy_changed.vcf.gz --haploid chrY
 refused other_sample "its sample is S2, not S1" sample.g.vcf.gz sample.vcf.gz
 refused definitions "define FORMAT GQ differently" clash.g.vcf.gz clash.vcf.gz
-refused coverage "chrY: the new gVCF covers 400 bases and the old one 500" short.g.vcf.gz new.vcf.gz
+refused coverage "not the old call made again: chrY: the new gVCF covers 400 bases and the old one 500" short.g.vcf.gz new.vcf.gz
 refused vcf_gvcf "chrY: the new VCF has 2 records and the new gVCF 3 variant records" extra.g.vcf.gz new.vcf.gz
 if python3 "${script}" --sample S1 --old-gvcf noversion.g.vcf.gz --old-vcf noversion.vcf.gz --new-gvcf new.g.vcf.gz \
         --new-vcf new.vcf.gz --contigs chrX,chrY --haploid chrX,chrY --par-bed par.bed --out-dir out_nv \
@@ -194,6 +201,28 @@ elif ! grep -qF "has no ##DeepVariant_version line" nv.log; then
     echo "  FAIL  not_deepvariant: refused, but not for that"; cat nv.log; fail=1
 else
     echo "  ok    refused: not_deepvariant"
+fi
+
+# With --refusal, a re-call that is not the old call made again is not an error: the reasons and
+# the counts are written, nothing is spliced, and the caller goes on. Any other fault stays one.
+if ! splice recorded onesite.g.vcf.gz onesite.vcf.gz --refusal recorded.refused.json; then
+    echo "  FAIL  recorded refusal: ended with an error"; sed 's/^/        /' recorded.log; fail=1
+elif [[ -e out_recorded/S1.g.vcf.gz || -e out_recorded/S1.vcf.gz || -e recorded.json ]]; then
+    echo "  FAIL  recorded refusal: files were spliced, or a report written"; fail=1
+elif ! python3 -c "
+import json, sys
+r = json.load(open('recorded.refused.json'))
+d = r['differences']
+sys.exit(0 if len(r['refused']) == 1 and 'only in the old call' in r['refused'][0] and r['sample'] == 'S1'
+         and d['records_only_old'] == 1 and d['records_only_new'] == 1 and d['diploid_genotypes_changed'] == 0 else 1)"; then
+    echo "  FAIL  recorded refusal: the record does not say why"; cat recorded.refused.json; fail=1
+else
+    echo "  ok    with --refusal: nothing spliced, the reasons recorded, no error"
+fi
+if splice recorded_fault het.g.vcf.gz het.vcf.gz --refusal fault.refused.json || [[ -e fault.refused.json ]]; then
+    echo "  FAIL  with --refusal, a heterozygote left on a haploid contig is not an error"; fail=1
+else
+    echo "  ok    with --refusal, another fault is still an error"
 fi
 
 exit "${fail}"
