@@ -837,7 +837,7 @@ pointing at a different file, which must exist.
 
 | Key | Type | Default | Effect |
 |---|---|---|---|
-| `wombat_acmg_ruleset` | string | `""` | ACMG/AMP evidence ruleset passed to `wombat filter --acmg-ruleset`. When set, every wombat filter call adds 12 `acmg_*` evidence columns and an `acmg_ruleset` column (`<ruleset>/pywombat-<version>`) to the output TSV. The built-in default ruleset is `acmg-svi-2024.1`. Empty disables ACMG annotation. Recorded in the run record. |
+| `wombat_acmg_ruleset` | string | `""` | ACMG/AMP evidence ruleset passed to `wombat filter --acmg-ruleset`. When set, every wombat filter call adds 12 `acmg_*` evidence columns and an `acmg_ruleset` column (`<ruleset>/pywombat-<version>`) to the output TSV. The built-in default ruleset is `acmg-svi-2024.1`. Empty disables ACMG annotation. Recorded in the run record. Since pywombat 1.9.0 (the default image), `acmg_partners` (the sample's other variants of the gene, with their phase) is looked up in the family Parquet, so a partner need not be in the table: HIGH or MODERATE impact, SpliceAI of 0.2 or more, or ClinVar (likely) pathogenic, carried at DP ≥ 10 and GQ ≥ 19. A de novo variant and an inherited one have an `unknown` phase. |
 | `wombat_config_path` | dir | *no default* | Directory of PyWombat YAML configs. |
 | `wombat_config_list` 📄 | list of filenames | *no default* | One output TSV per entry. Basenames, resolved under `wombat_config_path`. Each **stem becomes part of its output filename**, so renaming a config orphans its previous results. |
 
