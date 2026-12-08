@@ -53,7 +53,8 @@ workflow WOMBAT_COHORT {
             wombat_grouped.map { it[1] },  // files
             wombat_grouped.map { it[2] },  // vep_config_name
             wombat_grouped.map { it[3] },  // wombat_config_name
-            wombat_grouped.map { it[4] }   // output_name
+            wombat_grouped.map { it[4] },  // output_name
+            file("${projectDir}/modules/wombat_cohort/scripts/merge_wombat", checkIfExists: true)
         )
         
         cohort_wombat_output = MERGE_WOMBAT.out.cohort_wombat_tsv

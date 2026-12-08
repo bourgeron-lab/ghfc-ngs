@@ -69,6 +69,20 @@ class FamilyPedigree {
         }
     }
 
+    /**
+     * The inputs snapshot written beside each of a family's Wombat tables: the family's rows
+     * without the phenotype, and the ACMG ruleset when one is set (wombat_acmg_ruleset), since it
+     * adds columns to the table. With no ruleset the text has no such line, and is the snapshot
+     * the tables built before the ruleset was recorded already have: nothing is rebuilt for them.
+     * Setting, changing or removing the ruleset makes another text, so the tables are rebuilt.
+     */
+    static String wombatSnapshot(String fid, List<List<String>> rows, String acmgRuleset = null) {
+        def header = [step: 'wombat', family: fid]
+        def ruleset = acmgRuleset?.trim()
+        if (ruleset) header.acmg_ruleset = ruleset
+        return InputsSnapshot.render(header, withoutPhenotype(rows))
+    }
+
     /** The rows without their phenotype: what pywombat reads, and what the snapshot records. */
     static List<List<String>> withoutPhenotype(List<List<String>> rows) {
         return rows.collect { it.take(5) }

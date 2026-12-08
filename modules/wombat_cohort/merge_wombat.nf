@@ -23,6 +23,8 @@ process MERGE_WOMBAT {
     Wombat configuration name for output file naming
   output_name : val
     Output file name (from impact section in wombat config)
+  merge_wombat : path
+    scripts/merge_wombat, which merges the tables by column name when their headers differ
 
   Returns
   -------
@@ -45,6 +47,7 @@ process MERGE_WOMBAT {
   val vep_config_name
   val wombat_config_name
   val output_name
+  path merge_wombat
 
   output:
   tuple val(cohort_name), val(wombat_config_name), val(output_name), path("${output_tsv}"), emit: cohort_wombat_tsv
@@ -58,7 +61,7 @@ process MERGE_WOMBAT {
   """
   set -euo pipefail
 
-  # sort spills to TMPDIR on large lists; the host value (e.g. /local/scratch/tmp) is not mounted in the container
+  # sort and mktemp use TMPDIR; the host value (e.g. /local/scratch/tmp) is not mounted in the container
   export TMPDIR=\$(pwd)
 
   # List all matching TSV files (sorted for consistency)
@@ -72,14 +75,9 @@ process MERGE_WOMBAT {
     exit 1
   fi
 
-  # Get the first file to extract the header
-  first_file=\$(head -n 1 file_list.txt)
-
-  # Write header from first file
-  head -n 1 "\${first_file}" > ${output_tsv}
-
-  # Concatenate all files, skipping their headers (xargs batches the list under the argument limit)
-  xargs -d '\\n' tail -q -n +2 < file_list.txt >> ${output_tsv}
+  # One header: it, then every table's rows. Different headers (tables built by other pywombat
+  # versions, or with and without wombat_acmg_ruleset): merged by column name (scripts/merge_wombat)
+  bash ${merge_wombat} file_list.txt ${output_tsv}
   """
 
   stub:

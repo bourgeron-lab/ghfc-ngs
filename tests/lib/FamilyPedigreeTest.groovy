@@ -83,6 +83,25 @@ Check.that('the wombat snapshot ignores the phenotype, so a phenotype edit rebui
     def edited = FamilyPedigree.rowsByFamily(['FAM1\tKID\tDAD\tMUM\t1\t1'] + cohort.drop(1)).FAM1
     assert FamilyPedigree.withoutPhenotype(rows) == FamilyPedigree.withoutPhenotype(edited)
 }
+Check.that('the wombat snapshot without a ruleset is the one tables already have, so setting none rebuilds nothing') {
+    def rows = FamilyPedigree.rowsByFamily(cohort).FAM1
+    def before = InputsSnapshot.render([step: 'wombat', family: 'FAM1'], FamilyPedigree.withoutPhenotype(rows))
+    assert FamilyPedigree.wombatSnapshot('FAM1', rows) == before
+    assert FamilyPedigree.wombatSnapshot('FAM1', rows, null) == before
+    assert FamilyPedigree.wombatSnapshot('FAM1', rows, '') == before
+    assert FamilyPedigree.wombatSnapshot('FAM1', rows, '  ') == before
+    assert before == '#inputs\tv1\n#step\twombat\n#family\tFAM1\nFAM1\tDAD\t0\t0\t1\nFAM1\tKID\tDAD\tMUM\t1\nFAM1\tMUM\t0\t0\t2\n'
+}
+Check.that('setting, changing or removing the ACMG ruleset makes another wombat snapshot, so the tables are rebuilt') {
+    def rows = FamilyPedigree.rowsByFamily(cohort).FAM1
+    def none = FamilyPedigree.wombatSnapshot('FAM1', rows)
+    def set = FamilyPedigree.wombatSnapshot('FAM1', rows, 'acmg-svi-2024.1')
+    assert set != none
+    assert set.readLines()[0..3] == ['#inputs\tv1', '#step\twombat', '#family\tFAM1', '#acmg_ruleset\tacmg-svi-2024.1']
+    assert set.readLines().drop(4) == none.readLines().drop(3)
+    assert FamilyPedigree.wombatSnapshot('FAM1', rows, 'acmg-svi-2025.1') != set
+    assert FamilyPedigree.wombatSnapshot('FAM1', rows, ' acmg-svi-2024.1 ') == set
+}
 
 // roh and mei only read who the parents are. A parent edit their snapshot misses leaves a kinship,
 // an expected inbreeding or a transmission read against the wrong parents; a sex or phenotype

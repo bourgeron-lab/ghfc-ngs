@@ -1951,7 +1951,7 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         wisecondorx: [needed: planBucket(), existing: planBucket(), need_npz: planBucket(), need_predict: planBucket(), need_family_merge: [:], need_family_annotate: [:], need_cohort_merge: false],
         // inputs: family -> [pedigree: the pedigree pywombat is given, snapshot: the inputs snapshot
         // written beside each table] (lib/FamilyPedigree.groovy). edited: families whose tables
-        // all exist but were built from other pedigree rows, so are built again.
+        // all exist but were built from other pedigree rows or another ACMG ruleset, so are built again.
         wombat: [needed: planBucket(), existing: planBucket(), need_bcf2parquet: [:], inputs: [:], edited: planBucket()],
         extractor: [tsv_count: 0, families: [] as Set, samples: [] as Set],
         ancestry: [needed: planBucket(), existing: planBucket(), need_extract: planBucket(), need_family_merge: [:], need_family_score: [:], need_cohort_merge: false],
@@ -3297,8 +3297,9 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
     }
 
     // Check existing Wombat files. A table is done when it exists and was built from the family's
-    // rows in this cohort's pedigree, as its inputs snapshot (wombat/inputs/<table>.inputs.tsv)
-    // records: an edit of a parent or a sex that keeps every member rebuilds it. A table from
+    // rows in this cohort's pedigree and with this run's ACMG ruleset, as its inputs snapshot
+    // (wombat/inputs/<table>.inputs.tsv) records: an edit of a parent or a sex that keeps every
+    // member rebuilds it, and so does setting, changing or removing wombat_acmg_ruleset. A table from
     // before the snapshots has none; it is taken as built from the family's pedigree file, which
     // is what wombat read then, so it is done when that file holds the cohort's rows.
     families.each { fid ->
@@ -3308,7 +3309,7 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         def bcf2parquet_exists = new File(bcf2parquet_output_path).exists()
 
         def rows = cohort_family_rows[fid] ?: []
-        def snapshot = InputsSnapshot.render([step: 'wombat', family: fid.toString()], FamilyPedigree.withoutPhenotype(rows))
+        def snapshot = FamilyPedigree.wombatSnapshot(fid.toString(), rows, params.wombat_acmg_ruleset?.toString())
         plan.wombat.inputs[fid] = [pedigree: FamilyPedigree.wombatPedigree(rows), snapshot: snapshot]
         def on_disk = plan.family_pedigree.on_disk[fid]
         def legacy_same = on_disk != null && FamilyPedigree.withoutPhenotype(on_disk) == FamilyPedigree.withoutPhenotype(rows)
@@ -3790,7 +3791,7 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
     DEEPVARIANT_SAMPLE: ${analysis_plan.deepvariant_sample.existing.size()} individuals done and ${analysis_plan.deepvariant_sample.needed.size()} to do${ploidySummary(analysis_plan)}
     DEEPVARIANT_FAMILY: ${analysis_plan.deepvariant_family.existing.size()} families done and ${analysis_plan.deepvariant_family.needed.size()} to do
     ANNOTATION: ${analysis_plan.annotation.existing.size()} families done and ${analysis_plan.annotation.needed.size()} to do
-    WOMBAT: ${analysis_plan.wombat.existing.size()} families done and ${analysis_plan.wombat.needed.size()} to do (${analysis_plan.wombat.edited.size()} for an edited pedigree)
+    WOMBAT: ${analysis_plan.wombat.existing.size()} families done and ${analysis_plan.wombat.needed.size()} to do (${analysis_plan.wombat.edited.size()} for an edited pedigree or ACMG ruleset)
     WOMBAT_COHORT: ${'wombat_cohort' in RunContext.steps ? "cohort wombat merges due: ${analysis_plan.wombat_cohort.need_merges.count { _k, v -> v == true }}" : 'Skipped (step not requested)'}
     == Common Variants ==
     SNVS_COHORT: ${'snvs_cohort' in RunContext.steps ? "common variants cohort bcf merge: ${analysis_plan.snvs_cohort.need_bcf_merge ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
@@ -3944,7 +3945,7 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
         log.info "Families whose sample QC is redone for an edited pedigree, new evidence or new settings: ${analysis_plan.sampleqc.edited.take(50).join(', ')}${analysis_plan.sampleqc.edited.size() > 50 ? ' and others' : ''}"
     }
     if (analysis_plan.wombat.edited) {
-        log.info "Families whose wombat tables are redone for an edited pedigree: ${analysis_plan.wombat.edited.take(50).join(', ')}${analysis_plan.wombat.edited.size() > 50 ? ' and others' : ''}"
+        log.info "Families whose wombat tables are redone for an edited pedigree or another ACMG ruleset: ${analysis_plan.wombat.edited.take(50).join(', ')}${analysis_plan.wombat.edited.size() > 50 ? ' and others' : ''}"
     }
     if (analysis_plan.family_pedigree.outdated) {
         // The family's own pedigree file holds other rows than the cohort pedigree. Rewritten by
