@@ -1,0 +1,897 @@
+#!/usr/bin/env python3
+
+"""Mitochondrial DNA: variants and heteroplasmy, haplogroup, copy number, maternal lineage.
+
+Subcommands for the processes of the mito step. Python 3.8 or newer, standard library only.
+Positions are rCRS (chrM of GRCh38, 16,569 bp). The design and its sources are in the vault note
+"ghfc-ngs - mito - Design" and the synthesis "Mitochondrial DNA from short-read genomes".
+
+refs
+    From chrM and the two NUMT sinks cut out of the reference, writes normal.fa (chrM, then the
+    sinks) and shifted.fa (chrM rotated by SHIFT bp, then the sinks). The control region spans
+    the end and the start of chrM, where reads align badly; on the shifted chrM it lies in the
+    middle (gnomAD's recipe, Laricchia 2022). The sinks (MitoHPC, Battle 2022) are nuclear copies
+    of mtDNA that take back the reads which fit them better.
+
+lift
+    A VCF called on shifted.fa, its positions put back on chrM.
+
+counts
+    The allele counts at every chrM position, from samtools mpileup of the realigned reads: the
+    normal alignment outside the control region, the shifted one inside it. Writes pos, ref,
+    depth, A, C, G, T, del, ins (del and ins: the deletions and insertions that start after the
+    base, as a VCF anchors them). The family stage reads them for members a call is missing from.
+
+sample
+    One sample: the Mutect2 calls (split to one allele per row), the counts, the coverage of its
+    CRAM, HaploGrep 3 and haplocheck. Writes <prefix>.tsv (one row of metrics and status) and
+    <prefix>.calls.tsv (one row per allele at 1% or more).
+    - mtCN = 2 x chrM mean depth / nuclear mean depth (chr20:30-40 Mb), both from the CRAM at
+      MAPQ >= 20, duplicates out (Ding 2015).
+    - NUMT floor = max(MIN_LEVEL, NUMT_K / (1 + mtCN)): a heterozygous NUMT read mapped to chrM
+      shows at about 1/(1 + mtCN) (Laricchia 2022); 3x removed 94% of NUMT false positives in
+      Watson 2026.
+    - Tier of each allele: HOM at HOM_LEVEL or more; HET at max(HET_LEVEL, floor) or more; LOW
+      from max(MIN_LEVEL, floor) to HET_LEVEL; below_floor under the floor, or with too few
+      reads (low_support: under MIN_ALT_READS alt reads, or a heteroplasmy at under
+      MIN_SITE_DEPTH reads; Mutect2 gives one read a level of 0.15). LOW is written and used by
+      nothing until the trio calibration.
+    - Flags: artefact_site (gnomAD's artifact_prone_site positions, plus 3106 next to the 3107N
+      of rCRS, Liu 2022), homopolymer (a non-homoplasmic SNV in 296-318, 512-526, 16178-16193:
+      Battle 2022, Wang 2022), length_heteroplasmy (an indel in a poly-C tract, real and inherited:
+      Gupta 2023), low_support. Mutect2's own filters are kept in gatk_filter.
+    - Status, first that applies: CONTAMINATED (haplocheck YES above MAX_CONTAMINATION: two
+      mtDNA haplotypes mixed), CELL_LINE (EBV_CELL_LINE EBV genomes per cell, as genomeqc),
+      LOW_DEPTH (median realigned chrM depth under MIN_DEPTH), LOW_MTCN (under MIN_MTCN: NUMT
+      reads reach 0.15), HIGH_MTCN (over MAX_MTCN: cell lines and tissues, Laricchia 2022), else
+      OK. status_flags lists every one. Only OK samples (and HYPERMUTATED, set by the cohort)
+      have usable heteroplasmies; every sample but a CONTAMINATED one has usable homoplasmies.
+
+family
+    One family, from its members' sample tables, calls and counts, and its pedigree rows (the
+    inputs snapshot). Writes <prefix>.lineage.tsv (one row per sequenced member) and
+    <prefix>.transmission.tsv (one row per allele and member).
+    - Lineage: a child and its mother, and children of one mother, share their homoplasmies.
+      Compared on homoplasmic SNVs without a flag, at positions both cover at MIN_SITE_DEPTH:
+      PASS, ONE_DIFFERENCE (one position: a germline shift is possible), MISMATCH (two or more:
+      a swap, another mother, a contamination), NO_MOTHER, NOT_TESTED (a member CONTAMINATED or
+      LOW_DEPTH).
+    - Transmission: every allele of tier HOM, HET or LOW in any member, for every member: its
+      call, or else its level from the counts (tier not_called, or not_callable under
+      NOT_CALLABLE_DEPTH reads). A child's row gives the mother's level, the shift and a class:
+      inherited (mother at MIN_LEVEL or more), de_novo (child at HET_LEVEL or more, mother under
+      MIN_LEVEL at MIN_SITE_DEPTH reads), uncertain (a lower child level, or a mother with too
+      few reads), lost (the mother carries it at HET_LEVEL or more, the child under MIN_LEVEL),
+      no_mother. A de_novo or lost that rests on a call Mutect2 filtered or flagged (artefact_site,
+      homopolymer, length_heteroplasmy, low_support) is uncertain, flagged doubtful_call; one
+      whose child or mother is not OK (a cell line drifts in culture) is uncertain, flagged
+      sample_not_ok or mother_not_ok. father_level is a control: a child-only heteroplasmy
+      (de_novo or uncertain) the father carries is flagged father_carrier, as paternal leakage
+      or a shared artefact would be. Indels not called in a member are read from all deletions or insertions
+      that start after the anchor base, of any length.
+
+cohort
+    Every sample table, calls table and family lineage table. Writes <prefix>.samples.tsv (one
+    row per sample, with its family, founder status and lineage checks), <prefix>.sites.tsv (one
+    row per allele: homoplasmic and heteroplasmic counts, also among founders, the highest
+    heteroplasmy, flags) and <prefix>.artefacts.tsv (the alleles the cohort itself shows to be
+    artefacts).
+    - HYPERMUTATED: an OK sample with more than max(HYPER_MIN, median + HYPER_MADS scaled MADs)
+      heteroplasmies of the OK samples (Stenton 2025: >900 from a de novo POLG variant).
+    - recurrent_low: an allele under HET_LEVEL in RECURRENT_SHARE of the usable samples or
+      RECURRENT_MIN of them, whichever is more (gnomAD's common_low_heteroplasmy); numt_like when,
+      across those carriers, its level rises with 1 / (1 + mtCN) (Spearman rho >= NUMT_RHO), as
+      a NUMT's reads do.
+"""
+
+import argparse
+import csv
+import gzip
+import os
+import re
+import statistics
+import sys
+
+CHRM_LENGTH = 16569
+SHIFT = 8000
+# Called on the normal chrM outside the control region, on the shifted one inside it (gnomAD)
+NORMAL_INTERVAL = (576, 16024)
+SHIFTED_INTERVAL = (8025, 9144)
+NUMT_SINKS = [("numt_chr1", "chr1:629084-634422"), ("numt_chr17", "chr17:22521366-22521502")]
+
+MIN_LEVEL = 0.01
+HET_LEVEL = 0.05
+HOM_LEVEL = 0.95
+NUMT_K = 3.0
+MIN_MTCN = 50
+MAX_MTCN = 500
+EBV_CELL_LINE = 1.0
+MAX_CONTAMINATION = 0.02
+MIN_DEPTH = 100
+MIN_SITE_DEPTH = 100
+NOT_CALLABLE_DEPTH = 20
+MIN_ALT_READS = 10
+# Sample statuses whose heteroplasmies a transmission class can rest on (HYPERMUTATED is set later)
+USABLE_STATUSES = {"OK", "HYPERMUTATED"}
+# Call flags that make a child-only heteroplasmy uncertain rather than de novo
+DOUBTFUL_FLAGS = {"artefact_site", "homopolymer", "length_heteroplasmy", "low_support"}
+HYPER_MIN = 20
+HYPER_MADS = 10
+RECURRENT_SHARE = 0.01
+RECURRENT_MIN = 5
+NUMT_RHO = 0.3
+
+ARTEFACT_SITES = {301, 302, 310, 316, 3106, 3107, 16182}
+HOMOPOLYMER_RANGES = [(296, 318), (512, 526), (16178, 16193)]
+LENGTH_HETEROPLASMY_RANGES = [(300, 317), (565, 574), (954, 961), (16180, 16194)]
+
+# Ensembl (GRCh38 MT = rCRS): start, end, name, class
+GENES = [
+    (577, 647, "MT-TF", "tRNA"), (648, 1601, "MT-RNR1", "rRNA"), (1602, 1670, "MT-TV", "tRNA"),
+    (1671, 3229, "MT-RNR2", "rRNA"), (3230, 3304, "MT-TL1", "tRNA"), (3307, 4262, "MT-ND1", "protein"),
+    (4263, 4331, "MT-TI", "tRNA"), (4329, 4400, "MT-TQ", "tRNA"), (4402, 4469, "MT-TM", "tRNA"),
+    (4470, 5511, "MT-ND2", "protein"), (5512, 5579, "MT-TW", "tRNA"), (5587, 5655, "MT-TA", "tRNA"),
+    (5657, 5729, "MT-TN", "tRNA"), (5761, 5826, "MT-TC", "tRNA"), (5826, 5891, "MT-TY", "tRNA"),
+    (5904, 7445, "MT-CO1", "protein"), (7446, 7514, "MT-TS1", "tRNA"), (7518, 7585, "MT-TD", "tRNA"),
+    (7586, 8269, "MT-CO2", "protein"), (8295, 8364, "MT-TK", "tRNA"), (8366, 8572, "MT-ATP8", "protein"),
+    (8527, 9207, "MT-ATP6", "protein"), (9207, 9990, "MT-CO3", "protein"), (9991, 10058, "MT-TG", "tRNA"),
+    (10059, 10404, "MT-ND3", "protein"), (10405, 10469, "MT-TR", "tRNA"), (10470, 10766, "MT-ND4L", "protein"),
+    (10760, 12137, "MT-ND4", "protein"), (12138, 12206, "MT-TH", "tRNA"), (12207, 12265, "MT-TS2", "tRNA"),
+    (12266, 12336, "MT-TL2", "tRNA"), (12337, 14148, "MT-ND5", "protein"), (14149, 14673, "MT-ND6", "protein"),
+    (14674, 14742, "MT-TE", "tRNA"), (14747, 15887, "MT-CYB", "protein"), (15888, 15953, "MT-TT", "tRNA"),
+    (15956, 16023, "MT-TP", "tRNA"),
+]
+
+SAMPLE_COLUMNS = [
+    "sample", "chrm_mean_depth", "chrm_median_depth", "nuclear_mean_depth", "mtcn", "ebv_copies_per_cell",
+    "numt_floor", "haplogroup", "haplogroup_quality", "haplocheck_status", "contamination_level",
+    "n_hom", "n_het", "n_low", "n_below_floor", "n_gatk_filtered", "status", "status_flags",
+]
+CALL_COLUMNS = [
+    "pos", "ref", "alt", "variant_type", "region", "gene", "locus_class", "level", "alt_reads", "depth",
+    "tier", "gatk_filter", "flags",
+]
+COUNT_COLUMNS = ["pos", "ref", "depth", "A", "C", "G", "T", "del", "ins"]
+LINEAGE_COLUMNS = [
+    "family_id", "sample", "father", "mother", "status", "haplogroup", "haplogroup_quality",
+    "mother_haplogroup", "maternal_check", "maternal_compared", "maternal_mismatches",
+    "siblings_compared", "sibling_mismatch",
+]
+TRANSMISSION_COLUMNS = [
+    "family_id", "pos", "ref", "alt", "variant_type", "region", "gene", "locus_class", "sample", "father",
+    "mother", "sample_status", "numt_floor", "called", "tier", "level", "alt_reads", "depth", "gatk_filter",
+    "flags", "mother_level", "mother_alt_reads", "mother_depth", "shift", "transmission", "father_level",
+    "transmission_flags",
+]
+SITE_COLUMNS = [
+    "pos", "ref", "alt", "variant_type", "region", "gene", "locus_class", "n_samples", "hom_ac", "hom_an",
+    "het_ac", "low_ac", "het_an", "max_het_level", "founders_hom_ac", "founders_hom_an", "founders_het_ac",
+    "founders_het_an", "flags",
+]
+ARTEFACT_COLUMNS = ["pos", "ref", "alt", "low_carriers", "usable_samples", "share", "numt_rho", "reason"]
+
+USABLE_HET = ("OK", "HYPERMUTATED")
+
+
+# ---------------------------------------------------------------------------------------------
+# Helpers
+
+
+def fmt(value, digits=4):
+    if value is None:
+        return "."
+    if isinstance(value, float):
+        return f"{value:.{digits}f}".rstrip("0").rstrip(".") if value == value else "."
+    return str(value)
+
+
+def as_float(value):
+    try:
+        x = float(value)
+    except (TypeError, ValueError):
+        return None
+    return x if x == x else None
+
+
+def as_int(value):
+    x = as_float(value)
+    return int(x) if x is not None else None
+
+
+def open_text(path, mode="rt"):
+    return gzip.open(path, mode) if str(path).endswith(".gz") else open(path, mode.replace("t", ""), newline="")
+
+
+def read_tsv(path):
+    with open_text(path) as handle:
+        return list(csv.DictReader((line for line in handle if not line.startswith("##")), delimiter="\t"))
+
+
+def write_tsv(path, columns, rows):
+    with open_text(path, "wt") as handle:
+        handle.write("\t".join(columns) + "\n")
+        for row in rows:
+            handle.write("\t".join(fmt(row.get(col)) for col in columns) + "\n")
+
+
+def in_ranges(pos, ranges):
+    return any(lo <= pos <= hi for lo, hi in ranges)
+
+
+def locus(pos):
+    """(region, gene, locus_class) of an rCRS position."""
+    hits = [(name, kind) for start, end, name, kind in GENES if start <= pos <= end]
+    if hits:
+        return "coding", ",".join(name for name, _ in hits), ",".join(sorted({kind for _, kind in hits}))
+    if pos >= 16024 or pos <= 576:
+        return "control", ".", "control"
+    return "coding", ".", "noncoding"
+
+
+def variant_type(ref, alt):
+    if len(ref) == len(alt):
+        return "snv" if len(ref) == 1 else "mnv"
+    return "ins" if len(alt) > len(ref) else "del"
+
+
+def unshift(pos):
+    """A position on the chrM shifted by SHIFT bp, back on chrM."""
+    return (pos - 1 + SHIFT) % CHRM_LENGTH + 1
+
+
+def numt_floor(mtcn):
+    if mtcn is None or mtcn <= 0:
+        return MIN_LEVEL
+    return max(MIN_LEVEL, NUMT_K / (1.0 + mtcn))
+
+
+def low_support(level, alt_reads, depth):
+    """A call too few reads stand behind: under MIN_ALT_READS alt reads, or a heteroplasmy at
+    under MIN_SITE_DEPTH reads (Mutect2 gives a level, from its local reads, even to one read)."""
+    if alt_reads is not None and alt_reads < MIN_ALT_READS:
+        return True
+    return level is not None and level < HOM_LEVEL and depth is not None and depth < MIN_SITE_DEPTH
+
+
+def tier_of(level, floor, alt_reads=None, depth=None):
+    if level is None:
+        return "not_called"
+    if low_support(level, alt_reads, depth):
+        return "below_floor"
+    if level >= HOM_LEVEL:
+        return "HOM"
+    if level >= max(HET_LEVEL, floor):
+        return "HET"
+    if level >= max(MIN_LEVEL, floor):
+        return "LOW"
+    return "below_floor"
+
+
+def call_flags(pos, ref, alt, tier, support_low=False):
+    vtype = variant_type(ref, alt)
+    flags = ["low_support"] if support_low else []
+    if pos in ARTEFACT_SITES:
+        flags.append("artefact_site")
+    if vtype == "snv" and tier != "HOM" and in_ranges(pos, HOMOPOLYMER_RANGES):
+        flags.append("homopolymer")
+    if vtype in ("ins", "del") and in_ranges(pos, LENGTH_HETEROPLASMY_RANGES):
+        flags.append("length_heteroplasmy")
+    return flags
+
+
+def median(values):
+    return statistics.median(values) if values else None
+
+
+def spearman(xs, ys):
+    def ranks(values):
+        order = sorted(range(len(values)), key=lambda i: values[i])
+        out = [0.0] * len(values)
+        i = 0
+        while i < len(order):
+            j = i
+            while j + 1 < len(order) and values[order[j + 1]] == values[order[i]]:
+                j += 1
+            for k in range(i, j + 1):
+                out[order[k]] = (i + j) / 2.0 + 1
+            i = j + 1
+        return out
+    if len(xs) < 3:
+        return None
+    rx, ry = ranks(xs), ranks(ys)
+    mx, my = sum(rx) / len(rx), sum(ry) / len(ry)
+    sxy = sum((a - mx) * (b - my) for a, b in zip(rx, ry))
+    sxx = sum((a - mx) ** 2 for a in rx)
+    syy = sum((b - my) ** 2 for b in ry)
+    if sxx == 0 or syy == 0:
+        return None
+    return sxy / (sxx * syy) ** 0.5
+
+
+def read_fasta(path):
+    name, seq = None, []
+    with open(path) as handle:
+        for line in handle:
+            line = line.strip()
+            if line.startswith(">"):
+                if name is not None:
+                    yield name, "".join(seq)
+                name, seq = line[1:].split()[0], []
+            elif line:
+                seq.append(line)
+    if name is not None:
+        yield name, "".join(seq)
+
+
+def write_fasta(handle, name, seq):
+    handle.write(f">{name}\n")
+    for i in range(0, len(seq), 60):
+        handle.write(seq[i:i + 60] + "\n")
+
+
+# ---------------------------------------------------------------------------------------------
+# refs, lift, counts
+
+
+def cmd_refs(args):
+    chrm = dict(read_fasta(args.chrm))
+    if "chrM" not in chrm or len(chrm["chrM"]) != CHRM_LENGTH:
+        sys.exit(f"mito_tables refs: {args.chrm} has no chrM of {CHRM_LENGTH} bp")
+    sinks = list(read_fasta(args.sinks))
+    if len(sinks) != len(NUMT_SINKS):
+        sys.exit(f"mito_tables refs: {args.sinks} holds {len(sinks)} sequences, not {len(NUMT_SINKS)}")
+    seq = chrm["chrM"]
+    os.makedirs(args.out_dir, exist_ok=True)
+    for name, chrom in (("normal.fa", seq), ("shifted.fa", seq[SHIFT:] + seq[:SHIFT])):
+        with open(os.path.join(args.out_dir, name), "w") as out:
+            write_fasta(out, "chrM", chrom)
+            for (sink_name, _), (_, sink_seq) in zip(NUMT_SINKS, sinks):
+                write_fasta(out, sink_name, sink_seq)
+
+
+def cmd_lift(args):
+    with open_text(args.vcf) as handle, open(args.out, "w") as out:
+        for line in handle:
+            if line.startswith("#"):
+                out.write(line)
+                continue
+            cols = line.rstrip("\n").split("\t")
+            if cols[0] != "chrM":
+                continue
+            cols[1] = str(unshift(int(cols[1])))
+            out.write("\t".join(cols) + "\n")
+
+
+INDEL_RE = re.compile(r"([+-])(\d+)")
+START_RE = re.compile(r"\^.")
+
+
+def pileup_counts(bases, refbase):
+    """A, C, G, T, deleted-base and indel counts of one mpileup bases string."""
+    bases = START_RE.sub("", bases).replace("$", "")
+    dels = ins = 0
+    pieces = []
+    pos = 0
+    while True:
+        m = INDEL_RE.search(bases, pos)
+        if not m:
+            pieces.append(bases[pos:])
+            break
+        pieces.append(bases[pos:m.start()])
+        if m.group(1) == "+":
+            ins += 1
+        else:
+            dels += 1
+        pos = m.end() + int(m.group(2))
+    s = "".join(pieces)
+    counts = {b: s.count(b) + s.count(b.lower()) for b in "ACGT"}
+    ref = s.count(".") + s.count(",")
+    if refbase.upper() in counts:
+        counts[refbase.upper()] += ref
+    star = s.count("*") + s.count("#")
+    depth = sum(counts.values()) + star
+    return depth, counts, dels, ins
+
+
+def read_pileup(path, shifted):
+    out = {}
+    with open_text(path) as handle:
+        for line in handle:
+            cols = line.rstrip("\n").split("\t")
+            if len(cols) < 4:
+                continue
+            pos = int(cols[1])
+            bases = cols[4] if len(cols) > 4 and cols[3] != "0" else ""
+            depth, counts, dels, ins = pileup_counts(bases, cols[2])
+            if shifted:
+                pos = unshift(pos)
+            out[pos] = (cols[2].upper(), depth, counts, dels, ins)
+    return out
+
+
+def cmd_counts(args):
+    normal = read_pileup(args.normal, False)
+    shifted = read_pileup(args.shifted, True)
+    rows = []
+    for pos in range(1, CHRM_LENGTH + 1):
+        inside = NORMAL_INTERVAL[0] <= pos <= NORMAL_INTERVAL[1]
+        rec = (normal if inside else shifted).get(pos) or normal.get(pos) or shifted.get(pos)
+        if rec is None:
+            rows.append({"pos": pos, "ref": "N", "depth": 0, "A": 0, "C": 0, "G": 0, "T": 0, "del": 0, "ins": 0})
+            continue
+        ref, depth, counts, dels, ins = rec
+        rows.append({"pos": pos, "ref": ref, "depth": depth, **counts, "del": dels, "ins": ins})
+    write_tsv(args.out, COUNT_COLUMNS, rows)
+
+
+# ---------------------------------------------------------------------------------------------
+# sample
+
+
+def read_coverage(path):
+    """label -> (mean depth, reads) from the 'label meandepth numreads' lines MITO_SAMPLE writes."""
+    out = {}
+    with open(path) as handle:
+        for line in handle:
+            cols = line.split()
+            if len(cols) >= 3:
+                out[cols[0]] = (as_float(cols[1]), as_int(cols[2]))
+    return out
+
+
+def read_quoted_table(path):
+    if not path or not os.path.exists(path) or os.path.getsize(path) == 0:
+        return []
+    with open(path) as handle:
+        lines = [line for line in handle if line.strip()]
+    reader = csv.reader(lines, delimiter="\t", quotechar='"')
+    rows = list(reader)
+    if not rows:
+        return []
+    header = [h.strip() for h in rows[0]]
+    return [dict(zip(header, (c.strip() for c in row))) for row in rows[1:]]
+
+
+def read_haplogroup(path):
+    rows = read_quoted_table(path)
+    if not rows:
+        return None, None
+    row = rows[0]
+    return row.get("Haplogroup") or None, as_float(row.get("Quality"))
+
+
+def read_haplocheck(path):
+    rows = read_quoted_table(path)
+    if not rows:
+        return None, None
+    row = rows[0]
+    status = row.get("Contamination Status") or row.get("ContaminationStatus")
+    level = as_float(row.get("Contamination Level") or row.get("ContaminationLevel"))
+    return status, level
+
+
+def read_calls_vcf(path):
+    """The single-sample, one-allele-per-row VCF: [pos, ref, alt, level, alt_reads, depth, filter]."""
+    calls = []
+    with open_text(path) as handle:
+        for line in handle:
+            if line.startswith("#"):
+                continue
+            cols = line.rstrip("\n").split("\t")
+            if cols[0] != "chrM" or len(cols) < 10:
+                continue
+            alt = cols[4]
+            if alt in (".", "*") or alt.startswith("<"):
+                continue
+            fmt_keys = cols[8].split(":")
+            values = dict(zip(fmt_keys, cols[9].split(":")))
+            ad = [as_int(x) for x in values.get("AD", ".").split(",")]
+            alt_reads = ad[1] if len(ad) > 1 else None
+            depth = as_int(values.get("DP"))
+            if depth is None and ad and all(x is not None for x in ad):
+                depth = sum(ad)
+            level = as_float(values.get("AF", ".").split(",")[0])
+            if level is None and alt_reads is not None and depth:
+                level = alt_reads / depth
+            calls.append([int(cols[1]), cols[3], alt, level, alt_reads, depth, cols[6]])
+    return calls
+
+
+def cmd_sample(args):
+    coverage = read_coverage(args.coverage)
+    chrm_mean = (coverage.get("chrM") or (None, None))[0]
+    nuclear = (coverage.get("nuclear") or (None, None))[0]
+    ebv = coverage.get("chrEBV")
+    mtcn = 2.0 * chrm_mean / nuclear if chrm_mean is not None and nuclear else None
+    ebv_copies = 2.0 * ebv[0] / nuclear if ebv and ebv[0] is not None and nuclear else None
+    floor = numt_floor(mtcn)
+
+    counts = read_tsv(args.counts)
+    chrm_median = median([as_int(r["depth"]) or 0 for r in counts])
+
+    haplogroup, quality = read_haplogroup(args.haplogrep)
+    hc_status, hc_level = read_haplocheck(args.haplocheck)
+
+    rows = []
+    for pos, ref, alt, level, alt_reads, depth, gatk_filter in read_calls_vcf(args.vcf):
+        if level is None or level < MIN_LEVEL:
+            continue
+        tier = tier_of(level, floor, alt_reads, depth)
+        support_low = low_support(level, alt_reads, depth)
+        region, gene, kind = locus(pos)
+        rows.append({
+            "pos": pos, "ref": ref, "alt": alt, "variant_type": variant_type(ref, alt), "region": region,
+            "gene": gene, "locus_class": kind, "level": level, "alt_reads": alt_reads, "depth": depth,
+            "tier": tier, "gatk_filter": gatk_filter,
+            "flags": ",".join(call_flags(pos, ref, alt, tier, support_low)) or ".",
+        })
+    rows.sort(key=lambda r: (r["pos"], r["ref"], r["alt"]))
+
+    def clean(r):
+        return r["gatk_filter"] == "PASS" and r["flags"] == "."
+    n = {t: sum(1 for r in rows if r["tier"] == t and clean(r)) for t in ("HOM", "HET", "LOW", "below_floor")}
+
+    flags = []
+    if hc_status and hc_status.upper() == "YES" and (hc_level or 0) > MAX_CONTAMINATION:
+        flags.append("CONTAMINATED")
+    if ebv_copies is not None and ebv_copies >= EBV_CELL_LINE:
+        flags.append("CELL_LINE")
+    if chrm_median is None or chrm_median < MIN_DEPTH:
+        flags.append("LOW_DEPTH")
+    if mtcn is not None and mtcn < MIN_MTCN:
+        flags.append("LOW_MTCN")
+    if mtcn is not None and mtcn > MAX_MTCN:
+        flags.append("HIGH_MTCN")
+    if mtcn is None:
+        flags.append("NO_MTCN")
+
+    metrics = {
+        "sample": args.sample, "chrm_mean_depth": chrm_mean, "chrm_median_depth": chrm_median,
+        "nuclear_mean_depth": nuclear, "mtcn": mtcn, "ebv_copies_per_cell": ebv_copies, "numt_floor": floor,
+        "haplogroup": haplogroup, "haplogroup_quality": quality, "haplocheck_status": hc_status,
+        "contamination_level": hc_level, "n_hom": n["HOM"], "n_het": n["HET"], "n_low": n["LOW"],
+        "n_below_floor": n["below_floor"], "n_gatk_filtered": sum(1 for r in rows if r["gatk_filter"] != "PASS"),
+        "status": flags[0] if flags else "OK", "status_flags": ",".join(flags) or ".",
+    }
+    write_tsv(f"{args.out_prefix}.tsv", SAMPLE_COLUMNS, [metrics])
+    write_tsv(f"{args.out_prefix}.calls.tsv", CALL_COLUMNS, rows)
+
+
+# ---------------------------------------------------------------------------------------------
+# family
+
+
+def pedigree_rows(path):
+    """[fid, sample, father, mother, sex] rows of an inputs snapshot or a pedigree file."""
+    rows = []
+    with open(path) as handle:
+        for line in handle:
+            if line.startswith("#") or not line.strip():
+                continue
+            cols = [c.strip() for c in line.rstrip("\n").split("\t")]
+            if cols[0] in ("FID", "family_id") or len(cols) < 5:
+                continue
+            parent = (lambda p: "0" if p in ("", "0", "-9", ".") else p)
+            rows.append([cols[0], cols[1], parent(cols[2]), parent(cols[3]), cols[4]])
+    return rows
+
+
+def files_by_sample(directory, suffix):
+    """{sample: path} of the <sample><suffix> files in a directory (suffix: '.<label>.calls.tsv')."""
+    out = {}
+    if not directory or not os.path.isdir(directory):
+        return out
+    for name in os.listdir(directory):
+        if name.endswith(suffix) and len(name) > len(suffix):
+            out[name[:-len(suffix)]] = os.path.join(directory, name)
+    return out
+
+
+class Member:
+    def __init__(self, sample, metrics, calls, counts):
+        self.sample = sample
+        self.metrics = metrics
+        self.calls = {(int(r["pos"]), r["ref"], r["alt"]): r for r in calls}
+        self.counts = {int(r["pos"]): r for r in counts}
+        self.status = metrics.get("status", ".")
+        self.floor = as_float(metrics.get("numt_floor")) or MIN_LEVEL
+
+    def depth(self, pos):
+        row = self.counts.get(pos)
+        return as_int(row["depth"]) if row else 0
+
+    def observe(self, pos, ref, alt):
+        """(called, tier, level, alt_reads, depth, gatk_filter, flags) of an allele in this member."""
+        call = self.calls.get((pos, ref, alt))
+        if call:
+            return (True, call["tier"], as_float(call["level"]), as_int(call["alt_reads"]), as_int(call["depth"]),
+                    call["gatk_filter"], call["flags"])
+        row = self.counts.get(pos)
+        depth = as_int(row["depth"]) if row else 0
+        vtype = variant_type(ref, alt)
+        if not row or not depth:
+            return False, "not_callable", None, None, depth or 0, ".", "."
+        if vtype == "snv":
+            alt_reads = as_int(row.get(alt.upper())) or 0
+        elif vtype == "del":
+            alt_reads = as_int(row.get("del")) or 0
+        elif vtype == "ins":
+            alt_reads = as_int(row.get("ins")) or 0
+        else:
+            alt_reads = None
+        level = alt_reads / depth if alt_reads is not None else None
+        tier = "not_callable" if depth < NOT_CALLABLE_DEPTH else "not_called"
+        return False, tier, level, alt_reads, depth, ".", "."
+
+    def homoplasmies(self):
+        return {(pos, ref, alt) for (pos, ref, alt), r in self.calls.items()
+                if r["tier"] == "HOM" and r["gatk_filter"] == "PASS" and r["flags"] == "."
+                and variant_type(ref, alt) == "snv"}
+
+
+def compare_lines(a, b):
+    """Positions where one member's homoplasmic SNV is under 0.5 in the other, both well covered."""
+    compared, mismatches = 0, []
+    for member, other in ((a, b), (b, a)):
+        for pos, ref, alt in sorted(member.homoplasmies()):
+            if member.depth(pos) < MIN_SITE_DEPTH or other.depth(pos) < MIN_SITE_DEPTH:
+                continue
+            compared += 1
+            level = other.observe(pos, ref, alt)[2]
+            if level is None or level < 0.5:
+                mismatches.append(pos)
+    return compared, sorted(set(mismatches))
+
+
+def check_result(compared, mismatches, a, b):
+    bad = {"CONTAMINATED", "LOW_DEPTH"}
+    if a.status in bad or b.status in bad:
+        return "NOT_TESTED"
+    if not mismatches:
+        return "PASS"
+    return "ONE_DIFFERENCE" if len(mismatches) == 1 else "MISMATCH"
+
+
+def cmd_family(args):
+    rows = [r for r in pedigree_rows(args.pedigree) if r[0] == args.family] or pedigree_rows(args.pedigree)
+    metrics = files_by_sample(args.samples, f".{args.label}.tsv")
+    calls = files_by_sample(args.calls, f".{args.label}.calls.tsv")
+    counts = files_by_sample(args.counts, f".{args.label}.counts.tsv.gz")
+    members = {}
+    for fid, sample, _father, _mother, _sex in rows:
+        if sample in metrics and sample in calls and sample in counts:
+            m = read_tsv(metrics[sample])
+            members[sample] = Member(sample, m[0] if m else {}, read_tsv(calls[sample]), read_tsv(counts[sample]))
+    parents = {r[1]: (r[2], r[3]) for r in rows}
+
+    lineage = []
+    for fid, sample, father, mother, _sex in rows:
+        if sample not in members:
+            continue
+        m = members[sample]
+        row = {"family_id": args.family, "sample": sample, "father": father, "mother": mother, "status": m.status,
+               "haplogroup": m.metrics.get("haplogroup"), "haplogroup_quality": m.metrics.get("haplogroup_quality")}
+        if mother in members:
+            mom = members[mother]
+            compared, mism = compare_lines(m, mom)
+            row.update(mother_haplogroup=mom.metrics.get("haplogroup"), maternal_check=check_result(compared, mism, m, mom),
+                       maternal_compared=compared, maternal_mismatches=",".join(map(str, mism)) or ".")
+        else:
+            row.update(mother_haplogroup=".", maternal_check="NO_MOTHER", maternal_compared=0, maternal_mismatches=".")
+        sibs = [s for s, (f, mo) in parents.items() if s != sample and s in members and mother != "0" and mo == mother]
+        bad = []
+        for sib in sibs:
+            compared, mism = compare_lines(m, members[sib])
+            if check_result(compared, mism, m, members[sib]) == "MISMATCH":
+                bad.append(sib)
+        row.update(siblings_compared=len(sibs), sibling_mismatch=",".join(bad) or ".")
+        lineage.append(row)
+
+    sites = set()
+    for m in members.values():
+        for key, call in m.calls.items():
+            if call["tier"] in ("HOM", "HET", "LOW"):
+                sites.add(key)
+
+    trans = []
+    for pos, ref, alt in sorted(sites):
+        region, gene, kind = locus(pos)
+        for fid, sample, father, mother, _sex in rows:
+            if sample not in members:
+                continue
+            m = members[sample]
+            called, tier, level, alt_reads, depth, gatk_filter, flags = m.observe(pos, ref, alt)
+            row = {"family_id": args.family, "pos": pos, "ref": ref, "alt": alt, "variant_type": variant_type(ref, alt),
+                   "region": region, "gene": gene, "locus_class": kind, "sample": sample, "father": father,
+                   "mother": mother, "sample_status": m.status, "numt_floor": m.floor, "called": "yes" if called else "no",
+                   "tier": tier, "level": level, "alt_reads": alt_reads, "depth": depth, "gatk_filter": gatk_filter,
+                   "flags": flags, "transmission": ".", "transmission_flags": "."}
+            tflags = []
+            if mother in members:
+                mom = members[mother]
+                _, mtier, mlevel, malt, mdepth, mfilter, mflags = mom.observe(pos, ref, alt)
+                row.update(mother_level=mlevel, mother_alt_reads=malt, mother_depth=mdepth)
+                if level is not None and mlevel is not None:
+                    row["shift"] = level - mlevel
+                carries = tier in ("HOM", "HET", "LOW")
+                if carries:
+                    if mlevel is not None and mlevel >= MIN_LEVEL:
+                        row["transmission"] = "inherited"
+                    elif (mdepth or 0) >= MIN_SITE_DEPTH and (level or 0) >= HET_LEVEL:
+                        row["transmission"] = "de_novo"
+                        # Only a clean call of a usable sample against a usable mother is de novo
+                        if gatk_filter != "PASS" or DOUBTFUL_FLAGS & set(flags.split(",")):
+                            row["transmission"] = "uncertain"
+                            tflags.append("doubtful_call")
+                    else:
+                        row["transmission"] = "uncertain"
+                elif (mtier in ("HOM", "HET") and (depth or 0) >= MIN_SITE_DEPTH and (level or 0) < MIN_LEVEL):
+                    row["transmission"] = "lost"
+                    if mfilter != "PASS" or DOUBTFUL_FLAGS & set(mflags.split(",")):
+                        row["transmission"] = "uncertain"
+                        tflags.append("doubtful_call")
+                # A heteroplasmy gained or lost says nothing when either side's heteroplasmies are
+                # unusable (a cell line drifts in culture; a contamination adds a second haplotype)
+                if row["transmission"] in ("de_novo", "lost"):
+                    if m.status not in USABLE_STATUSES:
+                        tflags.append("sample_not_ok")
+                    if mom.status not in USABLE_STATUSES:
+                        tflags.append("mother_not_ok")
+                    if {"sample_not_ok", "mother_not_ok"} & set(tflags):
+                        row["transmission"] = "uncertain"
+            else:
+                row["transmission"] = "no_mother" if tier in ("HOM", "HET", "LOW") else "."
+            if father in members:
+                flevel = members[father].observe(pos, ref, alt)[2]
+                row["father_level"] = flevel
+                if row["transmission"] in ("de_novo", "uncertain") and tier in ("HET", "LOW") \
+                        and flevel is not None and flevel >= MIN_LEVEL:
+                    tflags.append("father_carrier")
+            row["transmission_flags"] = ",".join(tflags) or "."
+            trans.append(row)
+
+    write_tsv(f"{args.out_prefix}.lineage.tsv", LINEAGE_COLUMNS, lineage)
+    write_tsv(f"{args.out_prefix}.transmission.tsv", TRANSMISSION_COLUMNS, trans)
+
+
+# ---------------------------------------------------------------------------------------------
+# cohort
+
+
+def cmd_cohort(args):
+    rows = pedigree_rows(args.pedigree)
+    family_of = {r[1]: r[0] for r in rows}
+    founder = {r[1]: r[2] == "0" and r[3] == "0" for r in rows}
+    metrics = {s: (read_tsv(p) or [{}])[0] for s, p in files_by_sample(args.samples, f".{args.label}.tsv").items()}
+    calls = {s: read_tsv(p) for s, p in files_by_sample(args.calls, f".{args.label}.calls.tsv").items()}
+    lineage = {}
+    for path in files_by_sample(args.lineage, f".{args.label}.lineage.tsv").values():
+        for r in read_tsv(path):
+            lineage[r["sample"]] = r
+
+    ok_het = [as_int(m.get("n_het")) or 0 for m in metrics.values() if m.get("status") == "OK"]
+    med = median(ok_het)
+    mad = 1.4826 * median([abs(x - med) for x in ok_het]) if ok_het else None
+    hyper_cut = max(HYPER_MIN, med + HYPER_MADS * max(mad, 1.0)) if med is not None else None
+
+    sample_rows = []
+    for sample in sorted(metrics):
+        m = dict(metrics[sample])
+        flags = [f for f in (m.get("status_flags") or ".").split(",") if f and f != "."]
+        if m.get("status") == "OK" and hyper_cut is not None and (as_int(m.get("n_het")) or 0) > hyper_cut:
+            flags.append("HYPERMUTATED")
+            m["status"] = "HYPERMUTATED"
+        m["status_flags"] = ",".join(flags) or "."
+        lin = lineage.get(sample, {})
+        m.update(family_id=family_of.get(sample, "."), founder="yes" if founder.get(sample) else "no",
+                 maternal_check=lin.get("maternal_check", "."), sibling_mismatch=lin.get("sibling_mismatch", "."))
+        sample_rows.append(m)
+    status = {m["sample"]: m["status"] for m in sample_rows}
+    mtcn = {m["sample"]: as_float(m.get("mtcn")) for m in sample_rows}
+
+    usable = [s for s in status if status[s] in USABLE_HET]
+    hom_an = [s for s in status if status[s] != "CONTAMINATED"]
+    founders_usable = [s for s in usable if founder.get(s)]
+    founders_hom = [s for s in hom_an if founder.get(s)]
+
+    alleles = {}
+    for sample, rows_ in calls.items():
+        for r in rows_:
+            key = (int(r["pos"]), r["ref"], r["alt"])
+            alleles.setdefault(key, []).append((sample, r))
+
+    site_rows, artefacts = [], []
+    recurrent_cut = max(RECURRENT_MIN, RECURRENT_SHARE * len(usable))
+    for (pos, ref, alt), carriers in sorted(alleles.items()):
+        region, gene, kind = locus(pos)
+        hom = {s for s, r in carriers if r["tier"] == "HOM" and s in hom_an}
+        het = {s for s, r in carriers if r["tier"] == "HET" and s in usable}
+        low = {s for s, r in carriers if r["tier"] == "LOW" and s in usable}
+        het_levels = [as_float(r["level"]) for s, r in carriers if r["tier"] == "HET" and s in usable]
+        low_carriers = [(s, as_float(r["level"])) for s, r in carriers
+                        if s in usable and (as_float(r["level"]) or 0) < HET_LEVEL]
+        flags = sorted({f for _, r in carriers for f in r["flags"].split(",") if f and f != "."})
+        if len(low_carriers) >= recurrent_cut:
+            pairs = [(lv, 1.0 / (1.0 + mtcn[s])) for s, lv in low_carriers if lv is not None and mtcn.get(s)]
+            rho = spearman([p[0] for p in pairs], [p[1] for p in pairs])
+            reason = "numt_like" if rho is not None and rho >= NUMT_RHO else "recurrent_low"
+            flags.append(reason)
+            artefacts.append({"pos": pos, "ref": ref, "alt": alt, "low_carriers": len(low_carriers),
+                              "usable_samples": len(usable), "share": len(low_carriers) / max(len(usable), 1),
+                              "numt_rho": rho, "reason": reason})
+        site_rows.append({
+            "pos": pos, "ref": ref, "alt": alt, "variant_type": variant_type(ref, alt), "region": region, "gene": gene,
+            "locus_class": kind, "n_samples": len({s for s, _ in carriers}), "hom_ac": len(hom), "hom_an": len(hom_an),
+            "het_ac": len(het), "low_ac": len(low), "het_an": len(usable),
+            "max_het_level": max(het_levels) if het_levels else None,
+            "founders_hom_ac": len(hom & set(founders_hom)), "founders_hom_an": len(founders_hom),
+            "founders_het_ac": len(het & set(founders_usable)), "founders_het_an": len(founders_usable),
+            "flags": ",".join(flags) or ".",
+        })
+
+    columns = ["sample", "family_id", "founder"] + [c for c in SAMPLE_COLUMNS if c != "sample"] + \
+        ["maternal_check", "sibling_mismatch"]
+    write_tsv(f"{args.out_prefix}.samples.tsv", columns, sample_rows)
+    write_tsv(f"{args.out_prefix}.sites.tsv", SITE_COLUMNS, site_rows)
+    write_tsv(f"{args.out_prefix}.artefacts.tsv", ARTEFACT_COLUMNS, artefacts)
+
+
+# ---------------------------------------------------------------------------------------------
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("refs")
+    p.add_argument("--chrm", required=True)
+    p.add_argument("--sinks", required=True)
+    p.add_argument("--out-dir", required=True)
+    p.set_defaults(func=cmd_refs)
+
+    p = sub.add_parser("lift")
+    p.add_argument("--vcf", required=True)
+    p.add_argument("--out", required=True)
+    p.set_defaults(func=cmd_lift)
+
+    p = sub.add_parser("counts")
+    p.add_argument("--normal", required=True)
+    p.add_argument("--shifted", required=True)
+    p.add_argument("--out", required=True)
+    p.set_defaults(func=cmd_counts)
+
+    p = sub.add_parser("sample")
+    p.add_argument("--sample", required=True)
+    p.add_argument("--vcf", required=True)
+    p.add_argument("--counts", required=True)
+    p.add_argument("--coverage", required=True)
+    p.add_argument("--haplogrep", required=True)
+    p.add_argument("--haplocheck", required=True)
+    p.add_argument("--out-prefix", required=True)
+    p.set_defaults(func=cmd_sample)
+
+    p = sub.add_parser("family")
+    p.add_argument("--family", required=True)
+    p.add_argument("--pedigree", required=True)
+    p.add_argument("--samples", required=True)
+    p.add_argument("--calls", required=True)
+    p.add_argument("--counts", required=True)
+    p.add_argument("--label", required=True)
+    p.add_argument("--out-prefix", required=True)
+    p.set_defaults(func=cmd_family)
+
+    p = sub.add_parser("cohort")
+    p.add_argument("--pedigree", required=True)
+    p.add_argument("--samples", required=True)
+    p.add_argument("--calls", required=True)
+    p.add_argument("--lineage", required=True)
+    p.add_argument("--label", required=True)
+    p.add_argument("--out-prefix", required=True)
+    p.set_defaults(func=cmd_cohort)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

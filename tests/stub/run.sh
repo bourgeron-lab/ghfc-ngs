@@ -6,7 +6,7 @@
 #      its message (-preview, so nothing is written even if a check stops working);
 #      then the Slurm options of a task under the slurm profile, with and without exclude_nodes,
 #      read from what a fake sbatch is given;
-#   2. fresh      - all 20 steps with -stub-run on the untouched cohort;
+#   2. fresh      - all 21 steps with -stub-run on the untouched cohort;
 #                   Its ploidy records are read back: a sample whose coverage is on disk and XY
 #                   is haploid on chrX and chrY, one decided on this run's coverage (XX) is
 #                   diploid, and one whose pedigree sex disagrees with it is diploid for that;
@@ -22,7 +22,7 @@
 #                   the pedigree;
 #   5. editpedigree - the same again, after FAM01's child loses its recorded father: every file
 #                   is in place, and only the steps that compare the pedigree they were built
-#                   from (sampleqc, upd, wombat, roh, and the tables of expansionhunter and mei)
+#                   from (sampleqc, upd, mito, wombat, roh, and the tables of expansionhunter and mei)
 #                   redo the family and the cohort, and the family's own pedigree file is written
 #                   again. The CNV coverage fit, which reads the sex and not the parents, is not
 #                   redone;
@@ -87,7 +87,7 @@ params() {
 
 valid_scenario=(
     'cohort_name: "STUB"'
-    'steps: ["alignment", "deepvariant_sample", "deepvariant_family", "annotation", "wombat", "wombat_cohort", "snvs_cohort", "wisecondorx", "extractor", "ancestry", "roh", "expansionhunter", "mei", "cnv_coverage", "cnv_panel", "svengers", "sampleqc", "genomeqc", "upd", "denovo", "freq"]'
+    'steps: ["alignment", "deepvariant_sample", "deepvariant_family", "annotation", "wombat", "wombat_cohort", "snvs_cohort", "wisecondorx", "extractor", "ancestry", "roh", "expansionhunter", "mei", "cnv_coverage", "cnv_panel", "svengers", "sampleqc", "genomeqc", "mito", "upd", "denovo", "freq"]'
     "ancestry_reference: \"${fixture}/refs/bundle\""
     'expansionhunter_catalog_name: "eh_stub"'
     'mei_label: "mei_stub"'
@@ -95,6 +95,7 @@ valid_scenario=(
     'svengers_label: "svengers_stub"'
     'sampleqc_label: "sqc_stub"'
     'genomeqc_label: "gqc_stub"'
+    'mito_label: "mt_stub"'
     'upd_label: "upd_stub"'
     'denovo_label: "dnm_stub"'
     "denovo_masks: \"${fixture}/refs/denovo_masks\""
@@ -158,6 +159,8 @@ expect_refusal genomeqc_same_label "genomeqc_label and sampleqc_label are both '
     'steps: ["genomeqc"]' 'sampleqc_label: "sqc_stub"' 'genomeqc_label: "sqc_stub"'
 expect_refusal genomeqc_no_sample_info "the 'genomeqc' step cannot find genomeqc_sample_info" "${v[0]}" \
     'steps: ["genomeqc"]' 'genomeqc_label: "gqc_stub"' "genomeqc_sample_info: \"${fixture}/refs/none.tsv\""
+expect_refusal mito_bad_label "mito_label 'mt/stub' may only hold" "${v[0]}" 'steps: ["mito"]' \
+    'mito_label: "mt/stub"'
 expect_refusal denovo_bad_label "denovo_label 'dnm/stub' may only hold" "${v[0]}" 'steps: ["denovo"]' \
     'denovo_label: "dnm/stub"' "denovo_masks: \"${fixture}/refs/denovo_masks\""
 expect_refusal denovo_not_a_bundle "is not a mask bundle" "${v[0]}" 'steps: ["denovo"]' \

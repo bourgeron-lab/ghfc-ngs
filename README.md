@@ -353,6 +353,7 @@ The pipeline supports twenty-one main steps that must be explicitly listed in th
 - **`cnv_panel`**: Builds a versioned control panel - per-bin median and MAD of the controls' normalised coverage, for the autosomes, XX and XY - from every sample of a dedicated controls cohort.
 - **`sampleqc`**: Sample and family QC with [somalier](https://github.com/brentp/somalier). Extracts each sample's allele counts at somalier's sites from its CRAM, checks every pair of a family against the relationship its pedigree gives them, infers every member's sex and karyotype, counts the Mendelian errors of each trio, then relates every sample of the cohort to find relatives, duplicates and swaps across families. Report-only: it flags, and blocks nothing.
 - **`genomeqc`**: What kind of DNA and library each sample is, which `sampleqc` cannot tell. From each CRAM: the EBV genomes per cell (a genome from an EBV-transformed cell line passes every relatedness and Mendelian check, but its clonal somatic mutations come out as hundreds of extra de novo calls), the mtDNA copies, and `samtools stats` of chr20 (read length, duplicates, mismatches, insert size, indels in the alignments). The read names of 1 Mb of chr20: the instruments, runs, flowcells and lanes, and so the platform (HiSeq X, NovaSeq 6000, NovaSeq X...). From each family BCF: every member's SNV and indel profile. Each sample gets a `seq_class` (read length, PCR) and a platform, and is flagged only against its class. Report-only.
+- **`mito`**: Mitochondrial DNA, with gnomAD's recipe: each sample's chrM reads realigned to chrM and to chrM shifted by 8 kb (for the control region), called by Mutect2 in mitochondria mode, with each variant's heteroplasmy level and a tier against the sample's NUMT floor, its haplogroup (HaploGrep 3), a mixture of two mtDNA haplotypes (haplocheck) and its mtDNA copy number. Each family's maternal lineage check and transmission table (inherited, de novo, lost, with the shift from mother to child). The cohort's samples with their status, sites with homoplasmic and heteroplasmic counts, and the artefacts it shows. Report-only.
 - **`upd`**: Uniparental disomy segments of every member, with coordinates, type (isodisomy, heterodisomy or mixed), parent of origin and a likelihood score with its supporting sites, from the family `norm.bcf`: an HMM of the child's genotypes given both parents (trio), or one parent and the gnomAD frequency of the missing one's allele (duo), and for a member with no parent in the BCF, the `roh` step's ROH segments (isodisomy only). Report-only.
 - **`freq`**: Cohort allele frequencies with denominators for the rare split. Each sample gets a callable mask from its gVCF, each family a share (its counts at its rare variants, and an AN correction where its genotypes and masks disagree), and the cohort a new version of its accumulators: the counts, per-base AN arrays and a sites table (and BCF) with AC, AN, AF and carrier families, for all members and founders, in total and per ancestry and platform group, with the ancestry group maximum. A run updates the current version by what changed, and each cohort Wombat table gets a copy with the frequencies; `freq_snapshot` names a version to keep for good (a paper, a data freeze). Plan and limits: `documentation/freq_step_plan.md`.
 - **`denovo`**: Evidence on every de novo candidate of the Wombat de novo table: region masks (LCR, tandem repeats, segmental duplications, satellites, low mappability, ENCODE blacklist, centromeres), clusters, a pileup of every family member's CRAM (parental and sibling reads, mosaic child, strand, read quality), parent of origin with [Unfazed](https://github.com/jbelyeu/unfazed), and a per-child count against the callable genome. Report-only: every candidate is kept, with flags.
@@ -376,6 +377,7 @@ The pipeline supports twenty-one main steps that must be explicitly listed in th
 - `svengers` requires CRAM files, and treats a sample with none as `expansionhunter` does. It also needs each sample's VAF bedgraph, on disk or made by `deepvariant_sample` in the run: a sample without one is left out, with a warning. It makes the depth bedgraphs it lacks itself. Whole-genome cohorts only (`bin: 1000`, no `glnexus_bed`)
 - `sampleqc` requires CRAM files, and treats a sample with none as `expansionhunter` does. It reads the `cnv_coverage` JSONs and the family `norm.bcf` when they exist or are made in the run, and does without them otherwise
 - `genomeqc` requires CRAM files, and treats a sample with none as `expansionhunter` does. It profiles the families whose `norm.bcf` exists or is made in the run, and does without the others
+- `mito` requires CRAM files, and treats a sample with none as `expansionhunter` does
 - `upd` requires normalized family BCF files (needs `deepvariant_family` in `steps` if they are missing) and `gnomad_file`. It reads the `cnv_coverage` JSONs and the `roh` tables when they exist or are made in the run; without roh tables, a member with no parent in its family's BCF gets no isodisomy calls. Its mask is the roh panel of `ancestry_reference`, without which it warns
 - `freq` requires each family's rare split (made by `annotation`; a family without one is left out, with a warning) and the gVCFs. It reads `freq_exclude` (samples or families left out by hand) and the cohort's sample QC and genome QC tables on disk for who is left out and each sample's platform, each family's ancestry table for its ancestry region, and the cohort Wombat tables, on disk or made in the run
 - `denovo` requires normalized family BCF files (needs `deepvariant_family` in `steps` if they are missing), the Wombat table of `denovo_wombat_config` (a family whose table is due without `wombat` in `steps` waits, with a warning) and the mask bundle of `denovo_masks`. It reads the CRAMs and coverage bedgraphs, on disk or made in the run
@@ -728,6 +730,21 @@ modules/genomeqc/scripts/genomeqc_tables_test
 
 **Outputs:** Per sample: the metrics table and samtools' stats. Per family: the variants table and the inputs snapshot. Per cohort: the samples and flags tables and the snapshot.
 
+#### Mitochondrial DNA Workflow
+
+gnomAD's recipe (Laricchia 2022), in `fcliquet/mito:1.0.0` (samtools, bcftools and htslib 1.24, bwa-mem2, GATK 4.6.2.0, HaploGrep 3, haplocheck):
+1. **Sample** - The CRAM's reads on chrM and on two NUMTs that take back the reads fitting them better, realigned to chrM and to chrM shifted by 8 kb; Mutect2 in mitochondria mode, the control region from the shifted alignment, lifted back and filtered at 1%. Each allele gets a tier against the sample's NUMT floor, max(1%, 3 / (1 + mtCN)): `HOM`, `HET`, `LOW` (kept, unused until calibrated) or `below_floor`; each sample its haplogroup, its mtDNA mixture and a status (`OK`, `CONTAMINATED`, `CELL_LINE`, `LOW_DEPTH`, `LOW_MTCN`, `HIGH_MTCN`)
+2. **Family** - The maternal lineage check (a child and its mother share their homoplasmies) and the transmission table: every allele any member carries, with each member's level, read from its allele counts when it has no call, and for a child the mother's level, the shift and a class (`inherited`, `de_novo`, `uncertain`, `lost`, `no_mother`)
+3. **Cohort** - Every sample's metrics with its family and lineage checks, `HYPERMUTATED` samples, every allele's homoplasmic and heteroplasmic counts with their denominators, and the alleles the cohort shows to be artefacts (at a low level in many samples, `numt_like` when it follows 1 / (1 + mtCN))
+
+The script ships with a self-contained test, which needs `python3`:
+
+```bash
+modules/mito/scripts/mito_tables_test
+```
+
+**Outputs:** Per sample: the metrics, calls and allele counts tables and the VCF. Per family: the lineage and transmission tables and the inputs snapshot. Per cohort: the samples, sites and artefacts tables and the snapshot.
+
 #### UPD Workflow
 
 Uniparental disomy segments, per family and then per cohort. sampleqc's `UPD_CANDIDATE` and roh's `upd_candidate_chrom` say that a parent and child, or a chromosome, look uniparental; this step gives the segments, their type, parent of origin and score:
@@ -851,6 +868,9 @@ The pipeline automatically detects existing files and skips unnecessary work. Al
 - **Genome QC units (sample)**: `${data}/samples/{S1}/{S2}/${barcode}/qc/genomeqc/${barcode}.${genomeqc_label}.units.tsv` (non-empty), read apart from the metrics
 - **Genome QC variants (family)**: `${data}/families/{S1}/{S2}/${FID}/qc/${FID}.${genomeqc_label}.variants.tsv`, its `inputs.tsv` identical to the run's snapshot, and the family's `norm.bcf` neither called in the run nor newer
 - **Genome QC tables (cohort)**: `${data}/cohorts/${cohort_name}/qc/${cohort_name}.${genomeqc_label}.{samples,flags}.tsv`, and its `inputs.tsv` identical to the cohort's snapshot
+- **Mito tables (sample)**: `${data}/samples/{S1}/{S2}/${barcode}/mito/${barcode}.${mito_label}.{tsv,calls.tsv,counts.tsv.gz}` (non-empty)
+- **Mito tables (family)**: `${data}/families/{S1}/{S2}/${FID}/mito/${FID}.${mito_label}.{lineage,transmission}.tsv` (non-empty), its `inputs.tsv` identical to the run's snapshot, no member called in the run and no member's calls newer
+- **Mito tables (cohort)**: `${data}/cohorts/${cohort_name}/mito/${cohort_name}.${mito_label}.{samples,sites,artefacts}.tsv`, and its `inputs.tsv` identical to the cohort's snapshot
 - **UPD tables (family)**: `${data}/families/{S1}/{S2}/${FID}/upd/${FID}.${upd_label}.{segments,events,members,windows}.tsv` (non-empty), and `${FID}.${upd_label}.inputs.tsv` identical to the snapshot the run builds; and the family's BCF, roh tables and coverage JSONs not made in the run
 - **UPD tables (cohort)**: `${data}/cohorts/${cohort_name}/upd/${cohort_name}.${upd_label}.{segments,events,members}.tsv`, and its `inputs.tsv` identical to the cohort's snapshot
 - **De novo tables (family)**: `${data}/families/{S1}/{S2}/${FID}/denovo/${FID}.${denovo_label}.{dnm,qc}.tsv` (non-empty), and `${FID}.${denovo_label}.inputs.tsv` identical to the snapshot the run builds; and the family's BCF and Wombat table neither made in the run nor newer than them
@@ -946,6 +966,12 @@ data/
 │               └── qc/
 │                   └── somalier/
 │                       └── BC001.somalier_hg38.somalier       # Allele counts at somalier's sites
+│               └── mito/
+│                   ├── BC001.mt_v1.tsv                        # mtCN, haplogroup, mixture, status
+│                   ├── BC001.mt_v1.calls.tsv                  # Each allele: level, tier, flags
+│                   ├── BC001.mt_v1.counts.tsv.gz              # Allele counts at every chrM position
+│                   ├── BC001.mt_v1.vcf.gz                     # Mutect2's calls, one allele per row
+│                   └── BC001.mt_v1.vcf.gz.tbi
 ├── families/                      # Family-specific output directories (sharded)
 │   └── {S1}/                      # Shard level 1 (single character)
 │       └── {S2}/                  # Shard level 2 (single character)
@@ -961,6 +987,10 @@ data/
 │               │   ├── FID001.upd_v5.events.tsv             # Segments per member, chromosome and origin
 │               │   ├── FID001.upd_v5.members.tsv            # Each member's mode (trio, duo, solo) and status
 │               │   └── FID001.upd_v5.inputs.tsv             # The snapshot they were built from
+│               ├── mito/
+│               │   ├── FID001.mt_v1.lineage.tsv             # Maternal lineage check per member
+│               │   ├── FID001.mt_v1.transmission.tsv        # Each allele x member, mother to child
+│               │   └── FID001.mt_v1.inputs.tsv              # The snapshot they were built from
 │               ├── denovo/
 │               │   ├── FID001.dnm_v2.dnm.tsv                # Each child's candidates: evidence, flags, origin
 │               │   ├── FID001.dnm_v2.qc.tsv                 # One row per child: strict counts, callable genome
@@ -1056,6 +1086,11 @@ data/
 │           ├── COHORT_NAME.somalier_hg38.{samples,pairs,flags}.tsv   # Families + cross-family pairs
 │           ├── COHORT_NAME.somalier_hg38.html                 # somalier's interactive relatedness plot
 │           └── COHORT_NAME.somalier_hg38.inputs.tsv
+│       └── mito/
+│           ├── COHORT_NAME.mt_v1.samples.tsv                  # Metrics, status, family, lineage checks
+│           ├── COHORT_NAME.mt_v1.sites.tsv                    # Each allele: hom/het counts, founders
+│           ├── COHORT_NAME.mt_v1.artefacts.tsv                # Recurrent low-level and NUMT-like alleles
+│           └── COHORT_NAME.mt_v1.inputs.tsv
 │       └── upd/
 │           ├── COHORT_NAME.upd_v5.{segments,members}.tsv      # The family tables in one
 │           ├── COHORT_NAME.upd_v5.events.tsv                  # ... with the events other families share
@@ -1294,6 +1329,21 @@ Paths use `${G}` as shorthand for `${genomeqc_label}`. Missing values are `.`. F
 - **Sample metrics**: `${data}/samples/{S1}/{S2}/${barcode}/qc/genomeqc/${barcode}.${G}.tsv` - one row: `sample read_length mean_read_length chr20_reads chr20_depth ebv_reads ebv_copies_per_cell chrm_reads mt_copies_per_cell duplicate_share mapq0_share properly_paired_share error_rate mean_base_quality insert_median insert_mad read_indels_per_kb`, and `${barcode}.${G}.stats.txt`, `samtools stats` of chr20; `${barcode}.${G}.units.tsv` - one row per sequencing unit in chr20:30-31 Mb: `sample name_format instrument run flowcell lane reads share read_length`
 - **Family variants**: `${data}/families/{S1}/{S2}/${FID}/qc/${FID}.${G}.variants.tsv` - one row per member in the BCF: `family_id sample n_snv n_snv_het n_snv_hom het_hom_ratio ti_tv private_snvs low_vaf_het_share low_vaf_het_expected low_vaf_het_excess het_low_gq_share n_indel ins_del_ratio indel_1bp_share ins_over_10bp_share indel_tr_share`, and `${FID}.${G}.inputs.tsv` beside it
 - **Cohort tables**: `${data}/cohorts/${cohort_name}/qc/${cohort_name}.${G}.samples.tsv` - one row per sample: `sample family_id seq_class library dna_source platform platforms centre batch name_format n_runs n_flowcells instruments short_read_share`, the sample metrics, the member's variants, `read_indels_per_kb_adj` (the reads' indels at the class's median `n_indel`, which `READ_INDEL_EXCESS` tests), `het_low_gq_share_adj` and `het_low_gq_share_expected` (the low-GQ share at the class's median heterozygotes, depth and platform, which `LOW_GQ_HET_EXCESS` tests, and its fit) and `flags`; `${cohort_name}.${G}.flags.tsv` - `sample family_id seq_class flag severity evidence`
+
+### Mitochondrial DNA Outputs
+
+Paths use `${M}` as shorthand for `${mito_label}`. Positions are rCRS (chrM of GRCh38, 16,569 bp). Missing values are `.`. Levels are allele fractions (0-1). Tiers, statuses and thresholds are in [documentation/params.md](documentation/params.md#mitochondrial-dna).
+
+- **Sample metrics**: `${data}/samples/{S1}/{S2}/${barcode}/mito/${barcode}.${M}.tsv` - one row: `sample chrm_mean_depth chrm_median_depth nuclear_mean_depth mtcn ebv_copies_per_cell numt_floor haplogroup haplogroup_quality haplocheck_status contamination_level n_hom n_het n_low n_below_floor n_gatk_filtered status status_flags`
+- **Sample calls**: `${data}/samples/{S1}/{S2}/${barcode}/mito/${barcode}.${M}.calls.tsv` - one row per allele at 1% or more, by position: `pos ref alt variant_type region gene locus_class level alt_reads depth tier gatk_filter flags`. `variant_type` is `snv`, `mnv`, `ins` or `del`; `region` `control` (16024-576) or `coding`; `gene` the Ensembl gene (`MT-ND1`...) or `.`; `locus_class` `protein`, `rRNA`, `tRNA` (two, comma-separated, where genes overlap), `control` or `noncoding`; `tier` `HOM`, `HET`, `LOW` or `below_floor`; `gatk_filter` FilterMutectCalls' FILTER (`PASS`, `weak_evidence`, `strand_bias`...); `flags` any of `artefact_site`, `homopolymer`, `length_heteroplasmy`, `low_support` (under 10 alt reads, or a heteroplasmy at under 100 reads: tier `below_floor`)
+- **Sample counts**: `${data}/samples/{S1}/{S2}/${barcode}/mito/${barcode}.${M}.counts.tsv.gz` - one row per chrM position: `pos ref depth A C G T del ins`, at MAPQ and base quality 20; `del` and `ins` count the deletions and insertions starting after the base
+- **Sample VCF**: `${data}/samples/{S1}/{S2}/${barcode}/mito/${barcode}.${M}.vcf.gz` (and `.tbi`) - Mutect2's filtered calls on chrM, one allele per row, FORMAT `AF` the level
+- **Family lineage**: `${data}/families/{S1}/{S2}/${FID}/mito/${FID}.${M}.lineage.tsv` - one row per member with tables: `family_id sample father mother status haplogroup haplogroup_quality mother_haplogroup maternal_check maternal_compared maternal_mismatches siblings_compared sibling_mismatch`; `maternal_check` `PASS`, `ONE_DIFFERENCE`, `MISMATCH`, `NO_MOTHER` or `NOT_TESTED`, `maternal_mismatches` the positions, `sibling_mismatch` the maternal siblings whose homoplasmies differ at two positions or more
+- **Family transmission**: `${data}/families/{S1}/{S2}/${FID}/mito/${FID}.${M}.transmission.tsv` - one row per allele and member with tables, for every allele of tier `HOM`, `HET` or `LOW` in any member: `family_id pos ref alt variant_type region gene locus_class sample father mother sample_status numt_floor called tier level alt_reads depth gatk_filter flags mother_level mother_alt_reads mother_depth shift transmission father_level transmission_flags`. `called` is `no` when the level comes from the member's counts, with `tier` `not_called`, or `not_callable` under 20 reads; `shift` the child's level less the mother's; `transmission` `inherited`, `de_novo`, `uncertain`, `lost`, `no_mother`, or `.` (a member that does not carry it, a founder's row); `transmission_flags` any of `doubtful_call`, `sample_not_ok`, `mother_not_ok` (why a `de_novo` or `lost` became `uncertain`: a filtered or flagged call, a child or mother not `OK`) and `father_carrier` (a child-only heteroplasmy the father carries)
+- **Inputs snapshot**: `${FID}.${M}.inputs.tsv` beside them - `#` header lines (label, family, members with tables, checksum of `mito_tables`), then `family_id sample father mother sex` per member
+- **Cohort samples**: `${data}/cohorts/${cohort_name}/mito/${cohort_name}.${M}.samples.tsv` - the sample metrics, with `family_id` and `founder` after `sample`, and `maternal_check` and `sibling_mismatch` at the end; `status` may be `HYPERMUTATED`
+- **Cohort sites**: `${data}/cohorts/${cohort_name}/mito/${cohort_name}.${M}.sites.tsv` - one row per allele: `pos ref alt variant_type region gene locus_class n_samples hom_ac hom_an het_ac low_ac het_an max_het_level founders_hom_ac founders_hom_an founders_het_ac founders_het_an flags`. `hom_an` counts every sample but the `CONTAMINATED` ones; `het_an` the `OK` and `HYPERMUTATED` ones; `flags` the calls' flags, plus `recurrent_low` or `numt_like`
+- **Cohort artefacts**: `${data}/cohorts/${cohort_name}/mito/${cohort_name}.${M}.artefacts.tsv` - `pos ref alt low_carriers usable_samples share numt_rho reason`, `reason` `recurrent_low` or `numt_like`
 
 ### UPD Outputs
 
