@@ -9,14 +9,17 @@
 #     deletions and insertions that start after the base, and '*' in the depth; the control
 #     region is read from the shifted pileup, the rest from the normal one;
 #   - sample: mtCN is 2 x chrM depth / nuclear depth; the NUMT floor max(0.01, 3 / (1 + mtCN));
-#     tiers HOM, HET, LOW and below_floor against it, a call under 1% dropped; the flags
+#     tiers HOM, HET, LOW and below_floor against it, a call under 1% dropped, a call with one
+#     alt read or a heteroplasmy at 15 reads below_floor with low_support; the flags
 #     artefact_site and length_heteroplasmy; GATK's filter kept, and n_* counting only PASS calls
 #     without a flag; the haplogroup and haplocheck read from their quoted tables; the statuses
 #     CONTAMINATED and LOW_MTCN, a low mtCN raising the floor so that 10% is below it;
 #   - family: lineage PASS for a child and its mother, MISMATCH for a child whose homoplasmies
 #     differ at two positions, and the sibling named; transmission inherited (with the shift),
-#     de_novo with father_carrier, uncertain (a LOW child level), lost, and a level read from the
-#     counts for a member without the call;
+#     de_novo with father_carrier, uncertain (a LOW child level), uncertain with doubtful_call (a
+#     child-only call on an artefact site or filtered by GATK), lost, and a level read from the
+#     counts for a member without the call; with a cell-line mother, a heteroplasmy lost or
+#     gained is uncertain with mother_not_ok, a homoplasmy still inherited;
 #   - cohort: family and founder columns, HYPERMUTATED, hom and het counts and denominators (a
 #     CONTAMINATED sample in neither, a LOW_MTCN one in the hom denominator only), and the
 #     artefacts: numt_like for a level that follows 1 / (1 + mtCN), recurrent_low otherwise.
@@ -133,21 +136,23 @@ def write_counts(p, depth=3000, alts=None):
 
 
 def write_vcf(p, calls):
-    """calls: (pos, ref, alt, af, filter)."""
+    """calls: (pos, ref, alt, af, filter), or with (alt_reads, depth) after them."""
     with open(p, "w") as h:
         h.write("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n")
-        for pos, ref, alt, af, flt in calls:
-            alt_reads = round(af * 3000)
-            h.write(f"chrM\t{pos}\t.\t{ref}\t{alt}\t.\t{flt}\t.\tGT:AD:AF:DP\t0/1:{3000 - alt_reads},{alt_reads}:{af}:3000\n")
+        for pos, ref, alt, af, flt, *reads in calls:
+            alt_reads, depth = reads if reads else (round(af * 3000), 3000)
+            h.write(f"chrM\t{pos}\t.\t{ref}\t{alt}\t.\t{flt}\t.\tGT:AD:AF:DP\t0/1:{depth - alt_reads},{alt_reads}:{af}:{depth}\n")
 
 
-def sample(name, calls, mtcn=200.0, alts=None, contamination=None, haplogroup="H1"):
+def sample(name, calls, mtcn=200.0, alts=None, contamination=None, haplogroup="H1", ebv=None):
     d = path("s", name, "x")
     d = os.path.dirname(d)
     write_vcf(f"{d}/calls.vcf", calls)
     write_counts(f"{d}/counts.tsv.gz", alts=alts)
     with open(f"{d}/coverage.txt", "w") as h:
         h.write(f"chrM {mtcn * 15} 100000\nnuclear 30 200000\n")
+        if ebv is not None:
+            h.write(f"chrEBV {ebv * 15} 1000\n")
     with open(f"{d}/haplogrep.txt", "w") as h:
         h.write('"SampleID"\t"Haplogroup"\t"Rank"\t"Quality"\t"Range"\n')
         h.write(f'"{name}"\t"{haplogroup}"\t"1"\t"0.9512"\t"1-16569"\n')
@@ -171,11 +176,15 @@ child, child_calls = sample("CHILD", [
     (750, "A", "G", 0.995, "PASS"), (3243, "A", "G", 0.20, "PASS"), (5000, "A", "G", 0.03, "PASS"),
     (6000, "A", "G", 0.012, "PASS"), (8001, "A", "G", 0.005, "PASS"), (302, "A", "AC", 0.30, "PASS"),
     (9000, "A", "G", 0.50, "weak_evidence"), (12000, "A", "G", 0.30, "PASS"),
+    (4700, "C", "G", 0.15, "PASS", 1, 12), (4800, "A", "G", 0.40, "PASS", 6, 15),
 ], alts={14000: {"G": 0}})
 close("sample mtcn", child["mtcn"], 200.0)
 close("sample numt_floor", child["numt_floor"], 3 / 201, 1e-4)
 check("sample tiers", {k[0]: v["tier"] for k, v in child_calls.items()},
-      {"302": "HET", "750": "HOM", "3243": "HET", "5000": "LOW", "6000": "below_floor", "9000": "HET", "12000": "HET"})
+      {"302": "HET", "750": "HOM", "3243": "HET", "5000": "LOW", "6000": "below_floor", "9000": "HET", "12000": "HET",
+       "4700": "below_floor", "4800": "below_floor"})
+check("sample low support", (child_calls[("4700", "G")]["flags"], child_calls[("4800", "G")]["flags"]),
+      ("low_support", "low_support"))
 check("sample 302 flags", child_calls[("302", "AC")]["flags"], "artefact_site,length_heteroplasmy")
 check("sample 302 type", child_calls[("302", "AC")]["variant_type"], "ins")
 check("sample 3243 gene", (child_calls[("3243", "G")]["gene"], child_calls[("3243", "G")]["locus_class"]),
@@ -220,6 +229,11 @@ t = trans[("12000", "CHILD")]
 check("de novo", (t["transmission"], t["transmission_flags"]), ("de_novo", "father_carrier"))
 close("de novo father level", t["father_level"], 0.10)
 check("uncertain", trans[("5000", "CHILD")]["transmission"], "uncertain")
+# Child-only heteroplasmies on a flagged or filtered call: uncertain, not de novo
+for pos in ("302", "9000"):
+    t = trans[(pos, "CHILD")]
+    check(f"doubtful {pos}", (t["transmission"], t["transmission_flags"]), ("uncertain", "doubtful_call"))
+check("low support not a site", ("4700", "CHILD") in trans, False)
 t = trans[("14000", "CHILD")]
 check("lost", (t["transmission"], t["called"], t["tier"]), ("lost", "no", "not_called"))
 t = trans[("12000", "FATHER")]
@@ -258,6 +272,22 @@ check("site 3243 het", (s["het_ac"], s["het_an"], s["founders_het_ac"]), ("2", "
 artefacts = {r["pos"]: r["reason"] for r in read(path("out", "C.mt_t.artefacts.tsv"))}
 check("artefacts", (artefacts.get("7000"), artefacts.get("7100")), ("numt_like", "recurrent_low"))
 check("site flag", sites[("7000", "G")]["flags"], "numt_like")
+
+# --- family with a cell-line mother (after the cohort, which keeps its counts) ---------------
+sample("MOMLCL", [(750, "A", "G", 0.99, "PASS"), (9471, "T", "C", 0.22, "PASS")], mtcn=1000.0, ebv=60.0)
+sample("KID2", [(750, "A", "G", 0.99, "PASS"), (15226, "A", "G", 0.29, "PASS")], alts={9471: {"G": 0}})
+with open(path("ped2.tsv"), "w") as h:
+    h.write("FID\tIID\tPAT\tMAT\tSEX\tPHENO\n")
+    h.write("FAM2\tKID2\t0\tMOMLCL\t1\t2\nFAM2\tMOMLCL\t0\t0\t2\t1\n")
+run("family", "--family", "FAM2", "--pedigree", path("ped2.tsv"), "--samples", path("out", "samples"),
+    "--calls", path("out", "calls"), "--counts", path("out", "counts"), "--label", "mt_t",
+    "--out-prefix", path("out", "FAM2.mt_t"))
+trans2 = {(r["pos"], r["sample"]): r for r in read(path("out", "FAM2.mt_t.transmission.tsv"))}
+t = trans2[("9471", "KID2")]
+check("lost from a cell-line mother", (t["transmission"], t["transmission_flags"]), ("uncertain", "mother_not_ok"))
+t = trans2[("15226", "KID2")]
+check("gained against a cell-line mother", (t["transmission"], t["transmission_flags"]), ("uncertain", "mother_not_ok"))
+check("inherited kept", trans2[("750", "KID2")]["transmission"], "inherited")
 
 if failures:
     print("\n".join(f"FAIL {f}" for f in failures))

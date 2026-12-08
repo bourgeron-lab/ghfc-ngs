@@ -1121,8 +1121,10 @@ chrM is rCRS, as in GRCh38). The step is report-only. Every task runs in `fcliqu
   chr20:30-40 Mb's.
 - **Heteroplasmy tiers.** A heterozygous NUMT read mapped to chrM shows at about 1 / (1 + mtCN),
   so each sample has a NUMT floor of max(1%, 3 / (1 + mtCN)). An allele is `HOM` at 95% or more,
-  `HET` at max(5%, floor) or more, `LOW` from the floor to 5%, `below_floor` under it. `LOW` is
-  written and used by nothing until it is calibrated on the cohort's trios.
+  `HET` at max(5%, floor) or more, `LOW` from the floor to 5%, `below_floor` under it. A call
+  with under 10 alt reads, or a heteroplasmy at under 100 reads, is `below_floor` and flagged
+  `low_support`: Mutect2 gives a level even to one read. `LOW` is written and used by nothing
+  until it is calibrated on the cohort's trios.
 - **Sample status**, the first that applies (all in `status_flags`): `CONTAMINATED` (haplocheck
   finds two mtDNA haplotypes mixed at more than 2%), `CELL_LINE` (1 EBV genome per cell or more),
   `LOW_DEPTH` (median chrM depth under 100), `LOW_MTCN` (under 50: NUMT reads reach 15%),
@@ -1136,7 +1138,10 @@ chrM is rCRS, as in GRCh38). The step is report-only. Every task runs in `fcliqu
   member carries at the `LOW` tier or more, with the member's level (from its counts when it has
   no call), and for a child the mother's level, the shift and a class: `inherited`, `de_novo`
   (5% or more, the mother under 1% at 100 reads or more), `uncertain`, `lost`, `no_mother`. A
-  de novo allele the father carries is flagged `father_carrier`.
+  `de_novo` or `lost` is `uncertain` instead when its call is filtered by GATK or flagged
+  (`doubtful_call`), or when the child or the mother is not `OK` (`sample_not_ok`,
+  `mother_not_ok`: a cell line's heteroplasmies drift in culture). A child-only heteroplasmy the
+  father carries is flagged `father_carrier`.
 - **Per cohort:** `cohorts/<cohort_name>/mito/<cohort_name>.<label>.{samples,sites,artefacts,inputs}.tsv`.
   Every sample's metrics with its family, founder status and lineage checks; `HYPERMUTATED` for
   an `OK` sample with more heteroplasmies than max(20, the median + 10 scaled MADs). Per allele,

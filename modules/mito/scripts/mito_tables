@@ -32,12 +32,14 @@ sample
       shows at about 1/(1 + mtCN) (Laricchia 2022); 3x removed 94% of NUMT false positives in
       Watson 2026.
     - Tier of each allele: HOM at HOM_LEVEL or more; HET at max(HET_LEVEL, floor) or more; LOW
-      from max(MIN_LEVEL, floor) to HET_LEVEL; below_floor under the floor. LOW is written and
-      used by nothing until the trio calibration.
+      from max(MIN_LEVEL, floor) to HET_LEVEL; below_floor under the floor, or with too few
+      reads (low_support: under MIN_ALT_READS alt reads, or a heteroplasmy at under
+      MIN_SITE_DEPTH reads; Mutect2 gives one read a level of 0.15). LOW is written and used by
+      nothing until the trio calibration.
     - Flags: artefact_site (gnomAD's artifact_prone_site positions, plus 3106 next to the 3107N
       of rCRS, Liu 2022), homopolymer (a non-homoplasmic SNV in 296-318, 512-526, 16178-16193:
       Battle 2022, Wang 2022), length_heteroplasmy (an indel in a poly-C tract, real and inherited:
-      Gupta 2023). Mutect2's own filters are kept in gatk_filter.
+      Gupta 2023), low_support. Mutect2's own filters are kept in gatk_filter.
     - Status, first that applies: CONTAMINATED (haplocheck YES above MAX_CONTAMINATION: two
       mtDNA haplotypes mixed), CELL_LINE (EBV_CELL_LINE EBV genomes per cell, as genomeqc),
       LOW_DEPTH (median realigned chrM depth under MIN_DEPTH), LOW_MTCN (under MIN_MTCN: NUMT
@@ -60,8 +62,12 @@ family
       inherited (mother at MIN_LEVEL or more), de_novo (child at HET_LEVEL or more, mother under
       MIN_LEVEL at MIN_SITE_DEPTH reads), uncertain (a lower child level, or a mother with too
       few reads), lost (the mother carries it at HET_LEVEL or more, the child under MIN_LEVEL),
-      no_mother. father_level is a control: a de novo call the father carries is flagged
-      father_carrier. Indels not called in a member are read from all deletions or insertions
+      no_mother. A de_novo or lost that rests on a call Mutect2 filtered or flagged (artefact_site,
+      homopolymer, length_heteroplasmy, low_support) is uncertain, flagged doubtful_call; one
+      whose child or mother is not OK (a cell line drifts in culture) is uncertain, flagged
+      sample_not_ok or mother_not_ok. father_level is a control: a child-only heteroplasmy
+      (de_novo or uncertain) the father carries is flagged father_carrier, as paternal leakage
+      or a shared artefact would be. Indels not called in a member are read from all deletions or insertions
       that start after the anchor base, of any length.
 
 cohort
@@ -104,6 +110,11 @@ MAX_CONTAMINATION = 0.02
 MIN_DEPTH = 100
 MIN_SITE_DEPTH = 100
 NOT_CALLABLE_DEPTH = 20
+MIN_ALT_READS = 10
+# Sample statuses whose heteroplasmies a transmission class can rest on (HYPERMUTATED is set later)
+USABLE_STATUSES = {"OK", "HYPERMUTATED"}
+# Call flags that make a child-only heteroplasmy uncertain rather than de novo
+DOUBTFUL_FLAGS = {"artefact_site", "homopolymer", "length_heteroplasmy", "low_support"}
 HYPER_MIN = 20
 HYPER_MADS = 10
 RECURRENT_SHARE = 0.01
@@ -234,9 +245,19 @@ def numt_floor(mtcn):
     return max(MIN_LEVEL, NUMT_K / (1.0 + mtcn))
 
 
-def tier_of(level, floor):
+def low_support(level, alt_reads, depth):
+    """A call too few reads stand behind: under MIN_ALT_READS alt reads, or a heteroplasmy at
+    under MIN_SITE_DEPTH reads (Mutect2 gives a level, from its local reads, even to one read)."""
+    if alt_reads is not None and alt_reads < MIN_ALT_READS:
+        return True
+    return level is not None and level < HOM_LEVEL and depth is not None and depth < MIN_SITE_DEPTH
+
+
+def tier_of(level, floor, alt_reads=None, depth=None):
     if level is None:
         return "not_called"
+    if low_support(level, alt_reads, depth):
+        return "below_floor"
     if level >= HOM_LEVEL:
         return "HOM"
     if level >= max(HET_LEVEL, floor):
@@ -246,9 +267,9 @@ def tier_of(level, floor):
     return "below_floor"
 
 
-def call_flags(pos, ref, alt, tier):
+def call_flags(pos, ref, alt, tier, support_low=False):
     vtype = variant_type(ref, alt)
-    flags = []
+    flags = ["low_support"] if support_low else []
     if pos in ARTEFACT_SITES:
         flags.append("artefact_site")
     if vtype == "snv" and tier != "HOM" and in_ranges(pos, HOMOPOLYMER_RANGES):
@@ -495,12 +516,14 @@ def cmd_sample(args):
     for pos, ref, alt, level, alt_reads, depth, gatk_filter in read_calls_vcf(args.vcf):
         if level is None or level < MIN_LEVEL:
             continue
-        tier = tier_of(level, floor)
+        tier = tier_of(level, floor, alt_reads, depth)
+        support_low = low_support(level, alt_reads, depth)
         region, gene, kind = locus(pos)
         rows.append({
             "pos": pos, "ref": ref, "alt": alt, "variant_type": variant_type(ref, alt), "region": region,
             "gene": gene, "locus_class": kind, "level": level, "alt_reads": alt_reads, "depth": depth,
-            "tier": tier, "gatk_filter": gatk_filter, "flags": ",".join(call_flags(pos, ref, alt, tier)) or ".",
+            "tier": tier, "gatk_filter": gatk_filter,
+            "flags": ",".join(call_flags(pos, ref, alt, tier, support_low)) or ".",
         })
     rows.sort(key=lambda r: (r["pos"], r["ref"], r["alt"]))
 
@@ -683,8 +706,10 @@ def cmd_family(args):
                    "mother": mother, "sample_status": m.status, "numt_floor": m.floor, "called": "yes" if called else "no",
                    "tier": tier, "level": level, "alt_reads": alt_reads, "depth": depth, "gatk_filter": gatk_filter,
                    "flags": flags, "transmission": ".", "transmission_flags": "."}
+            tflags = []
             if mother in members:
-                _, mtier, mlevel, malt, mdepth, _, _ = members[mother].observe(pos, ref, alt)
+                mom = members[mother]
+                _, mtier, mlevel, malt, mdepth, mfilter, mflags = mom.observe(pos, ref, alt)
                 row.update(mother_level=mlevel, mother_alt_reads=malt, mother_depth=mdepth)
                 if level is not None and mlevel is not None:
                     row["shift"] = level - mlevel
@@ -694,17 +719,35 @@ def cmd_family(args):
                         row["transmission"] = "inherited"
                     elif (mdepth or 0) >= MIN_SITE_DEPTH and (level or 0) >= HET_LEVEL:
                         row["transmission"] = "de_novo"
+                        # Only a clean call of a usable sample against a usable mother is de novo
+                        if gatk_filter != "PASS" or DOUBTFUL_FLAGS & set(flags.split(",")):
+                            row["transmission"] = "uncertain"
+                            tflags.append("doubtful_call")
                     else:
                         row["transmission"] = "uncertain"
-                elif mtier in ("HOM", "HET") and (depth or 0) >= MIN_SITE_DEPTH and (level or 0) < MIN_LEVEL:
+                elif (mtier in ("HOM", "HET") and (depth or 0) >= MIN_SITE_DEPTH and (level or 0) < MIN_LEVEL):
                     row["transmission"] = "lost"
+                    if mfilter != "PASS" or DOUBTFUL_FLAGS & set(mflags.split(",")):
+                        row["transmission"] = "uncertain"
+                        tflags.append("doubtful_call")
+                # A heteroplasmy gained or lost says nothing when either side's heteroplasmies are
+                # unusable (a cell line drifts in culture; a contamination adds a second haplotype)
+                if row["transmission"] in ("de_novo", "lost"):
+                    if m.status not in USABLE_STATUSES:
+                        tflags.append("sample_not_ok")
+                    if mom.status not in USABLE_STATUSES:
+                        tflags.append("mother_not_ok")
+                    if {"sample_not_ok", "mother_not_ok"} & set(tflags):
+                        row["transmission"] = "uncertain"
             else:
                 row["transmission"] = "no_mother" if tier in ("HOM", "HET", "LOW") else "."
             if father in members:
                 flevel = members[father].observe(pos, ref, alt)[2]
                 row["father_level"] = flevel
-                if row["transmission"] == "de_novo" and flevel is not None and flevel >= MIN_LEVEL:
-                    row["transmission_flags"] = "father_carrier"
+                if row["transmission"] in ("de_novo", "uncertain") and tier in ("HET", "LOW") \
+                        and flevel is not None and flevel >= MIN_LEVEL:
+                    tflags.append("father_carrier")
+            row["transmission_flags"] = ",".join(tflags) or "."
             trans.append(row)
 
     write_tsv(f"{args.out_prefix}.lineage.tsv", LINEAGE_COLUMNS, lineage)
