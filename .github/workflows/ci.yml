@@ -97,13 +97,16 @@ jobs:
       - run: tests/lib/run.sh
 
   nextflow:
-    name: Nextflow ${{ matrix.nextflow }} (config, validation, stub DAG)
+    # Two jobs for each version, as the stub runs are most of the time CI takes: what a run must
+    # refuse (validation), and the runs on the fake cohort, each on the tree of the one before (passes)
+    name: Nextflow ${{ matrix.nextflow }}, ${{ matrix.part }} (stub runs)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         nextflow: ["24.10.5", "25.10.4"]
+        part: [validation, passes]
     env:
       NXF_VER: ${{ matrix.nextflow }}
       NXF_ANSI_LOG: "false"
@@ -124,11 +127,11 @@ jobs:
           echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
       - run: nextflow -version
       - name: Stub runs
-        run: STUB_OUT="${RUNNER_TEMP}/stub" tests/stub/run.sh
+        run: STUB_OUT="${RUNNER_TEMP}/stub" tests/stub/run.sh ${{ matrix.part }}
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
-          name: stub-nextflow-${{ matrix.nextflow }}
+          name: stub-nextflow-${{ matrix.nextflow }}-${{ matrix.part }}
           path: |
             ${{ runner.temp }}/stub/**/.nextflow.log
             ${{ runner.temp }}/stub/**/reports/trace*.txt

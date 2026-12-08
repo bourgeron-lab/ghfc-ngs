@@ -54,7 +54,10 @@
 #
 # A change that means to alter which tasks run regenerates the lists; review their diff:
 #
-#   tests/stub/run.sh [--update]
+#   tests/stub/run.sh [--update] [validation|passes]
+#
+# With `validation`, part 1 alone; with `passes`, everything from part 2 on. CI runs the two as
+# separate jobs. The fixture is prepared the same way for both, so each sees what a whole run does.
 #
 # Uses `nextflow` from PATH (NEXTFLOW to override) and honours NXF_VER through the launcher.
 # Works in STUB_OUT, a fresh temporary directory by default, kept for inspection.
@@ -66,7 +69,14 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "${here}/../.." && pwd)
 nextflow=${NEXTFLOW:-nextflow}
 update=0
-[[ "${1:-}" == --update ]] && update=1
+part=all
+for arg in "$@"; do
+    case "${arg}" in
+        --update) update=1 ;;
+        validation|passes) part=${arg} ;;
+        *) echo "usage: tests/stub/run.sh [--update] [validation|passes]" >&2; exit 2 ;;
+    esac
+done
 
 out=${STUB_OUT:-$(mktemp -d "${TMPDIR:-/tmp}/ghfc-ngs-stub.XXXXXX")}
 rm -rf "${out}"
@@ -78,6 +88,20 @@ base="${out}/fixture/base.yml"
 fixture="${out}/fixture"
 
 fail=0
+
+finish() {
+    if (( fail )); then
+        echo "stub runs FAILED - logs in ${out}"
+        exit 1
+    fi
+    echo "stub runs passed"
+    exit 0
+}
+
+# Whether the runs of part 1 are started: not with `passes`, where what part 1 leaves in the
+# fixture is still prepared. Set again after part 1, for the refusals the passes make.
+launching=1
+[[ "${part}" == passes ]] && launching=0
 
 # A params file: the fixture's base plus the given YAML lines
 params() {
@@ -127,6 +151,7 @@ refusal_names=()
 refusal_messages=()
 start_refusal() {
     local name=$1 message=$2 file=$3
+    (( launching )) || return 0
     local dir="${out}/validation/${name}" log="${out}/validation_${name}.out"
     mkdir -p "${dir}"
     slot
@@ -168,7 +193,7 @@ refusals_report() {
     refusal_messages=()
 }
 
-echo "=== validation (${jobs_max} at a time)"
+(( launching )) && echo "=== validation (${jobs_max} at a time)"
 v=("${valid_scenario[@]}")
 expect_refusal no_cohort_name "cohort_name parameter is required" "${v[1]}" "${v[2]}" "${v[3]}"
 expect_refusal invalid_step "Invalid steps specified: bogus" "${v[0]}" 'steps: ["alignment", "bogus"]' "${v[2]}" "${v[3]}"
@@ -269,6 +294,7 @@ cluster_excludes=()
 expect_cluster_options() {
     local name=$1 exclude=$2 line=$3; shift 3
     local file log="${out}/cluster_${name}.out" sbatch="${out}/cluster_${name}.sbatch"
+    (( launching )) || return 0
     file=$(params "cluster_${name}" "${valid_scenario[@]}" "${line}")
     mkdir -p "${out}/cluster/${name}"
     slot
@@ -305,8 +331,10 @@ expect_cluster_options command_line "maestro-1096,maestro-1082" '' --exclude_nod
 expect_cluster_options yaml_list "maestro-1096,maestro-1082" 'exclude_nodes: ["maestro-1096", "maestro-1082"]'
 
 refusals_report
-echo "=== cluster options"
+(( launching )) && echo "=== cluster options"
 cluster_options_report
+[[ "${part}" == validation ]] && finish
+launching=1
 
 # --- 2. and 3. stub runs ------------------------------------------------------------------
 
@@ -749,8 +777,4 @@ expect_refusal pedigree_conflicts_fail "another cohort lists with other rows, an
     "${valid_scenario[@]}" 'pedigree_conflicts: "fail"'
 refusals_report
 
-if (( fail )); then
-    echo "stub runs FAILED - logs in ${out}"
-    exit 1
-fi
-echo "stub runs passed"
+finish
