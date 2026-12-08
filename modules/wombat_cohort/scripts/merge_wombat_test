@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+
+# Self-contained check of merge_wombat.
+#
+# Synthetic family tables in a temporary directory. Asserts that tables with one header are
+# appended as before, that a family without columns adds nothing wherever it stands in the
+# list, that tables with different headers are merged by column name with every value under
+# its own column, and that a damaged table or an empty list is refused. Needs only bash and awk.
+#
+#   modules/wombat_cohort/scripts/merge_wombat_test
+
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+merge="${here}/merge_wombat"
+work=$(mktemp -d)
+trap 'rm -rf "${work}"' EXIT
+cd "${work}"
+
+fail=0
+check() {
+    local name=$1 expected=$2 actual=$3
+    if [[ "${expected}" == "${actual}" ]]; then
+        echo "  ok    ${name}"
+    else
+        echo "  FAIL  ${name}"; fail=1
+        diff <(printf '%s\n' "${expected}") <(printf '%s\n' "${actual}") | sed 's/^/        /' || true
+    fi
+}
+
+printf '#CHROM\tPOS\tsample\tfather\n1\t100\tKID1\tDAD1\n1\t200\tKID1\tDAD1\n' > FAM1.t.tsv
+printf '#CHROM\tPOS\tsample\tfather\n2\t300\tKID2\tDAD2\n' > FAM2.t.tsv
+printf '\n' > FAM3.t.tsv                                   # no columns: nothing to report
+printf '#CHROM\tPOS\tsample\tfather\n' > FAM4.t.tsv        # columns, no row
+
+# --- one header ---------------------------------------------------------------------------
+printf '%s\n' FAM1.t.tsv FAM2.t.tsv FAM4.t.tsv > list
+"${merge}" list out.tsv 2> err
+check "one header: the header once, then every row in list order" \
+    "$(printf '#CHROM\tPOS\tsample\tfather\n1\t100\tKID1\tDAD1\n1\t200\tKID1\tDAD1\n2\t300\tKID2\tDAD2')" "$(cat out.tsv)"
+check "one header: nothing on stderr" "" "$(cat err)"
+
+printf '%s\n' FAM3.t.tsv FAM1.t.tsv FAM2.t.tsv > list
+"${merge}" list out.tsv 2> err
+check "a family without columns first in the list is not the header" \
+    "$(printf '#CHROM\tPOS\tsample\tfather\n1\t100\tKID1\tDAD1\n1\t200\tKID1\tDAD1\n2\t300\tKID2\tDAD2')" "$(cat out.tsv)"
+check "a family without columns is not a different header" "" "$(cat err)"
+
+printf '%s\n' FAM3.t.tsv > list
+"${merge}" list out.tsv
+check "only families without columns: a table without columns" "" "$(cat out.tsv)"
+
+# --- different headers --------------------------------------------------------------------
+# An older table: other names for the last columns. A newer one: columns added at the end.
+printf '#CHROM\tPOS\tsample\tfather\tfather_id\tsex_right\n3\t400\tKID5\tDAD5\tDAD5\t1\n' > FAM5.t.tsv
+printf '#CHROM\tPOS\tsample\tfather\tacmg_freq\tacmg_points_auto\n4\t500\tKID6\tDAD6\tabsent\t4\n4\t600\tKID6\tDAD6\trare\t\n' > FAM6.t.tsv
+printf '%s\n' FAM1.t.tsv FAM3.t.tsv FAM5.t.tsv FAM6.t.tsv > list
+"${merge}" list out.tsv 2> err
+check "different headers: every column, each value under its own" \
+    "$(printf '#CHROM\tPOS\tsample\tfather\tfather_id\tsex_right\tacmg_freq\tacmg_points_auto\n1\t100\tKID1\tDAD1\t\t\t\t\n1\t200\tKID1\tDAD1\t\t\t\t\n3\t400\tKID5\tDAD5\tDAD5\t1\t\t\n4\t500\tKID6\tDAD6\t\t\tabsent\t4\n4\t600\tKID6\tDAD6\t\t\trare\t')" "$(cat out.tsv)"
+check "different headers: every row has the header's number of fields" "8" \
+    "$(awk -F'\t' '{print NF}' out.tsv | sort -u | tr '\n' ' ' | sed 's/ $//')"
+if grep -q 'different headers' err && grep -q 'acmg_freq: not in 2 of the tables with columns' err \
+        && grep -q 'father_id: not in 2 of the tables with columns' err; then
+    echo "  ok    different headers: said on stderr, with the columns some tables lack"
+else
+    echo "  FAIL  different headers: stderr was:"; sed 's/^/        /' err; fail=1
+fi
+
+# The same columns in another order are another header, and are put back in place
+printf 'POS\t#CHROM\tfather\tsample\n700\t5\tDAD7\tKID7\n' > FAM7.t.tsv
+printf '%s\n' FAM2.t.tsv FAM7.t.tsv > list
+"${merge}" list out.tsv 2> /dev/null
+check "columns in another order are put under their names" \
+    "$(printf '#CHROM\tPOS\tsample\tfather\n2\t300\tKID2\tDAD2\n5\t700\tKID7\tDAD7')" "$(cat out.tsv)"
+
+# --- refusals -----------------------------------------------------------------------------
+printf '#CHROM\tPOS\tsample\tfather\tacmg_freq\n6\t800\tKID8\n' > FAM8.t.tsv
+printf '%s\n' FAM1.t.tsv FAM8.t.tsv > list
+if "${merge}" list out.tsv 2> err; then
+    echo "  FAIL  a row shorter than its own header was merged"; fail=1
+elif grep -q 'FAM8.t.tsv: row 2 has 3 fields, its header 5' err; then
+    echo "  ok    a row shorter than its own header is refused, and named"
+else
+    echo "  FAIL  a short row was refused without naming it:"; sed 's/^/        /' err; fail=1
+fi
+
+: > list
+if "${merge}" list out.tsv 2> /dev/null; then
+    echo "  FAIL  an empty list was merged"; fail=1
+else
+    echo "  ok    an empty list is refused"
+fi
+
+if (( fail )); then echo "merge_wombat: FAILED"; exit 1; fi
+echo "merge_wombat: all checks passed"

@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+
+# Merges the family Wombat tables of one config into the cohort table.
+#
+#   merge_wombat <file list> <output>
+#
+# The file list names one family table per line. A family with nothing to report has a table
+# without columns (an empty first line): it adds nothing, and is not a header.
+#
+# When every table has the same header, the output is that header and every table's rows, in
+# the order of the list. This is the usual case, and what the merge always did.
+#
+# Tables built at different times can have different columns: pywombat versions name the trio
+# columns differently, and wombat_acmg_ruleset adds the acmg_* columns. Appending such rows
+# under the first table's header shifts or truncates them, silently. They are merged by column
+# name instead: the output has every column, in the order first met, and a table leaves empty
+# the columns it does not have. What differed is written to stderr.
+#
+# A row that does not have as many fields as its own table's header is refused: that table is
+# damaged, and no layout of the cohort table is right for it.
+#
+# Needs bash, awk, head, tail and sort only: the task runs in a bare ubuntu image.
+
+set -euo pipefail
+
+if (( $# != 2 )); then
+    echo "usage: merge_wombat <file list> <output>" >&2
+    exit 2
+fi
+list=$1
+out=$2
+
+if [[ ! -s "${list}" ]]; then
+    echo "ERROR: no family Wombat table to merge" >&2
+    exit 1
+fi
+
+# The distinct headers, and how many tables have each
+headers=$(mktemp)
+trap 'rm -f "${headers}"' EXIT
+while IFS= read -r table; do
+    head -n 1 "${table}"
+done < "${list}" | awk 'length($0) > 0' | sort | uniq -c > "${headers}"
+distinct=$(wc -l < "${headers}" | tr -d ' ')
+
+if (( distinct == 0 )); then
+    # Every family's table is without columns: so is the cohort's
+    echo > "${out}"
+    exit 0
+fi
+
+if (( distinct == 1 )); then
+    # One header: it, then every table's rows
+    sed -E 's/^ *[0-9]+ //' "${headers}" > "${out}"
+    while IFS= read -r table; do
+        tail -n +2 "${table}"
+    done < "${list}" >> "${out}"
+    exit 0
+fi
+
+awk -F'\t' -v OFS='\t' -v list="${list}" -v out="${out}" '
+BEGIN {
+    # First pass: every table header, and the union of their columns in the order first met
+    while ((getline table < list) > 0) {
+        tables[++n_tables] = table
+        if ((getline header < table) <= 0) header = ""
+        close(table)
+        if (header == "") continue
+        n = split(header, names, "\t")
+        width[table] = n
+        if (!(header in seen_header)) { seen_header[header] = 1; first_with[header] = table }
+        for (i = 1; i <= n; i++) {
+            if (!(names[i] in column)) { column[names[i]] = ++n_columns; column_name[n_columns] = names[i] }
+            position[table, i] = column[names[i]]
+            has[table, column[names[i]]] = 1
+        }
+    }
+    close(list)
+
+    line = column_name[1]
+    for (c = 2; c <= n_columns; c++) line = line OFS column_name[c]
+    print line > out
+
+    # Second pass: each row laid out by column name
+    for (t = 1; t <= n_tables; t++) {
+        table = tables[t]
+        if (!(table in width)) continue
+        row = 0
+        while ((getline record < table) > 0) {
+            if (++row == 1) continue
+            n = split(record, fields, "\t")
+            if (n != width[table]) {
+                printf "ERROR: %s: row %d has %d fields, its header %d\n", table, row, n, width[table] > "/dev/stderr"
+                exit 1
+            }
+            for (c = 1; c <= n_columns; c++) cell[c] = ""
+            for (i = 1; i <= n; i++) cell[position[table, i]] = fields[i]
+            line = cell[1]
+            for (c = 2; c <= n_columns; c++) line = line OFS cell[c]
+            print line > out
+        }
+        close(table)
+    }
+
+    # What differed, for the task log
+    printf "WARNING: the family tables have different headers; merged by column name into %d columns\n", n_columns > "/dev/stderr"
+    for (c = 1; c <= n_columns; c++) {
+        lacking = 0
+        for (t = 1; t <= n_tables; t++) if ((tables[t] in width) && !((tables[t], c) in has)) lacking++
+        if (lacking) printf "  %s: not in %d of the tables with columns\n", column_name[c], lacking > "/dev/stderr"
+    }
+}'

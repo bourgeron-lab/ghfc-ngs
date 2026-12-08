@@ -340,7 +340,7 @@ The pipeline supports twenty-one main steps that must be explicitly listed in th
 - **`deepvariant_family`**: Family-based joint calling using GLnexus, followed by normalization and pedigree extraction. Produces family VCF/BCF files and family-specific pedigree files.
 - **`annotation`**: Multi-step annotation workflow including gnomAD frequency annotation, rare/common variant filtering, VEP annotation, and additional bcftools annotations. Produces separate rare and common variant files.
 - **`wombat`**: PyWombat variant filtering and prioritization using custom YAML configurations. Converts BCF to TSV and runs user-defined filtering rules.
-- **`wombat_cohort`**: Concatenates every family's Wombat results into one cohort table per configuration.
+- **`wombat_cohort`**: Concatenates every family's Wombat results into one cohort table per configuration. Family tables whose headers differ (built by other pywombat versions, or with and without `wombat_acmg_ruleset`) are merged by column name, a table leaving empty the columns it lacks.
 - **`snvs_cohort`**: Merges every family's common variants into one cohort-level BCF. It used to merge the Wombat results as well; list `wombat_cohort` for those.
 - **`wisecondorx`**: CNV/SV calling using WisecondorX. Includes NPZ conversion, prediction, family/cohort merging, and gene annotation.
 - **`extractor`**: Extract specific variants from TSV lists across family BCFs, Wombat outputs, or individual gVCFs. Supports GRCh37→GRCh38 liftover.
