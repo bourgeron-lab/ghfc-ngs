@@ -83,6 +83,18 @@ class FamilyPedigree {
         return InputsSnapshot.render(header, withoutPhenotype(rows))
     }
 
+    /**
+     * Whether a Wombat table on disk is the one this run would build. With an inputs snapshot
+     * beside it, when the snapshot is this run's (snapshotSame). A table from before the
+     * snapshots has none: it is taken as built from the family's own pedigree file (legacySame:
+     * that file holds the cohort's rows), and it was built before any ACMG ruleset was recorded,
+     * so it never is the table of a run that sets one.
+     */
+    static boolean wombatTableCurrent(boolean hasSnapshot, boolean snapshotSame, boolean legacySame, String acmgRuleset = null) {
+        if (hasSnapshot) return snapshotSame
+        return legacySame && !acmgRuleset?.trim()
+    }
+
     /** The rows without their phenotype: what pywombat reads, and what the snapshot records. */
     static List<List<String>> withoutPhenotype(List<List<String>> rows) {
         return rows.collect { it.take(5) }
