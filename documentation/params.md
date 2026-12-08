@@ -661,11 +661,22 @@ byte, so the files are those a whole call would write.
   karyotype. The others are counted with the reason. Only upgrades: a sample recorded haploid
   is never called again because its coverage or its pedigree row now says otherwise; that is
   reported, and settled by hand.
-- **The checks** (`modules/deepvariant_sample/scripts/sex_splice`). The new call must be the old
-  one made again: the same variant records, the same genotypes in the PARs, the same bases
-  covered. No heterozygous genotype may be left outside the PARs on a haploid contig. The files
-  written must hold, contig by contig, exactly the records they were built from. Any failure
-  stops that sample, and its files are untouched.
+- **The checks** (`modules/deepvariant_sample/scripts/sex_splice`). No heterozygous genotype
+  may be left outside the PARs on a haploid contig. The files written must hold, contig by
+  contig, exactly the records they were built from. Any failure stops that sample, and its
+  files are untouched.
+- **A refused sample.** The new call must also be the old one made again, exactly: the same
+  variant records on chrX and chrY, the same genotypes wherever both calls are diploid (the
+  PARs, and the whole of a contig called again diploid), the same bases covered. DeepVariant
+  gives the same records from the same reads, so one record of difference says the gVCF was
+  not called from the CRAM the sample has now: a sample aligned again after its call, most
+  often. Splicing would join two calls of different reads, so nothing is spliced. The sample
+  keeps its files, the run goes on with the others and says so, and
+  `<barcode>.sexrecall.refused.json` is written beside the gVCF with the reasons and the
+  counts. The plan does not call a refused sample again (`not for 1 refused by an earlier
+  re-call` in the summary, the barcodes in a warning): the same reads would give the same
+  answer. Such a sample is consistent again after a whole call from its CRAM; to have the
+  re-call tried once more, remove the file.
 - **In place, safely** (`DEEPVARIANT_SEX_PROMOTE`). The new files are copied beside the old
   ones, checked, then renamed over them, index first removed: a reader has the old file or the
   new one, never a part, and an interrupted replacement is redone to the same result. This is
@@ -674,7 +685,8 @@ byte, so the files are those a whole call would write.
 - **What it leaves.** `<barcode>.ploidy.json` (`made_by: sex_recall`),
   `<barcode>.sexrecall.report.json` (counts and concordances), and
   `<barcode>.sexchr_before.vcf.gz`, the old variant records of chrX and chrY (a few MB; their
-  gVCF records are not kept, a diploid call of the two contigs gives them again exactly). The
+  gVCF records are not kept, a diploid call of the two contigs gives them again exactly, which
+  is what the splice has just checked). The
   gVCF and VCF headers gain a `##ghfc_ngs_sex_recall=` line. The VAF bedgraph is made again.
 - **What follows by itself:** the `freq` masks and shares, on the next run (a mask older than
   its gVCF is remade). **What does not:** the family's joint call, and existing SVengers calls.

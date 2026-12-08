@@ -1161,6 +1161,7 @@ All sample and family output paths include two shard levels (`{S1}/{S2}`) comput
 - **Individual VCF files**: `${data}/samples/{S1}/{S2}/${barcode}/deepvariant/${barcode}.vcf.gz`
 - **Individual gVCF files**: `${data}/samples/{S1}/{S2}/${barcode}/deepvariant/${barcode}.g.vcf.gz`
 - **After a chrX and chrY re-call**: `${barcode}.sexrecall.report.json` and `${barcode}.sexchr_before.vcf.gz` (and `.tbi`) beside them, the splice's report and the old variant records of the two contigs
+- **After a refused chrX and chrY re-call**: `${barcode}.sexrecall.refused.json` alone, the reasons and the counts; the gVCF and VCF are the ones from before, and the sample is not called again while the file is there
 - **Ploidy record**: `${barcode}.ploidy.json` beside them - `haploid_contigs` (the contigs of chrX and chrY called haploid, empty for a diploid call), `karyotype`, `chrX_ratio`, `chrY_ratio`, `pedigree_sex`, `qc_flags`, `evidence`, `reason` and `made_by`
 - **VCF indices**: `*.vcf.gz.tbi` and `*.g.vcf.gz.tbi`
 - **VAF bedgraph files**: `${data}/samples/{S1}/{S2}/${barcode}/sequences/${barcode}.vaf.bedgraph.gz`

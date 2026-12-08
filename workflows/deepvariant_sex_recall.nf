@@ -7,6 +7,10 @@
  * The rest of the genome is not called again: a regional DeepVariant call gives, on its
  * contigs, the records of a whole-genome call, so the spliced files are the ones a whole call
  * would write. Only the samples the plan lists come here (main.nf, deepvariant_sex_recall).
+ *
+ * That holds for a gVCF called from the CRAM the sample has now. One that was not (a sample
+ * aligned again after its call) shows in the new call, which is then not the old one made
+ * again: the splice refuses it, the sample keeps its files, and the others go on.
  */
 
 // Include modules
@@ -69,6 +73,14 @@ workflow DEEPVARIANT_SEX_RECALL {
             tuple(barcode, [vcf, vcf_tbi, gvcf, gvcf_tbi], old, decisions[barcode])
         }
     DEEPVARIANT_SEX_SPLICE(splice_input, par_bed, splice_script)
+
+    // A sample whose new call is not its old one made again is left as it is, with the reasons
+    // beside its gVCF: said here, since its task ends well and nothing else follows from it
+    DEEPVARIANT_SEX_SPLICE.out.refused.subscribe { barcode, record ->
+        def reasons = Karyotype.refusal(record.toString())
+        log.warn "chrX and chrY of ${barcode} are left as they are: the new call is not the old one made again (${reasons ?: 'see the record'}). " +
+            "Its gVCF was not called from the CRAM it has now. ${barcode}.sexrecall.refused.json is beside its gVCF, and it is not called again while that file is there."
+    }
 
     // =====================================================================
     // Step 3: in place, and the record
