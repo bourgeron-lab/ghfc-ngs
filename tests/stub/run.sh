@@ -58,6 +58,7 @@
 #
 # Uses `nextflow` from PATH (NEXTFLOW to override) and honours NXF_VER through the launcher.
 # Works in STUB_OUT, a fresh temporary directory by default, kept for inspection.
+# The validation runs go STUB_JOBS at a time, one per processor by default.
 
 set -euo pipefail
 
@@ -106,24 +107,68 @@ valid_scenario=(
 
 # --- 1. validation ------------------------------------------------------------------------
 
+# The refusals, and the cluster-options runs after them, are independent of one another and
+# publish nothing: they are launched STUB_JOBS at a time (one per processor by default, 8 at
+# most), each in a launch directory of its own, and reported in the order they were given once
+# all have ended. Nextflow starts on one core and its optimising compiler only takes more, which
+# a run this short never earns back: it is left to its first tier here, so the runs scale.
+jobs_max=${STUB_JOBS:-$(getconf _NPROCESSORS_ONLN 2> /dev/null || echo 2)}
+(( jobs_max > 8 )) && jobs_max=8
+(( jobs_max < 1 )) && jobs_max=1
+short_run_jvm="${NXF_JVM_ARGS:-} -XX:TieredStopAtLevel=1"
+
+# Waits for a free slot among the background runs
+slot() {
+    while (( $(jobs -rp | wc -l) >= jobs_max )); do sleep 0.2; done
+}
+
+# name | expected message | params file: the run is started, its exit status left in a file
+refusal_names=()
+refusal_messages=()
+start_refusal() {
+    local name=$1 message=$2 file=$3
+    local dir="${out}/validation/${name}" log="${out}/validation_${name}.out"
+    mkdir -p "${dir}"
+    slot
+    (
+        status=0
+        cd "${dir}" && NXF_JVM_ARGS="${short_run_jvm}" "${nextflow}" run "${root}/main.nf" -preview \
+            -params-file "${file}" -c "${here}/ci.config" > "${log}" 2>&1 || status=$?
+        echo "${status}" > "${out}/validation_${name}.status"
+    ) &
+    refusal_names+=("${name}")
+    refusal_messages+=("${message}")
+}
+
 # name | expected message | params lines (replacing the valid scenario's)
 expect_refusal() {
     local name=$1 message=$2; shift 2
-    local file log status=0
-    file=$(params "validation_${name}" "$@")
-    log="${out}/validation_${name}.out"
-    (cd "${out}" && "${nextflow}" run "${root}/main.nf" -preview -params-file "${file}" \
-        -c "${here}/ci.config" > "${log}" 2>&1) || status=$?
-    if (( status == 0 )); then
-        echo "  FAIL  validation ${name}: the run was accepted"; fail=1
-    elif ! grep -qF -- "${message}" "${log}"; then
-        echo "  FAIL  validation ${name}: refused, but without '${message}' (see ${log})"; fail=1
-    else
-        echo "  ok    validation ${name}"
-    fi
+    start_refusal "${name}" "${message}" "$(params "validation_${name}" "$@")"
 }
 
-echo "=== validation"
+# Every refusal started since the last report: waited for, then checked
+refusals_report() {
+    local i name message log status
+    wait
+    for (( i = 0; i < ${#refusal_names[@]}; i++ )); do
+        name=${refusal_names[i]}; message=${refusal_messages[i]}
+        log="${out}/validation_${name}.out"
+        status=$(cat "${out}/validation_${name}.status" 2> /dev/null || echo unknown)
+        if [[ "${status}" == 0 ]]; then
+            echo "  FAIL  validation ${name}: the run was accepted"; fail=1
+        elif [[ "${status}" == unknown ]]; then
+            echo "  FAIL  validation ${name}: the run left no exit status (see ${log})"; fail=1
+        elif ! grep -qF -- "${message}" "${log}"; then
+            echo "  FAIL  validation ${name}: refused, but without '${message}' (see ${log})"; fail=1
+        else
+            echo "  ok    validation ${name}"
+        fi
+    done
+    refusal_names=()
+    refusal_messages=()
+}
+
+echo "=== validation (${jobs_max} at a time)"
 v=("${valid_scenario[@]}")
 expect_refusal no_cohort_name "cohort_name parameter is required" "${v[1]}" "${v[2]}" "${v[3]}"
 expect_refusal invalid_step "Invalid steps specified: bogus" "${v[0]}" 'steps: ["alignment", "bogus"]' "${v[2]}" "${v[3]}"
@@ -202,23 +247,14 @@ expect_refusal minibwa_no_index "aligner is minibwa but its index is missing" "$
 # so this scenario's file has that line replaced rather than a second one added.
 haploid_file=$(params validation_haploid_reference "${v[@]}")
 sed "s#^ref: .*#ref: \"${fixture}/refs/small.fa\"#" "${haploid_file}" > "${haploid_file}.tmp" && mv "${haploid_file}.tmp" "${haploid_file}"
-haploid_status=0
-(cd "${out}" && "${nextflow}" run "${root}/main.nf" -preview -params-file "${haploid_file}" \
-    -c "${here}/ci.config" > "${out}/validation_haploid_reference.out" 2>&1) || haploid_status=$?
-if (( haploid_status == 0 )); then
-    echo "  FAIL  validation haploid_reference: the run was accepted"; fail=1
-elif ! grep -qF "is not GRCh38 (chrX 5000, chrY 3000)" "${out}/validation_haploid_reference.out"; then
-    echo "  FAIL  validation haploid_reference: refused, but not for the reference (see ${out}/validation_haploid_reference.out)"; fail=1
-else
-    echo "  ok    validation haploid_reference"
-fi
+start_refusal haploid_reference "is not GRCh38 (chrX 5000, chrY 3000)" "${haploid_file}"
 
 # --- cluster options ------------------------------------------------------------------------
 
 # The clusterOptions every task is submitted with, under the slurm profile: a fake sbatch records
 # the #SBATCH lines of the first task and refuses it, which ends the run there. Nothing is
 # published, so the fixture is still untouched for the stub runs below.
-mkdir -p "${out}/bin" "${out}/cluster"
+mkdir -p "${out}/bin"
 cat > "${out}/bin/sbatch" << 'SBATCH'
 #!/usr/bin/env bash
 for a in "$@"; do [[ -f "${a}" ]] && grep '^#SBATCH' "${a}" >> "${SBATCH_LOG:?}"; done
@@ -228,30 +264,49 @@ SBATCH
 chmod +x "${out}/bin/sbatch"
 
 # name | the --exclude= expected, empty for none | params lines | nextflow arguments...
+cluster_names=()
+cluster_excludes=()
 expect_cluster_options() {
     local name=$1 exclude=$2 line=$3; shift 3
-    local file log="${out}/cluster_${name}.out" sbatch="${out}/cluster_${name}.sbatch" options
+    local file log="${out}/cluster_${name}.out" sbatch="${out}/cluster_${name}.sbatch"
     file=$(params "cluster_${name}" "${valid_scenario[@]}" "${line}")
-    (cd "${out}/cluster" && PATH="${out}/bin:${PATH}" SBATCH_LOG="${sbatch}" "${nextflow}" run "${root}/main.nf" \
-        -stub-run -profile slurm -params-file "${file}" -c "${here}/slurm.config" "$@" > "${log}" 2>&1) || true
-    options=$(grep -h '^#SBATCH -p ' "${sbatch}" 2>/dev/null || true)
-    if [[ -z "${options}" ]]; then
-        echo "  FAIL  cluster options ${name}: no task reached sbatch (see ${log})"; fail=1
-    elif [[ "${options}" != *" --comment=ghfc-ngs:data/STUB "* ]]; then
-        echo "  FAIL  cluster options ${name}: no --comment=ghfc-ngs:data/STUB in: ${options}"; fail=1
-    elif [[ -z "${exclude}" && "${options}" == *--exclude* ]]; then
-        echo "  FAIL  cluster options ${name}: an --exclude with none asked for: ${options}"; fail=1
-    elif [[ -n "${exclude}" && "${options}" != *" --exclude=${exclude} "* ]]; then
-        echo "  FAIL  cluster options ${name}: no --exclude=${exclude} in: ${options}"; fail=1
-    else
-        echo "  ok    cluster options ${name}: ${options#\#SBATCH }"
-    fi
+    mkdir -p "${out}/cluster/${name}"
+    slot
+    (cd "${out}/cluster/${name}" && PATH="${out}/bin:${PATH}" SBATCH_LOG="${sbatch}" NXF_JVM_ARGS="${short_run_jvm}" \
+        "${nextflow}" run "${root}/main.nf" -stub-run -profile slurm -params-file "${file}" \
+        -c "${here}/slurm.config" "$@" > "${log}" 2>&1 || true) &
+    cluster_names+=("${name}")
+    cluster_excludes+=("${exclude}")
 }
 
-echo "=== cluster options"
+cluster_options_report() {
+    local i name exclude log sbatch options
+    wait
+    for (( i = 0; i < ${#cluster_names[@]}; i++ )); do
+        name=${cluster_names[i]}; exclude=${cluster_excludes[i]}
+        log="${out}/cluster_${name}.out"; sbatch="${out}/cluster_${name}.sbatch"
+        options=$(grep -h '^#SBATCH -p ' "${sbatch}" 2>/dev/null || true)
+        if [[ -z "${options}" ]]; then
+            echo "  FAIL  cluster options ${name}: no task reached sbatch (see ${log})"; fail=1
+        elif [[ "${options}" != *" --comment=ghfc-ngs:data/STUB "* ]]; then
+            echo "  FAIL  cluster options ${name}: no --comment=ghfc-ngs:data/STUB in: ${options}"; fail=1
+        elif [[ -z "${exclude}" && "${options}" == *--exclude* ]]; then
+            echo "  FAIL  cluster options ${name}: an --exclude with none asked for: ${options}"; fail=1
+        elif [[ -n "${exclude}" && "${options}" != *" --exclude=${exclude} "* ]]; then
+            echo "  FAIL  cluster options ${name}: no --exclude=${exclude} in: ${options}"; fail=1
+        else
+            echo "  ok    cluster options ${name}: ${options#\#SBATCH }"
+        fi
+    done
+}
+
 expect_cluster_options none "" ''
 expect_cluster_options command_line "maestro-1096,maestro-1082" '' --exclude_nodes maestro-1096,maestro-1082
 expect_cluster_options yaml_list "maestro-1096,maestro-1082" 'exclude_nodes: ["maestro-1096", "maestro-1082"]'
+
+refusals_report
+echo "=== cluster options"
+cluster_options_report
 
 # --- 2. and 3. stub runs ------------------------------------------------------------------
 
@@ -448,6 +503,7 @@ else
     echo "  ok    addfamily: snapshot snap1 of v2, with its two Wombat tables"
 fi
 expect_refusal freq_snapshot_exists "freq_snapshot 'snap1' exists" "${valid_scenario[@]}" 'freq_snapshot: "snap1"'
+refusals_report
 
 # The golden list holds these too, but it is regenerated by --update: this is the behaviour the
 # pass is for, so a list regenerated without it still fails
@@ -691,6 +747,7 @@ fi
 
 expect_refusal pedigree_conflicts_fail "another cohort lists with other rows, and pedigree_conflicts is fail" \
     "${valid_scenario[@]}" 'pedigree_conflicts: "fail"'
+refusals_report
 
 if (( fail )); then
     echo "stub runs FAILED - logs in ${out}"
