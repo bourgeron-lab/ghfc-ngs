@@ -95,6 +95,14 @@ Check.that('a file that is not a record says nothing: null, not diploid') {
     assert Karyotype.recorded(write('nokey.json', '{"sample": "S1"}'), false) == null
     assert Karyotype.recorded(write('empty.json', ''), false) == null
 }
+Check.that('a refused re-call: the file alone counts, and what it says is shown when it can be read') {
+    assert Karyotype.refusal(new File(dir, 'absent.refused.json').path) == null
+    assert Karyotype.refusal(write('r1.json', '{"sample": "S1", "refused": ["2 records only in the old call", "chrX: 10 bases"]}')) ==
+        '2 records only in the old call; chrX: 10 bases'
+    assert Karyotype.refusal(write('r2.json', '{"sample": "S1"}')) == ''
+    assert Karyotype.refusal(write('r3.json', 'not json')) == ''
+    assert Karyotype.refusal(write('r4.json', '[1]')) == ''
+}
 Check.that('a family record lists every member, sorted, with - for none') {
     assert Karyotype.familyRecord([KID: 'chrX,chrY', DAD: 'chrX,chrY', MUM: '', AUNT: null]) ==
         'sample\thaploid_contigs\nAUNT\t-\nDAD\tchrX,chrY\nKID\tchrX,chrY\nMUM\t-\n'
