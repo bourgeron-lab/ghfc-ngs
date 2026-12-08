@@ -3301,7 +3301,8 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
     // (wombat/inputs/<table>.inputs.tsv) records: an edit of a parent or a sex that keeps every
     // member rebuilds it, and so does setting, changing or removing wombat_acmg_ruleset. A table from
     // before the snapshots has none; it is taken as built from the family's pedigree file, which
-    // is what wombat read then, so it is done when that file holds the cohort's rows.
+    // is what wombat read then, so it is done when that file holds the cohort's rows and the run
+    // sets no ACMG ruleset: such a table was built without one.
     families.each { fid ->
         def fam_dir = Sharding.getFamilyDir(params.data, fid)
         // Check if BCF2PARQUET output exists
@@ -3323,7 +3324,8 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
                 def prefix = "${fid}.rare.${params.vep_config_name}.annotated.${config_name}"
                 def inputs_path = "${fam_dir}/wombat/inputs/${prefix}.inputs.tsv"
                 [exists: new File("${fam_dir}/wombat/${prefix}.tsv").exists(),
-                 same: new File(inputs_path).exists() ? InputsSnapshot.matches(inputs_path, snapshot) : legacy_same]
+                 same: FamilyPedigree.wombatTableCurrent(new File(inputs_path).exists(), InputsSnapshot.matches(inputs_path, snapshot),
+                                                         legacy_same, params.wombat_acmg_ruleset?.toString())]
             }
             pywombat_exist = tables.every { it.exists }
             pywombat_complete = tables.every { it.exists && it.same }

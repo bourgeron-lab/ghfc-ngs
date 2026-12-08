@@ -102,6 +102,19 @@ Check.that('setting, changing or removing the ACMG ruleset makes another wombat 
     assert FamilyPedigree.wombatSnapshot('FAM1', rows, 'acmg-svi-2025.1') != set
     assert FamilyPedigree.wombatSnapshot('FAM1', rows, ' acmg-svi-2024.1 ') == set
 }
+Check.that('a table with a snapshot is current when the snapshot is this run\'s, whatever the family file says') {
+    assert FamilyPedigree.wombatTableCurrent(true, true, false)
+    assert FamilyPedigree.wombatTableCurrent(true, true, false, 'acmg-svi-2024.1')
+    assert !FamilyPedigree.wombatTableCurrent(true, false, true)
+    assert !FamilyPedigree.wombatTableCurrent(true, false, true, 'acmg-svi-2024.1')
+}
+Check.that('a table from before the snapshots is current by the family file, and never for a run that sets a ruleset') {
+    assert FamilyPedigree.wombatTableCurrent(false, false, true)
+    assert FamilyPedigree.wombatTableCurrent(false, false, true, '')
+    assert FamilyPedigree.wombatTableCurrent(false, false, true, ' ')
+    assert !FamilyPedigree.wombatTableCurrent(false, false, false)
+    assert !FamilyPedigree.wombatTableCurrent(false, false, true, 'acmg-svi-2024.1')
+}
 
 // roh and mei only read who the parents are. A parent edit their snapshot misses leaves a kinship,
 // an expected inbreeding or a transmission read against the wrong parents; a sex or phenotype
