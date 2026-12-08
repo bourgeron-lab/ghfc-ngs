@@ -1152,7 +1152,9 @@ chrM is rCRS, as in GRCh38). The step is report-only. Every task runs in `fcliqu
   (5% or more, the mother under 1% at 100 reads or more), `uncertain`, `lost`, `no_mother`. A
   `de_novo` or `lost` is `uncertain` instead when its call is filtered by GATK or flagged
   (`doubtful_call`), or when the child or the mother is not `OK` (`sample_not_ok`,
-  `mother_not_ok`: a cell line's heteroplasmies drift in culture). A child-only heteroplasmy the
+  `mother_not_ok`: a cell line's heteroplasmies drift in culture), or when the mother's counts
+  cannot give the allele's level (`mother_unreadable`). An MNV Mutect2 wrote for an SNV (`TC>CC`)
+  is read from the counts base by base. A child-only heteroplasmy the
   father carries is flagged `father_carrier`.
 - **Per cohort:** `cohorts/<cohort_name>/mito/<cohort_name>.<label>.{samples,sites,artefacts,inputs}.tsv`.
   Every sample's metrics with its family, founder status and lineage checks; `HYPERMUTATED` for

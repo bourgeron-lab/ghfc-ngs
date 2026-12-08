@@ -65,7 +65,10 @@ family
       no_mother. A de_novo or lost that rests on a call Mutect2 filtered or flagged (artefact_site,
       homopolymer, length_heteroplasmy, low_support) is uncertain, flagged doubtful_call; one
       whose child or mother is not OK (a cell line drifts in culture) is uncertain, flagged
-      sample_not_ok or mother_not_ok. father_level is a control: a child-only heteroplasmy
+      sample_not_ok or mother_not_ok. A child's allele whose level the mother's counts cannot give
+      is uncertain, flagged mother_unreadable, and nothing is lost on a level the child's counts
+      cannot give. An MNV of equal length (Mutect2 writes some SNVs with a reference base beside
+      them: TC>CC) is read from the counts base by base, the weakest changed base counting. father_level is a control: a child-only heteroplasmy
       (de_novo or uncertain) the father carries is flagged father_carrier, as paternal leakage
       or a shared artefact would be. Indels not called in a member are read from all deletions or insertions
       that start after the anchor base, of any length.
@@ -617,6 +620,15 @@ class Member:
             alt_reads = as_int(row.get("del")) or 0
         elif vtype == "ins":
             alt_reads = as_int(row.get("ins")) or 0
+        elif vtype == "mnv" and len(ref) == len(alt):
+            # Mutect2 may write one member's SNV as an MNV with a reference base beside it
+            # (TC>CC for T>C): read each changed base, and keep the weakest
+            changed = [(pos + i, b.upper()) for i, (a, b) in enumerate(zip(ref, alt)) if a.upper() != b.upper()]
+            rows = [(self.counts.get(p), b) for p, b in changed]
+            if not changed or any(r is None or not as_int(r["depth"]) for r, _ in rows):
+                return False, "not_callable", None, None, depth, ".", "."
+            depth = min(as_int(r["depth"]) for r, _ in rows)
+            alt_reads = min(as_int(r.get(b)) or 0 for r, b in rows)
         else:
             alt_reads = None
         level = alt_reads / depth if alt_reads is not None else None
@@ -717,6 +729,10 @@ def cmd_family(args):
                 if carries:
                     if mlevel is not None and mlevel >= MIN_LEVEL:
                         row["transmission"] = "inherited"
+                    elif mlevel is None:
+                        # The mother's level cannot be read (an allele the counts cannot express)
+                        row["transmission"] = "uncertain"
+                        tflags.append("mother_unreadable")
                     elif (mdepth or 0) >= MIN_SITE_DEPTH and (level or 0) >= HET_LEVEL:
                         row["transmission"] = "de_novo"
                         # Only a clean call of a usable sample against a usable mother is de novo
@@ -725,7 +741,8 @@ def cmd_family(args):
                             tflags.append("doubtful_call")
                     else:
                         row["transmission"] = "uncertain"
-                elif (mtier in ("HOM", "HET") and (depth or 0) >= MIN_SITE_DEPTH and (level or 0) < MIN_LEVEL):
+                elif (mtier in ("HOM", "HET") and (depth or 0) >= MIN_SITE_DEPTH and level is not None
+                      and level < MIN_LEVEL):
                     row["transmission"] = "lost"
                     if mfilter != "PASS" or DOUBTFUL_FLAGS & set(mflags.split(",")):
                         row["transmission"] = "uncertain"
