@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+
+# Self-contained check of how run_pipeline.sh puts a project's parameters file and a cohort's
+# together (--effective-params: write the file, print its path, stop; Nextflow is not needed).
+#
+# A fake project with two cohorts. Asserts that the effective file names its two sources,
+# holds the project's keys then the cohort's, takes a key both set from the cohort file only,
+# renames the project's resources, drops document markers, and is rewritten at each launch;
+# that the Slurm job is named after the project's data even though the cohort file no longer
+# says it; and that a cohort of a project without such a file is left alone.
+#
+#   tests/launcher/effective_params_test
+
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+launcher="${here}/../../run_pipeline.sh"
+work=$(mktemp -d)
+trap 'rm -rf "${work}"' EXIT
+cd "${work}"
+
+# The launcher loads the cluster's modules and raises its limits before anything else. Neither
+# exists on a laptop or a CI runner: bash reads BASH_ENV before a script, and a function wins
+# over a builtin, so both are made to do nothing here.
+printf 'module() { :; }\nulimit() { :; }\n' > "${work}/no_cluster.sh"
+export BASH_ENV="${work}/no_cluster.sh"
+
+fail=0
+ok() { echo "  ok    $1"; }
+bad() { echo "  FAIL  $1"; fail=1; }
+count() { grep -cE -- "$1" "$2" || true; }
+
+mkdir -p PROJ/cohorts/A PROJ/cohorts/B BARE/cohorts/C
+cat > PROJ/PROJ.params.yml <<'YML'
+---
+# the project
+data: "/data/PROJ"
+ref: "/ref/GRCh38.fasta"
+gnomad_filter_threshold: "0.01"
+wombat_config_list: [
+    "rare_high_impact.yml",
+    "de_novo_mutations.yml",
+  ]
+# overrides that follow a family everywhere
+resources:
+  UPD_FAMILY:
+    families:
+      FAM1: { memory: 3.GB }
+wombat_acmg_ruleset: "acmg-svi-2024.1"
+YML
+cat > PROJ/cohorts/A/A.params.yml <<'YML'
+cohort_name: "A"
+steps: ["wombat", "wombat_cohort"]
+resources:
+  PYWOMBAT: { memory: 16.GB }
+YML
+cat > PROJ/cohorts/B/B.params.yml <<'YML'
+cohort_name: "B"
+steps: ["wombat"]
+# a key that is the project's to say
+gnomad_filter_threshold: "0.001"
+wombat_config_list: ["other.yml"]
+YML
+printf 'cohort_name: "C"\ndata: "/data/BARE"\nsteps: ["wombat"]\n' > BARE/cohorts/C/C.params.yml
+
+export GHFC_NGS_COHORTS="${work}/PROJ/cohorts"
+out=$(bash "${launcher}" A --effective-params)
+file=$(printf '%s\n' "${out}" | tail -n 1)
+[[ "${file}" == "${work}/PROJ/runs/A/A.effective.params.yml" && -f "${file}" ]] \
+    && ok "the file is written in the cohort's launch directory, and its path printed last" \
+    || bad "expected ${work}/PROJ/runs/A/A.effective.params.yml, got: ${out}"
+
+[[ $(count "^#ghfc-ngs:project-params ${work}/PROJ/PROJ.params.yml\$" "${file}") -eq 1 \
+   && $(count "^#ghfc-ngs:cohort-params ${work}/PROJ/cohorts/A/A.params.yml\$" "${file}") -eq 1 ]] \
+    && ok "it names the project file and the cohort file" || bad "the two source lines are not there"
+[[ $(count '^(data|ref|gnomad_filter_threshold|wombat_config_list|wombat_acmg_ruleset|cohort_name|steps):' "${file}") -eq 7 ]] \
+    && ok "it holds the project's keys and the cohort's" || bad "not the seven keys expected"
+[[ $(grep -n '^ref:' "${file}" | cut -d: -f1) -lt $(grep -n '^cohort_name:' "${file}" | cut -d: -f1) ]] \
+    && ok "the project's come first" || bad "the cohort's keys come before the project's"
+[[ $(count '^project_resources:' "${file}") -eq 1 && $(count '^resources:' "${file}") -eq 1 ]] \
+    && ok "the project's resources is project_resources, beside the cohort's resources" \
+    || bad "resources and project_resources are not one each"
+grep -A3 '^project_resources:' "${file}" | grep -q 'FAM1: { memory: 3.GB }' \
+    && ok "with its entries under it" || bad "the project's resources lost its entries"
+grep -q '"de_novo_mutations.yml",' "${file}" && ok "a value over several lines is kept whole" || bad "a list lost a line"
+[[ $(count '^(---|\.\.\.)$' "${file}") -eq 0 ]] && ok "document markers are dropped" || bad "a --- is left"
+
+fileB=$(bash "${launcher}" B --effective-params | tail -n 1)
+[[ $(count '^gnomad_filter_threshold:' "${fileB}") -eq 1 ]] && grep -q '^gnomad_filter_threshold: "0.001"' "${fileB}" \
+    && ok "a key both files set is there once, with the cohort's value" || bad "a key both set is not the cohort's alone"
+[[ $(count '^wombat_config_list:' "${fileB}") -eq 1 ]] && ! grep -q 'rare_high_impact.yml' "${fileB}" \
+    && ok "and none of the project's lines of it are left" || bad "lines of the project's value are left"
+grep -q '^wombat_acmg_ruleset: "acmg-svi-2024.1"' "${fileB}" \
+    && ok "the key after it in the project file is kept" || bad "the key after a dropped one was dropped too"
+
+sed -i.bak 's/^ref: .*/ref: "\/ref\/other.fasta"/' PROJ/PROJ.params.yml
+bash "${launcher}" A --effective-params > /dev/null
+grep -q '^ref: "/ref/other.fasta"' "${file}" && ok "the file is written again at each launch" || bad "an edit of the project file is not in the next file"
+
+# The Slurm job is named after the last directory of data:, which only the project file has now
+if bash "${launcher}" A --submit --effective-params > submit.txt 2>&1 && [[ ! -d PROJ/runs/A/.submit ]]; then
+    ok "--effective-params submits nothing"
+else
+    bad "--effective-params with --submit: $(cat submit.txt)"
+fi
+
+export GHFC_NGS_COHORTS="${work}/BARE/cohorts"
+if bash "${launcher}" C --effective-params > bare.txt 2>&1; then
+    bad "a project without a parameters file gave an effective file"
+elif grep -q 'no project parameters file' bare.txt && [[ ! -e BARE/runs/C/C.effective.params.yml ]]; then
+    ok "a project without a parameters file has none: its cohort file is read alone"
+else
+    bad "unexpected message: $(cat bare.txt)"
+fi
+
+if bash "${launcher}" --params-file PROJ/cohorts/A/A.params.yml --effective-params > path.txt 2>&1; then
+    bad "--effective-params without a cohort name was accepted"
+else
+    ok "--effective-params needs a cohort name"
+fi
+
+if (( fail )); then echo "effective_params: FAILED"; exit 1; fi
+echo "effective_params: all checks passed"

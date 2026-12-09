@@ -69,6 +69,33 @@ Check.that('a disagreement is worded with both sides') {
     assert ParamScope.describe([key: 'k', mine: null, theirs: '2']) == 'k (not set here, there 2)'
     assert ParamScope.describe([key: 'k', mine: '1', theirs: null]) == 'k (here 1, not set there)'
 }
+Check.that('an effective file names its two sources in its header, any other file none') {
+    def text = '# Effective parameters\n#ghfc-ngs:project-params /p/PROJ.params.yml\n#ghfc-ngs:cohort-params /p/cohorts/A/A.params.yml \n\nref: x\n'
+    assert ParamScope.sources(text) == [project: '/p/PROJ.params.yml', cohort: '/p/cohorts/A/A.params.yml']
+    assert ParamScope.sources('cohort_name: A\n') == null
+    assert ParamScope.sources('') == null
+    assert ParamScope.sources(null) == null
+    assert ParamScope.sources('#ghfc-ngs:project-params /p/PROJ.params.yml\nref: x\n') == null
+    // a line of a value that looks like a mark, after the first key, is not one
+    assert ParamScope.sources('ref: x\n#ghfc-ngs:project-params /a\n#ghfc-ngs:cohort-params /b\n') == null
+}
+Check.that('a cohort runs on the project\'s keys with its own over them, the project\'s resources apart') {
+    def project = [ref: '/ref.fa', gnomad_filter_threshold: '0.01', resources: [UPD_FAMILY: [memory: '3.GB']]]
+    def cohort = [cohort_name: 'A', gnomad_filter_threshold: '0.001', resources: [PYWOMBAT: [cpus: 2]]]
+    assert ParamScope.effective(project, cohort) == [
+        ref: '/ref.fa', gnomad_filter_threshold: '0.001', project_resources: [UPD_FAMILY: [memory: '3.GB']],
+        cohort_name: 'A', resources: [PYWOMBAT: [cpus: 2]]]
+    assert ParamScope.effective(null, cohort) == cohort
+    assert ParamScope.effective(project, null).keySet() == ['ref', 'gnomad_filter_threshold', 'project_resources'] as Set
+}
+Check.that('a project key in the cohort file and a cohort key in the project file are misplaced') {
+    def found = ParamScope.misplaced([ref: 'x', steps: ['wombat'], resources: [:], clean_stale_families: true],
+                                     [cohort_name: 'A', wombat_acmg_ruleset: 'r', gnomad_filter_threshold: 1, resources: [:], unknown_key: 1],
+                                     scope)
+    assert found == [in_cohort: ['gnomad_filter_threshold', 'wombat_acmg_ruleset'], in_project: ['steps']]
+    assert ParamScope.misplaced([ref: 'x'], [cohort_name: 'A', steps: ['wombat']], scope) == [in_cohort: [], in_project: []]
+    assert ParamScope.misplaced(null, null, scope) == [in_cohort: [], in_project: []]
+}
 Check.that('the generated index knows the scopes the checks rely on') {
     assert ParamIndex.SCOPE.wombat_acmg_ruleset == 'project'
     assert ParamIndex.SCOPE.steps == 'cohort'

@@ -13,9 +13,62 @@
  * reported too. Neither is reported for a key that only matters to steps the two cohorts do
  * not both list (ParamIndex.STEPS): a cohort that never runs mei has no say on mei_label.
  *
+ * A project can also say those parameters once, in a file of its own beside cohorts/
+ * (<PROJECT>/<PROJECT>.params.yml). run_pipeline.sh then writes the run's effective parameters
+ * file, the project's keys then the cohort's, with two header lines naming the files:
+ * sources() reads them back, effective() rebuilds what another cohort of the project would run
+ * on, and misplaced() finds the keys that are in the wrong file.
+ *
  * Free of any Nextflow dependency, so that it is tested with plain Groovy.
  */
 class ParamScope {
+
+    /** The header lines of an effective parameters file that name its two sources */
+    static final String PROJECT_MARK = '#ghfc-ngs:project-params '
+    static final String COHORT_MARK = '#ghfc-ngs:cohort-params '
+
+    /**
+     * The files an effective parameters file was written from, as its header says:
+     * [project: path, cohort: path], or null for any other parameters file (both lines are
+     * needed, before the first key).
+     */
+    static Map<String, String> sources(String text) {
+        def found = [:]
+        for (String line : (text ?: '').readLines()) {
+            if (line.startsWith(PROJECT_MARK)) found.project = line.substring(PROJECT_MARK.length()).trim()
+            else if (line.startsWith(COHORT_MARK)) found.cohort = line.substring(COHORT_MARK.length()).trim()
+            else if (line && !line.startsWith('#')) break
+        }
+        return (found.project && found.cohort) ? found : null
+    }
+
+    /**
+     * What a cohort of the project runs on: the project's keys, then the cohort's over them,
+     * as run_pipeline.sh writes the effective file. The project's resources stay apart, as
+     * project_resources, since the two blocks are applied one over the other, entry by entry.
+     */
+    static Map effective(Map project, Map cohort) {
+        def merged = [:]
+        (project ?: [:]).each { key, value -> merged[key.toString() == 'resources' ? 'project_resources' : key.toString()] = value }
+        (cohort ?: [:]).each { key, value -> merged[key.toString()] = value }
+        return merged
+    }
+
+    /**
+     * The keys that are in the wrong file of a project and a cohort:
+     *
+     *   [in_cohort: ['gnomad_filter_threshold'],   // the project's to say: shapes samples/ or families/
+     *    in_project: ['steps']]                    // the cohort's own
+     *
+     * Each sorted. A key of scope 'both' or 'run', or one the index does not know, is in neither
+     * list: resources belongs in both files, a run key in none (runFlags).
+     */
+    static Map<String, List<String>> misplaced(Map project, Map cohort, Map<String, String> scope = ParamIndex.SCOPE) {
+        def keysOf = { Map params, String wanted ->
+            (params ?: [:]).keySet().collect { it.toString() }.findAll { scope[it] == wanted }.sort()
+        }
+        return [in_cohort: keysOf(cohort, 'project'), in_project: keysOf(project, 'cohort')]
+    }
 
     /** One spelling for a value: null, '' and [] are unset (null); a list by its items; else its text. */
     static String normalise(Object value) {
