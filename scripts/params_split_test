@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+
+# Self-contained coverage for params_split.
+#
+# A data directory with three cohorts and a small parameter index. Asserts where each key
+# goes: a project key the files agree on to the project file, with its comments; one they
+# give two values, or that a cohort which would read it does not set, left in place and
+# reported; --promote and --reference choosing; cohort, run and undocumented keys kept, inert
+# ones dropped; and that --in-place keeps the originals and refuses to run twice. Needs only python3.
+#
+#   scripts/params_split_test
+
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+split="${here}/params_split"
+work=$(mktemp -d)
+trap 'rm -rf "${work}"' EXIT
+cd "${work}"
+
+fail=0
+ok() { echo "  ok    $1"; }
+bad() { echo "  FAIL  $1"; fail=1; }
+keys() { grep -oE '^[A-Za-z_][A-Za-z0-9_]*' "$1" | tr '\n' ' ' | sed 's/ $//'; }
+
+cat > doc.md <<'DOC'
+| Key | Read when | Documented under | Scope |
+|---|---|---|---|
+| `cohort_name` | always | x | cohort |
+| `steps` | always | x | cohort |
+| `ref` | most steps | x | project |
+| `gnomad_filter_threshold` | `annotation` | x | project |
+| `wombat_config_list` 📄 | `wombat` | x | project |
+| `wombat_acmg_ruleset` | `wombat` | x | project |
+| `mei_label` 📄 | `mei` — **required** | x | project |
+| `resources` | always | x | both |
+| `clean_stale_families` | optional — a repair flag | x | run |
+| `bin_size` ✗ | never | x | – |
+DOC
+
+mkdir -p PROJ/cohorts/A PROJ/cohorts/B PROJ/cohorts/C PROJ/cohorts/notacohort
+cat > PROJ/cohorts/A/A.params.yml <<'YML'
+# cohort A
+cohort_name: "A"
+steps: ["annotation", "wombat", "mei"]
+
+# the reference of every step
+ref: "/ref/GRCh38.fasta"
+gnomad_filter_threshold: "0.01"
+# one table per config
+wombat_config_list: [
+    "rare_high_impact.yml",
+    # the de novo candidates
+    "de_novo_mutations.yml",
+  ]
+wombat_acmg_ruleset: "acmg-svi-2024.1"
+mei_label: "megane111"
+bin_size: 1000
+resources:
+  PYWOMBAT: { memory: 16.GB }
+# the end
+YML
+cat > PROJ/cohorts/B/B.params.yml <<'YML'
+cohort_name: B
+steps: ["annotation", "wombat"]
+ref: /ref/GRCh38.fasta
+gnomad_filter_threshold: "0.001"
+wombat_config_list: ["rare_high_impact.yml", "de_novo_mutations.yml"]
+clean_stale_families: true
+mystery_key: 3
+YML
+cat > PROJ/cohorts/C/C.params.yml <<'YML'
+cohort_name: "C"
+steps: ["annotation"]
+ref: '/ref/GRCh38.fasta'
+gnomad_filter_threshold: "0.01"
+YML
+cp -R PROJ PROJ.kept
+
+"${split}" PROJ --doc doc.md --out out > report.txt
+P=out/PROJ.params.yml
+[[ "$(keys "${P}")" == "ref wombat_config_list mei_label" ]] \
+    && ok "the project file takes the keys the cohort files agree on" || bad "project keys: $(keys "${P}")"
+grep -q '^# the reference of every step$' "${P}" && grep -q '^# one table per config$' "${P}" \
+    && grep -q '^    # the de novo candidates$' "${P}" && ok "with the comments above and inside them" || bad "comments were lost"
+grep -q '"de_novo_mutations.yml",' "${P}" && ok "and a value over several lines whole" || bad "a list lost a line"
+[[ "$(keys out/cohorts/A/A.params.yml)" == "cohort_name steps gnomad_filter_threshold wombat_acmg_ruleset resources" ]] \
+    && ok "a cohort file keeps its own keys and those not agreed on" || bad "A keeps: $(keys out/cohorts/A/A.params.yml)"
+grep -q '^# cohort A$' out/cohorts/A/A.params.yml && grep -q '^# the end$' out/cohorts/A/A.params.yml \
+    && grep -q 'PYWOMBAT: { memory: 16.GB }' out/cohorts/A/A.params.yml \
+    && ok "with its first and last comments, and resources whole" || bad "A lost a comment or its resources"
+[[ "$(keys out/cohorts/B/B.params.yml)" == "cohort_name steps gnomad_filter_threshold clean_stale_families mystery_key" ]] \
+    && ok "a run key and an undocumented key stay in their file" || bad "B keeps: $(keys out/cohorts/B/B.params.yml)"
+grep -q 'inert, dropped: bin_size' report.txt && grep -q 'run keys, for the command line: clean_stale_families' report.txt \
+    && grep -q 'not documented, kept: mystery_key' report.txt && ok "and the report names each" || bad "the report misses a kind of key"
+grep -A3 '^  gnomad_filter_threshold: left' report.txt | grep -q "'0.001' *B" \
+    && ok "a key with two values is left, with who says what" || bad "two values are not reported"
+grep -A3 '^  wombat_acmg_ruleset: left' report.txt | grep -q '(not set, and would read it) *B$' \
+    && ok "a key a cohort that would read it does not set is left: C, which runs no wombat, does not count" \
+    || bad "the unset ruleset is not reported for B alone"
+grep -q '^  mei_label: was set in A$' report.txt \
+    && ok "a key no other cohort would read goes to the project" || bad "mei_label is not reported as said for all"
+cmp -s PROJ/cohorts/A/A.params.yml PROJ.kept/cohorts/A/A.params.yml && [[ ! -e PROJ/PROJ.params.yml ]] \
+    && ok "--out touches nothing in the data directory" || bad "--out changed the data directory"
+
+"${split}" PROJ --doc doc.md --out promoted --promote wombat_acmg_ruleset > promoted.txt
+grep -q '^wombat_acmg_ruleset: "acmg-svi-2024.1"' promoted/PROJ.params.yml \
+    && ! grep -q wombat_acmg_ruleset promoted/cohorts/A/A.params.yml && grep -q 'wombat_acmg_ruleset: promoted' promoted.txt \
+    && ok "--promote says it for every cohort" || bad "--promote did not move the key"
+if "${split}" PROJ --doc doc.md --out nope --promote gnomad_filter_threshold > /dev/null 2>&1; then
+    bad "--promote took a key with two values"
+else
+    ok "--promote refuses a key with two values"
+fi
+
+"${split}" PROJ --doc doc.md --out referenced --reference B > referenced.txt
+grep -q '^gnomad_filter_threshold: "0.001"' referenced/PROJ.params.yml && ! grep -q gnomad referenced/cohorts/A/A.params.yml \
+    && grep -q "gnomad_filter_threshold: B's value taken" referenced.txt \
+    && ok "--reference takes that cohort's value, and the others lose theirs" || bad "--reference did not choose"
+grep -q wombat_acmg_ruleset referenced/cohorts/A/A.params.yml \
+    && ok "but not for a key the reference does not set" || bad "--reference chose a key it does not set"
+
+"${split}" PROJ --doc doc.md --in-place > inplace.txt
+cmp -s PROJ/PROJ.params.yml out/PROJ.params.yml && cmp -s PROJ/cohorts/A/A.params.yml out/cohorts/A/A.params.yml \
+    && cmp -s PROJ/cohorts/A/A.params.yml.before-split PROJ.kept/cohorts/A/A.params.yml \
+    && ok "--in-place writes the same files, and keeps each original beside its cohort file" || bad "--in-place differs from --out, or kept no original"
+if "${split}" PROJ --doc doc.md --in-place > again.txt 2>&1; then
+    bad "--in-place ran twice"
+elif grep -q 'not started' again.txt && cmp -s PROJ/PROJ.params.yml out/PROJ.params.yml; then
+    ok "--in-place refuses to run on a project that is split already, and changes nothing"
+else
+    bad "the second --in-place: $(cat again.txt)"
+fi
+
+if (( fail )); then echo "params_split: FAILED"; exit 1; fi
+echo "params_split: all checks passed"

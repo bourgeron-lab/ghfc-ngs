@@ -316,6 +316,23 @@ then apply to every cohort that sets none), and when either file sets a key of s
 Without a project file nothing changes: the cohort file is read alone, as is any file given
 with `--params-file`.
 
+**Writing the project file of a project that has none.** `scripts/params_split` reads the
+cohort files of a data directory and writes the project file and the cohort files they
+become, into another directory (`--out`) or, once that has been looked at, in place
+(`--in-place`, which keeps each original as `<COHORT>.params.yml.before-split`):
+
+```bash
+scripts/params_split /pasteur/helix/projects/ghfc_wgs/WGS/GHFC-GRCh38 --out /scratch/split
+```
+
+A key of scope project moves to the project file when the cohort files agree on it: every
+file that sets it gives one value, and every file that does not set it lists none of the
+steps that read it. Otherwise it stays where it is and is listed, for someone to choose:
+`--promote KEY` says the one value for every cohort, `--reference COHORT` takes that cohort's
+value. Cohort, run and undocumented keys stay in their file; inert keys are dropped. Then
+compare each cohort's plan (`ghfc-ngs <COHORT> --dry-run`) with the plan from before: it must
+not change.
+
 ### Giving the file by path
 
 ```bash
