@@ -479,6 +479,10 @@ def validateParams() {
         exit 1, "ERROR: cohort_name parameter is required"
     }
 
+    // A cohort file that sets what is the project's to say would build the shared families its
+    // own way: refused before anything is planned
+    refuseProjectKeysInCohortFile()
+
     if (RunContext.steps.isEmpty()) {
         recordFailedRun("no steps requested")
         exit 1, "ERROR: --steps parameter is required. Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, mei, cnv_coverage, cnv_panel, svengers, sampleqc, genomeqc, mito, upd, denovo, freq"
@@ -1956,6 +1960,24 @@ def readParamsYaml(String path) {
     }
 }
 
+// With a project parameters file, a parameter that shapes a file under samples/ or families/
+// (scope 'project' in documentation/params.md) is said there, once, for every cohort of the
+// project. The effective file takes a key both files set from the cohort file, so a cohort file
+// that sets one would have its run build the shared families its own way: the run stops before
+// planning anything. A run on one parameters file has nothing to compare, and goes on.
+def refuseProjectKeysInCohortFile() {
+    def sources = paramsSources()
+    if (!sources) return
+    def project_params = readParamsYaml(sources.project)
+    def cohort_params = readParamsYaml(sources.cohort)
+    if (project_params == null || cohort_params == null) return
+    def keys = ParamScope.misplaced(project_params, cohort_params).in_cohort
+    if (!keys) return
+    def one = keys.size() == 1
+    recordFailedRun("project parameters in the cohort file: ${keys.join(', ')}")
+    exit 1, "ERROR: ${new File(sources.cohort).name} sets ${keys.join(', ')}, which ${one ? 'is' : 'are'} the project's to say: ${one ? 'it shapes' : 'they shape'} files under samples/ or families/, which the cohorts of ${new File(sources.project).name} share. Set ${one ? 'it' : 'them'} in ${sources.project} and remove ${one ? 'it' : 'them'} from ${sources.cohort}; scripts/params_matrix lists what each cohort file says"
+}
+
 // The cohorts of a data directory share samples/ and families/, and each has its own parameters
 // file. A parameter that shapes a file there (scope 'project' in documentation/params.md) should
 // have one value across the cohorts that list the same families: otherwise each cohort's run
@@ -1975,10 +1997,8 @@ def warnParamsOfSharedCohorts(Map mine, Map others) {
     def project_params = sources ? readParamsYaml(sources.project) : null
     def cohort_params = sources ? readParamsYaml(sources.cohort) : null
     if (sources && project_params != null && cohort_params != null) {
+        // A project key in the cohort file was refused at startup (refuseProjectKeysInCohortFile)
         def misplaced = ParamScope.misplaced(project_params, cohort_params)
-        if (misplaced.in_cohort) {
-            log.warn "PARAMETERS: ${new File(sources.cohort).name} sets ${misplaced.in_cohort.join(', ')}, which ${misplaced.in_cohort.size() == 1 ? 'is' : 'are'} the project's to say: ${misplaced.in_cohort.size() == 1 ? 'it shapes' : 'they shape'} files under samples/ or families/, which the cohorts of ${new File(sources.project).name} share. The cohort's value is used for this run; move ${misplaced.in_cohort.size() == 1 ? 'it' : 'them'} to the project file"
-        }
         if (misplaced.in_project) {
             log.warn "PARAMETERS: ${new File(sources.project).name} sets ${misplaced.in_project.join(', ')}, which ${misplaced.in_project.size() == 1 ? 'is' : 'are'} a cohort's own: ${misplaced.in_project.size() == 1 ? 'it applies' : 'they apply'} to every cohort of the project that does not set ${misplaced.in_project.size() == 1 ? 'it' : 'them'}"
         }

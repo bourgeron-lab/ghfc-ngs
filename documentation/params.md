@@ -298,8 +298,9 @@ writes the **effective parameters** into the launch directory at every launch,
 `runs/<COHORT>/<COHORT>.effective.params.yml`, and passes that:
 
 - the project's keys, then the cohort's;
-- a key both files set is taken from the cohort file, and the run warns: it is the project's
-  to say (the warning will become a refusal);
+- a key of scope **project** belongs in the project file only: a cohort file that sets one
+  is refused when the run starts, before anything is planned, since its run would build the
+  families it shares with other cohorts its own way. Move the key to the project file;
 - `resources` may be in both: the project's is applied first (it travels as
   `project_resources`), the cohort's over it, entry by entry, so a family that needs more
   memory is said once for every cohort that lists it;
@@ -447,6 +448,7 @@ holds for `steps: ["ancestry", "roh"]`, since `roh` reads only what `ancestry` w
 |---|---|
 | `ERROR: --data parameter is required` | `data` unset or empty |
 | `ERROR: cohort_name parameter is required` | `cohort_name` unset or empty |
+| `ERROR: <COHORT>.params.yml sets ..., which is the project's to say` | with a [project parameters file](#a-project-file-and-a-cohort-file), the cohort file sets a key of scope **project**: set it in the project file and remove it from the cohort file |
 | `ERROR: --steps parameter is required` | `steps` missing or `[]` |
 | `ERROR: Invalid steps specified: ...` | a value outside the twenty above; the message names the offending entries |
 | `ERROR: the 'ancestry' step requires ...` | `ancestry` listed without its three required keys |
