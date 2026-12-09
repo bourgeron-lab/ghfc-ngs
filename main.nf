@@ -1918,6 +1918,19 @@ def checkPedigreeConflicts(pedigree_file) {
     }
 }
 
+// The top-level keys of a parameters file, or null when it cannot be read or is not a mapping.
+// A function, not a closure held in a variable: the strict syntax parser does not call those by name.
+def readParamsYaml(String path) {
+    try {
+        // Fully qualified: the strict syntax parser refuses Groovy imports
+        def loaded = new org.yaml.snakeyaml.Yaml().load(new File(path).getText('UTF-8'))
+        return loaded instanceof Map ? loaded : null
+    } catch (Exception e) {
+        log.warn "The parameters file ${path} cannot be read, so it is not compared: ${e.message}"
+        return null
+    }
+}
+
 // The cohorts of a data directory share samples/ and families/, and each has its own parameters
 // file. A parameter that shapes a file there (scope 'project' in documentation/params.md) should
 // have one value across the cohorts that list the same families: otherwise each cohort's run
@@ -1928,17 +1941,7 @@ def checkPedigreeConflicts(pedigree_file) {
 def warnParamsOfSharedCohorts(Map mine, Map others) {
     def my_path = resolveParamsFilePath()
     if (!my_path || !new File(my_path.toString()).isFile()) return
-    // Fully qualified: the strict syntax parser refuses Groovy imports
-    def read = { String path ->
-        try {
-            def loaded = new org.yaml.snakeyaml.Yaml().load(new File(path).getText('UTF-8'))
-            return loaded instanceof Map ? loaded : null
-        } catch (Exception e) {
-            log.warn "The parameters file ${path} cannot be read, so it is not compared: ${e.message}"
-            return null
-        }
-    }
-    def my_params = read(my_path.toString())
+    def my_params = readParamsYaml(my_path.toString())
     if (my_params == null) return
 
     def flags = ParamScope.runFlags(my_params)
@@ -1953,7 +1956,7 @@ def warnParamsOfSharedCohorts(Map mine, Map others) {
         // The file name in parts: params_doc.py reads "params." followed by a word as a key
         def their_path = "${params.data}/cohorts/${cohort}/${[cohort, 'params', 'yml'].join('.')}".toString()
         if (!new File(their_path).isFile()) return
-        def their_params = read(their_path)
+        def their_params = readParamsYaml(their_path)
         if (their_params == null) return
         def found = ParamScope.disagreements(my_params, their_params)
         if (found) {
