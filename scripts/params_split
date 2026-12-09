@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""Split the cohorts' parameters files of a data directory into a project file and cohort files.
+
+The cohorts of a data directory share one samples/ and one families/ tree, so what shapes the
+files there is the project's to say, once: <DATA>/<PROJECT>.params.yml, beside cohorts/, which
+the launcher reads with each cohort's file as one (documentation/params.md, "A project file
+and a cohort file"). This writes that file from the cohort files a project has today:
+
+  - a key of scope project (the Scope column of documentation/params.md) goes to the project
+    file when the cohort files agree on it, and leaves them. They agree when every file that
+    sets it gives one value, and every file that does not set it lists none of the steps that
+    read it ("Read when" in the same table): saying mei_label for a cohort that never runs
+    mei changes nothing, saying wombat_acmg_ruleset for one that runs wombat changes its runs;
+  - when they do not agree, the key stays where it is, and is reported: the run warns about
+    it, and someone has to choose. --promote KEY takes the one value the files give, for
+    every cohort. --reference COHORT takes that cohort's value for every such key it sets;
+  - a key of scope cohort or both, and a key nothing documents, stays in its cohort file;
+  - a key of scope run stays too, and is reported: it belongs on the command line;
+  - an inert key is dropped.
+
+    scripts/params_split /path/to/GHFC-GRCh38 --out /scratch/split      # a copy, to look at
+    scripts/params_split /path/to/GHFC-GRCh38 --reference CANDY_mpx --out /scratch/split
+    scripts/params_split /path/to/GHFC-GRCh38 --promote cnv_panel_dir --out /scratch/split
+    scripts/params_split /path/to/GHFC-GRCh38 --in-place                # the real thing
+
+--out writes <OUT>/<PROJECT>.params.yml and <OUT>/cohorts/<COHORT>/<COHORT>.params.yml, and
+touches nothing else. --in-place writes the project file beside cohorts/ and rewrites each
+cohort file, keeping the original beside it as <COHORT>.params.yml.before-split; it refuses
+to start when the project file or one of those copies already exists. Either way, compare
+each cohort's plan (ghfc-ngs COHORT --dry-run) before and after: it must not change.
+
+A value is carried as text, with the comments above it and on its lines. Files are read
+without a YAML library, top-level key by top-level key, as scripts/params_matrix reads them.
+
+Stdlib only, and Python 3.6 compatible, so it runs on the login node without an environment.
+"""
+
+import argparse
+import glob
+import os
+import re
+import sys
+from collections import OrderedDict
+
+KEY_LINE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:(.*)$")
+DOC_ROW = re.compile(r"^\| `([A-Za-z0-9_]+)`([^|]*)\|([^|]*)\|")
+SCOPES = ("project", "cohort", "both", "run")
+
+
+def strip_comment(line):
+    """The line without its # comment; a # inside quotes is kept."""
+    quote = None
+    for i, ch in enumerate(line):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "#" and (i == 0 or line[i - 1] in " \t"):
+            return line[:i]
+    return line
+
+
+def unquote(text):
+    text = text.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        return text[1:-1]
+    return text
+
+
+def split_flow(body):
+    """The items of a flow list's body, split on the commas outside quotes and brackets."""
+    items, depth, quote, start = [], 0, None, 0
+    for i, ch in enumerate(body):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "'\"":
+            quote = ch
+        elif ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            items.append(body[start:i])
+            start = i + 1
+    items.append(body[start:])
+    return [item.strip() for item in items if item.strip()]
+
+
+def normalise(raw):
+    """One spelling for a value: spacing collapsed, quotes of scalars and list items dropped."""
+    text = " ".join(raw.split())
+    if text.startswith("[") and text.endswith("]"):
+        return "[" + ", ".join(unquote(item) for item in split_flow(text[1:-1])) + "]"
+    text = unquote(text)
+    return "" if text in ("null", "~") else text
+
+
+def read_blocks(path):
+    """The top-level keys of a parameters file, in file order: key -> (lines, value).
+
+    lines is the key's text: the comment and blank lines right above it, its own line, and the
+    lines of its value. value is the value normalised, for comparing. Comment lines after the
+    last key are returned under the key None.
+    """
+    blocks, pending, key, lines = OrderedDict(), [], None, []
+    with open(path, encoding="utf-8") as handle:
+        for raw in handle.read().split("\n"):
+            if raw in ("---", "..."):
+                continue
+            match = KEY_LINE.match(raw)
+            if match:
+                if key is not None:
+                    blocks[key] = lines
+                key, lines, pending = match.group(1), pending + [raw], []
+            elif key is not None and raw[:1] in (" ", "\t", "]", "}", "-") and raw.strip():
+                lines.extend(pending)       # blank or comment lines inside a value belong to it
+                lines.append(raw)
+                pending = []
+            else:
+                pending.append(raw)         # a comment or a blank line: of the key that follows
+    if key is not None:
+        blocks[key] = lines
+    result = OrderedDict()
+    for name, text in blocks.items():
+        own = False
+        parts = []
+        for line in text:
+            if not own and KEY_LINE.match(line):
+                own = True
+                parts.append(KEY_LINE.match(line).group(2))
+            elif own:
+                parts.append(line)
+        result[name] = (text, normalise(" ".join(strip_comment(part) for part in parts)))
+    result[None] = ([line for line in pending], "")
+    return result
+
+
+def read_scopes(path):
+    """The index of documentation/params.md: (key -> project, cohort, both, run or inert,
+    key -> the steps that read it, empty when it is read whatever the steps)."""
+    scopes, readers = {}, {}
+    if not os.path.isfile(path):
+        sys.exit("no parameter index at " + path + ": give --doc documentation/params.md")
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            match = DOC_ROW.match(line)
+            if not match or match.group(1) in scopes:
+                continue
+            key, read_when = match.group(1), match.group(3).strip()
+            last = line.rstrip().rstrip("|").rsplit("|", 1)[-1].strip()
+            if "\u2717" in match.group(2):
+                scopes[key] = "inert"
+            elif last in SCOPES:
+                scopes[key] = last
+            whatever = read_when.startswith(("always", "most steps", "optional")) or "everything downstream" in read_when
+            readers[key] = set() if whatever else set(re.findall(r"`([a-z_]+)`", read_when))
+    if not any(scope in SCOPES for scope in scopes.values()):
+        sys.exit(path + " has no Scope column: a newer documentation/params.md is needed")
+    return scopes, readers
+
+
+def steps_of(value):
+    """The steps of a normalised steps value: a flow list, or a comma-separated string."""
+    body = value[1:-1] if value.startswith("[") and value.endswith("]") else value
+    return set(unquote(item) for item in split_flow(body))
+
+
+def text_of(blocks):
+    """The lines of several key blocks as one text, without a run of blank lines at either end."""
+    lines = [line for block in blocks for line in block]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines) + "\n"
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Split the cohorts' parameters files of a data directory into a project file and cohort files.")
+    parser.add_argument("data", help="the data directory: its cohorts/<COHORT>/<COHORT>.params.yml are read")
+    where = parser.add_mutually_exclusive_group(required=True)
+    where.add_argument("--out", help="write the project file and the cohort files under this directory")
+    where.add_argument("--in-place", action="store_true",
+                       help="write the project file beside cohorts/ and rewrite the cohort files, "
+                            "keeping each original as <COHORT>.params.yml.before-split")
+    parser.add_argument("--reference", metavar="COHORT",
+                        help="for a project key the cohort files do not agree on, take this cohort's value")
+    parser.add_argument("--promote", metavar="KEY", action="append", default=[],
+                        help="say this project key for every cohort, though some that would read it do "
+                             "not set it; the files that set it must give one value (repeatable)")
+    parser.add_argument("--doc", default=os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "documentation", "params.md"),
+        help="documentation/params.md, for each key's scope (default: the repository's)")
+    args = parser.parse_args()
+
+    data = os.path.abspath(args.data)
+    project = os.path.basename(data)
+    files = OrderedDict()
+    for directory in sorted(glob.glob(os.path.join(data, "cohorts", "*"))):
+        name = os.path.basename(directory)
+        path = os.path.join(directory, name + ".params.yml")
+        if os.path.isfile(path):
+            files[name] = path
+    if not files:
+        sys.exit("no cohorts/<COHORT>/<COHORT>.params.yml under " + data)
+    if args.reference and args.reference not in files:
+        sys.exit("--reference " + args.reference + ": not a cohort of " + data)
+    scopes, readers = read_scopes(args.doc)
+    cohorts = list(files)
+    blocks = OrderedDict((cohort, read_blocks(path)) for cohort, path in files.items())
+
+    # Where each project key goes
+    to_project, kept, order = OrderedDict(), OrderedDict(), []
+    for cohort in cohorts:
+        for key in blocks[cohort]:
+            if key is not None and scopes.get(key) == "project" and key not in order:
+                order.append(key)
+    steps = dict((cohort, steps_of(blocks[cohort]["steps"][1]) if "steps" in blocks[cohort] else set())
+                 for cohort in cohorts)
+    for key in order:
+        values = OrderedDict()
+        for cohort in cohorts:
+            if key in blocks[cohort]:
+                values.setdefault(blocks[cohort][key][1], []).append(cohort)
+        # A cohort that does not set the key and lists a step that reads it runs on the default
+        unset = [cohort for cohort in cohorts if key not in blocks[cohort]
+                 and (not readers.get(key) or readers[key] & steps[cohort])]
+        if len(values) == 1 and (not unset or key in args.promote):
+            to_project[key] = next(iter(values.values()))[0]
+            if unset:
+                kept[key] = (values, unset, "promoted")
+        elif args.reference and key in blocks[args.reference]:
+            to_project[key] = args.reference
+            kept[key] = (values, unset, args.reference + "'s value taken")
+        else:
+            kept[key] = (values, unset, None)
+    wrong = [key for key in args.promote if key not in to_project]
+    if wrong:
+        sys.exit("--promote: " + ", ".join(wrong) + ": not a project key the files give one value")
+
+    project_text = (
+        "# Parameters of the project " + project + ": what shapes the files under samples/ and families/,\n"
+        "# which its cohorts share. Read with each cohort's own file as one (documentation/params.md,\n"
+        "# \"A project file and a cohort file\"). Written by scripts/params_split from the cohort files.\n\n"
+        + text_of([blocks[cohort][key][0] for key, cohort in to_project.items()]))
+
+    cohort_texts, report = OrderedDict(), OrderedDict()
+    for cohort in cohorts:
+        mine, dropped, run_keys, unknown = [], [], [], []
+        for key, (lines, _value) in blocks[cohort].items():
+            if key is None:
+                mine.append(lines)
+                continue
+            scope = scopes.get(key)
+            if scope == "inert":
+                dropped.append(key)
+            elif scope == "project" and key in to_project:
+                continue
+            else:
+                mine.append(lines)
+                if scope == "run":
+                    run_keys.append(key)
+                elif scope is None:
+                    unknown.append(key)
+        cohort_texts[cohort] = text_of(mine)
+        report[cohort] = (sum(1 for key in blocks[cohort] if key is not None), dropped, run_keys, unknown)
+
+    # --- where to write ---------------------------------------------------------------------
+    if args.in_place:
+        project_path = os.path.join(data, project + ".params.yml")
+        targets = OrderedDict((cohort, files[cohort]) for cohort in cohorts)
+        backups = OrderedDict((cohort, files[cohort] + ".before-split") for cohort in cohorts)
+        existing = [path for path in [project_path] + list(backups.values()) if os.path.exists(path)]
+        if existing:
+            sys.exit("not started, these exist already:\n  " + "\n  ".join(existing))
+        for cohort in cohorts:
+            os.rename(files[cohort], backups[cohort])
+    else:
+        out = os.path.abspath(args.out)
+        project_path = os.path.join(out, project + ".params.yml")
+        targets = OrderedDict((cohort, os.path.join(out, "cohorts", cohort, cohort + ".params.yml")) for cohort in cohorts)
+        for path in targets.values():
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+    for path, text in [(project_path, project_text)] + [(targets[c], cohort_texts[c]) for c in cohorts]:
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        if args.in_place:
+            # The group and mode of the file it stands beside or replaces
+            like = os.stat(backups[cohorts[0]] if path == project_path else path + ".before-split")
+            os.chmod(path, like.st_mode & 0o7777)
+            try:
+                os.chown(path, -1, like.st_gid)
+            except OSError:
+                pass
+
+    # --- what was done ----------------------------------------------------------------------
+    print("{}: {} cohort files".format(project, len(cohorts)))
+    print("project file: {} keys ({})".format(len(to_project), project_path))
+    for cohort in cohorts:
+        total, dropped, run_keys, unknown = report[cohort]
+        left = [key for key in blocks[cohort] if key is not None and scopes.get(key) != "inert"
+                and not (scopes.get(key) == "project" and key in to_project)]
+        print("  {}: {} keys -> {} ({})".format(cohort, total, len(left), ", ".join(left)))
+        if dropped:
+            print("      inert, dropped: " + ", ".join(dropped))
+        if run_keys:
+            print("      run keys, for the command line: " + ", ".join(run_keys))
+        if unknown:
+            print("      not documented, kept: " + ", ".join(unknown))
+    only_some = [key for key in to_project if key not in kept and any(key not in blocks[cohort] for cohort in cohorts)]
+    if only_some:
+        print("\nSaid for every cohort now, where only some set them: none of the others lists a step that reads them ({}):".format(len(only_some)))
+        for key in only_some:
+            have = [cohort for cohort in cohorts if key in blocks[cohort]]
+            print("  {}: was set in {}".format(key, ", ".join(have)))
+    if kept:
+        print("\nProject keys the cohort files do not agree on ({}):".format(len(kept)))
+        for key, (values, unset, done) in kept.items():
+            print("  " + key + ": " + (done if done else "left in the cohort files, to choose"))
+            for value, where in values.items():
+                print("      {!r:<40} {}".format(value if len(value) <= 60 else value[:57] + "...", ", ".join(where)))
+            if unset:
+                print("      {:<40} {}".format("(not set, and would read it)", ", ".join(unset)))
+    if args.in_place:
+        print("\nOriginals kept as <COHORT>.params.yml.before-split. Compare each cohort's plan now.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
