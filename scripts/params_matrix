@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Compare the parameters files of the cohorts of one data directory.
+
+The cohorts of a data directory share one samples/ and one families/ tree, and each has its
+own parameters file, cohorts/<COHORT>/<COHORT>.params.yml. A parameter that shapes a file
+under samples/ or families/ is then written once per cohort, and two cohorts that list the
+same family can disagree on it: each cohort's run rebuilds the family in turn, or leaves it as
+whichever ran last. This reads every cohort's file and prints
+
+  - the parameters whose value differs between cohort files, apart from those that belong to
+    a cohort (its name, pedigree, steps...);
+  - the parameters only some files set;
+  - the keys that do nothing (marked inert in documentation/params.md), the keys nothing
+    documents, and the run flags, which say what one run may do and do not belong in a file;
+  - the cohorts that share families, with the steps one lists and the other does not, and
+    the parameters they disagree on.
+
+    scripts/params_matrix /path/to/GHFC-GRCh38
+    scripts/params_matrix cohorts/A/A.params.yml cohorts/B/B.params.yml
+    scripts/params_matrix /path/to/GHFC-GRCh38 --strict     # exit 1 on a disagreement
+
+It never writes anything. --strict exits 1 when a parameter that does not belong to a cohort
+differs between two files, or when a file holds a key nothing documents.
+
+The files are read without a YAML library: top-level keys only, a value being everything up
+to the next top-level key, with comments dropped and spacing and quotes normalised. Two
+values that YAML reads alike but that are written differently beyond that (a block list and
+a flow list, say) are reported as different: the report shows both, so the reader can tell.
+
+Stdlib only, and Python 3.6 compatible, so it runs on the login node without an environment.
+"""
+
+import argparse
+import glob
+import os
+import re
+import sys
+from collections import OrderedDict
+
+# The parameters a cohort file is meant to hold: what names the cohort, says what to run, or
+# only changes files under cohorts/<COHORT>/. Everything else shapes samples/ or families/,
+# which the cohorts share. (To be read from documentation/params.md once it has a scope column.)
+COHORT_KEYS = {
+    "cohort_name", "pedigree", "steps", "extractor_tsvs_list", "resources", "exclude_nodes",
+    "freq_label", "freq_exclude", "freq_snapshot", "freq_rebuild",
+    "cnv_panel_version", "cnv_panel_max_fit_mad",
+}
+
+# What one run may do: for the command line, not for a file
+RUN_FLAGS = {
+    "clean_stale_families", "clean_ploidy_stale_families", "deepvariant_sex_recall",
+    "deepvariant_sex_recall_limit", "pedigree_conflicts", "pedigree_strict",
+}
+
+KEY_LINE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:(.*)$")
+DOC_ROW = re.compile(r"^\| `([A-Za-z0-9_]+)`([^|]*)\|([^|]*)\|")
+
+
+def strip_comment(line):
+    """The line without its # comment; a # inside quotes is kept."""
+    quote = None
+    for i, ch in enumerate(line):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "#" and (i == 0 or line[i - 1] in " \t"):
+            return line[:i]
+    return line
+
+
+def unquote(text):
+    text = text.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        return text[1:-1]
+    return text
+
+
+def split_flow(body):
+    """The items of a flow list's body, split on the commas outside quotes and brackets."""
+    items, depth, quote, start = [], 0, None, 0
+    for i, ch in enumerate(body):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "'\"":
+            quote = ch
+        elif ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            items.append(body[start:i])
+            start = i + 1
+    items.append(body[start:])
+    return [item.strip() for item in items if item.strip()]
+
+
+def normalise(raw):
+    """One spelling for a value: spacing collapsed, quotes of scalars and list items dropped."""
+    text = " ".join(raw.split())
+    if text.startswith("[") and text.endswith("]"):
+        return "[" + ", ".join(unquote(item) for item in split_flow(text[1:-1])) + "]"
+    text = unquote(text)
+    return "" if text in ("null", "~") else text
+
+
+def list_items(value):
+    """The items of a normalised flow list, [] for anything else."""
+    if value.startswith("[") and value.endswith("]"):
+        return split_flow(value[1:-1])
+    return []
+
+
+def read_params(path):
+    """key -> normalised value, for the top-level keys of a parameters file, in file order."""
+    values, key, parts = OrderedDict(), None, []
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            line = strip_comment(line.rstrip("\n"))
+            match = KEY_LINE.match(line)
+            if match:
+                if key is not None:
+                    values[key] = normalise(" ".join(parts))
+                key, parts = match.group(1), [match.group(2)]
+            elif key is not None and line.strip():
+                parts.append(line)
+    if key is not None:
+        values[key] = normalise(" ".join(parts))
+    return values
+
+
+def read_doc(path):
+    """The "Every key, A to Z" table of documentation/params.md.
+
+    Returns (key -> 'live' or 'inert', key -> the steps its "Read when" cell names in
+    backticks). A key marked with a cross is inert.
+    """
+    keys, steps = {}, {}
+    if not path or not os.path.isfile(path):
+        return keys, steps
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            match = DOC_ROW.match(line)
+            if match and match.group(1) not in keys:
+                keys[match.group(1)] = "inert" if "\u2717" in match.group(2) else "live"
+                steps[match.group(1)] = set(re.findall(r"`([a-z_]+)`", match.group(3)))
+    return keys, steps
+
+
+def cohort_name(path, values):
+    name = os.path.basename(path)
+    for suffix in (".params.yml", ".params.yaml", ".yml", ".yaml"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return values.get("cohort_name") or name
+
+
+def find_files(arguments):
+    """The parameters files named, or those of a data directory's cohorts/."""
+    files = []
+    for argument in arguments:
+        if os.path.isdir(argument):
+            root = argument if os.path.basename(os.path.normpath(argument)) == "cohorts" \
+                else os.path.join(argument, "cohorts")
+            found = []
+            for directory in sorted(glob.glob(os.path.join(root, "*"))):
+                name = os.path.basename(directory)
+                candidate = os.path.join(directory, name + ".params.yml")
+                if os.path.isfile(candidate):
+                    found.append(candidate)
+            if not found:
+                sys.exit("no cohorts/<COHORT>/<COHORT>.params.yml under " + argument)
+            files.extend(found)
+        elif os.path.isfile(argument):
+            files.append(argument)
+        else:
+            sys.exit("not a file or a directory: " + argument)
+    return files
+
+
+def families_of(path, values):
+    """The family IDs of a cohort's pedigree, or None when it cannot be read."""
+    pedigree = values.get("pedigree")
+    if not pedigree:
+        directory = os.path.dirname(path)
+        pedigree = os.path.join(directory, os.path.basename(directory) + ".pedigree.tsv")
+    if not os.path.isfile(pedigree):
+        return None
+    families = set()
+    with open(pedigree, encoding="utf-8") as handle:
+        for index, line in enumerate(handle):
+            if line.startswith("#") or not line.strip():
+                continue
+            fid = line.split("\t", 1)[0].strip()
+            if index == 0 and fid == "FID":
+                continue
+            families.add(fid)
+    return families
+
+
+def shorten(value, width=90):
+    return value if len(value) <= width else value[: width - 3] + "..."
+
+
+def groups(key, cohorts, params):
+    """value -> the cohorts that set the key to it, in the order first met."""
+    by_value = OrderedDict()
+    for cohort in cohorts:
+        if key in params[cohort]:
+            by_value.setdefault(params[cohort][key], []).append(cohort)
+    return by_value
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Compare the parameters files of the cohorts of one data directory.")
+    parser.add_argument("paths", nargs="+",
+                        help="a data directory (its cohorts/ is searched), or parameters files")
+    parser.add_argument("--doc", default=os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "documentation", "params.md"),
+        help="documentation/params.md, for the live and inert keys (default: the repository's)")
+    parser.add_argument("--strict", action="store_true",
+                        help="exit 1 when a parameter that does not belong to a cohort differs "
+                             "between two files, or a file holds an undocumented key")
+    args = parser.parse_args()
+
+    files = find_files(args.paths)
+    params, source = OrderedDict(), {}
+    for path in files:
+        values = read_params(path)
+        name = cohort_name(path, values)
+        if name in params:
+            sys.exit("two parameters files for " + name + ": " + source[name] + " and " + path)
+        params[name], source[name] = values, path
+    cohorts = list(params)
+    documented, read_by = read_doc(args.doc)
+    keys = sorted(set(key for values in params.values() for key in values))
+
+    print("{} parameters files, {} keys".format(len(cohorts), len(keys)))
+    for cohort in cohorts:
+        print("  {}: {} keys ({})".format(cohort, len(params[cohort]), source[cohort]))
+    if not documented:
+        print("  documentation/params.md not found: inert and undocumented keys are not told apart")
+
+    # --- values that differ -------------------------------------------------------------
+    differing = [key for key in keys if len(groups(key, cohorts, params)) > 1]
+    shared = [key for key in differing
+              if key not in COHORT_KEYS and documented.get(key) != "inert"]
+    print("\n== Parameters that differ between files and do not belong to a cohort: {}".format(len(shared)))
+    for key in shared:
+        print("  " + key)
+        for value, where in groups(key, cohorts, params).items():
+            print("      {!r:<40} {}".format(shorten(value, 60), ", ".join(where)))
+        unset = [cohort for cohort in cohorts if key not in params[cohort]]
+        if unset:
+            print("      {:<40} {}".format("(not set)", ", ".join(unset)))
+    own = [key for key in differing if key in COHORT_KEYS]
+    print("\n== Parameters that differ and belong to a cohort: {}".format(", ".join(own) or "none"))
+
+    # --- set in some files only -----------------------------------------------------------
+    partial = [key for key in keys
+               if len(groups(key, cohorts, params)) == 1 and key not in COHORT_KEYS
+               and documented.get(key, "live") == "live" and key not in RUN_FLAGS
+               and any(key not in params[cohort] for cohort in cohorts)]
+    print("\n== One value, set in some files only: {}".format(len(partial)))
+    for key in partial:
+        have = [cohort for cohort in cohorts if key in params[cohort]]
+        print("  {} = {}".format(key, shorten(params[have[0]][key], 70)))
+        print("      set in {}; not in {}".format(
+            ", ".join(have), ", ".join(c for c in cohorts if c not in have)))
+
+    # --- keys that should not be there ----------------------------------------------------
+    inert = [key for key in keys if documented.get(key) == "inert"]
+    unknown = [key for key in keys if documented and key not in documented]
+    flags = [key for key in keys if key in RUN_FLAGS]
+    print("\n== Inert keys (documented as doing nothing): {}".format(len(inert)))
+    for key in inert:
+        print("  {}: {}".format(key, ", ".join(c for c in cohorts if key in params[c])))
+    print("\n== Keys nothing documents: {}".format(len(unknown)))
+    for key in unknown:
+        print("  {}: {}".format(key, ", ".join(c for c in cohorts if key in params[c])))
+    print("\n== Run flags set in a file: {}".format(len(flags)))
+    for key in flags:
+        print("  {}: {}".format(key, ", ".join(
+            "{} ({})".format(c, params[c][key]) for c in cohorts if key in params[c])))
+
+    # --- cohorts that share families ------------------------------------------------------
+    families = {cohort: families_of(source[cohort], params[cohort]) for cohort in cohorts}
+    unreadable = [cohort for cohort in cohorts if families[cohort] is None]
+    print("\n== Cohorts that share families")
+    if unreadable:
+        print("  no pedigree read for: " + ", ".join(unreadable))
+    pairs = 0
+    for i, first in enumerate(cohorts):
+        for second in cohorts[i + 1:]:
+            if families[first] is None or families[second] is None:
+                continue
+            common = families[first] & families[second]
+            if not common:
+                continue
+            pairs += 1
+            print("  {} and {}: {} families ({} of {}, {} of {})".format(
+                first, second, len(common), len(common), len(families[first]),
+                len(common), len(families[second])))
+            steps = [list_items(params[c].get("steps", "")) for c in (first, second)]
+            for cohort, mine, theirs in ((first, steps[0], steps[1]), (second, steps[1], steps[0])):
+                extra = [step for step in mine if step not in theirs]
+                if extra:
+                    print("      steps only {} lists: {}".format(cohort, ", ".join(extra)))
+            # A key one of the two leaves unset counts: the other may not have set the default.
+            # Unless it is only read by steps the cohort that leaves it unset does not list.
+            listed = {first: set(steps[0]), second: set(steps[1])}
+            disagree, with_steps = [], 0
+            for key in keys:
+                if key in COHORT_KEYS or key in RUN_FLAGS or documented.get(key) == "inert":
+                    continue
+                mine, theirs = params[first].get(key), params[second].get(key)
+                if mine == theirs:
+                    continue
+                if mine is None or theirs is None:
+                    setter, other = (first, second) if theirs is None else (second, first)
+                    readers = read_by.get(key, set())
+                    if readers and not readers & listed[other]:
+                        with_steps += 1
+                    else:
+                        disagree.append("{} (only {} sets it)".format(key, setter))
+                else:
+                    disagree.append(key)
+            print("      parameters they disagree on: {}".format(", ".join(disagree) or "none"))
+            if with_steps:
+                print("      ({} more are set by one only, for steps the other does not list)".format(with_steps))
+    if not pairs:
+        print("  none")
+
+    if args.strict and (shared or unknown):
+        print("\nstrict: {} differing parameters, {} undocumented keys".format(len(shared), len(unknown)),
+              file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

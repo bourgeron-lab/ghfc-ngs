@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+
+# Self-contained coverage for params_matrix.
+#
+# Writes a data directory with three cohorts, two of which share a family, and a small
+# documentation table, then asserts what the report says of them: the parameter two files
+# disagree on, the one only some set, the inert key, the undocumented key, the run flag, the
+# shared family with its step gap, and the exit status with and without --strict. Also that a
+# value written with other spacing, quotes or line breaks is not a difference. Needs only python3.
+#
+#   scripts/params_matrix_test
+
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+matrix="${here}/params_matrix"
+work=$(mktemp -d)
+trap 'rm -rf "${work}"' EXIT
+cd "${work}"
+
+fail=0
+has() {
+    local name=$1 pattern=$2 file=$3
+    if grep -qE -- "${pattern}" "${file}"; then echo "  ok    ${name}"
+    else echo "  FAIL  ${name}: no line matching /${pattern}/ in:"; sed 's/^/        /' "${file}"; fail=1; fi
+}
+hasnot() {
+    local name=$1 pattern=$2 file=$3
+    if grep -qE -- "${pattern}" "${file}"; then echo "  FAIL  ${name}: a line matches /${pattern}/"; fail=1
+    else echo "  ok    ${name}"; fi
+}
+
+cat > doc.md <<'DOC'
+| Key | Read when | Documented under |
+|---|---|---|
+| `cohort_name` | always | x |
+| `steps` | always | x |
+| `pedigree` | optional | x |
+| `ref` | always | x |
+| `gnomad_filter_threshold` | `annotation` | x |
+| `wombat_config_list` 📄 | `wombat` | x |
+| `wombat_acmg_ruleset` | `wombat` | x |
+| `mei_label` 📄 | `mei` — **required** | x |
+| `resources` | always | x |
+| `clean_stale_families` | optional — a repair flag | x |
+| `bin_size` ✗ | never | x |
+DOC
+
+mkdir -p data/cohorts/A data/cohorts/B data/cohorts/C data/cohorts/empty
+printf 'FID\tIID\tPAT\tMAT\tSEX\tPHENO\nFAM1\tKID\tDAD\tMUM\t1\t2\nFAM1\tDAD\t0\t0\t1\t1\nFAM2\tSOLO\t0\t0\t2\t2\n' > data/cohorts/A/A.pedigree.tsv
+printf 'FAM1\tKID\tDAD\tMUM\t1\t2\nFAM1\tDAD\t0\t0\t1\t1\n' > data/cohorts/B/B.pedigree.tsv
+printf 'FAM9\tX\t0\t0\t1\t2\n' > data/cohorts/C/C.pedigree.tsv
+
+cat > data/cohorts/A/A.params.yml <<'YML'
+# cohort A
+cohort_name: "A"
+steps: ["annotation", "wombat", "mei"]   # a comment, with a # inside "quotes # kept"
+ref: "/ref/GRCh38.fasta"
+gnomad_filter_threshold: "0.01"
+wombat_config_list: [
+    "rare_high_impact.yml",
+    "de_novo_mutations.yml",
+  ] # one per line
+wombat_acmg_ruleset: "acmg-svi-2024.1"
+mei_label: "megane111"
+bin_size: 1000
+resources: {PYWOMBAT: {memory: "16.GB"}}
+YML
+cat > data/cohorts/B/B.params.yml <<'YML'
+cohort_name: B
+steps: [ "annotation","wombat" ]
+ref: /ref/GRCh38.fasta
+gnomad_filter_threshold: "0.001"
+wombat_config_list: ["rare_high_impact.yml", "de_novo_mutations.yml"]
+clean_stale_families: true
+mystery_key: 3
+YML
+cat > data/cohorts/C/C.params.yml <<'YML'
+cohort_name: "C"
+steps: ["annotation", "wombat"]
+ref: '/ref/GRCh38.fasta'
+gnomad_filter_threshold: "0.01"
+wombat_config_list: ["rare_high_impact.yml", "de_novo_mutations.yml"]
+wombat_acmg_ruleset: "acmg-svi-2024.1"
+YML
+
+status=0
+"${matrix}" data --doc doc.md > out.txt || status=$?
+[[ ${status} -eq 0 ]] && echo "  ok    without --strict the exit status is 0" || { echo "  FAIL  exit ${status} without --strict"; fail=1; }
+
+has "three files are found, a directory without one is skipped" '^3 parameters files' out.txt
+has "one parameter differs and does not belong to a cohort" 'do not belong to a cohort: 1$' out.txt
+has "its values are shown with the cohorts that set them" "'0.01' +A, C" out.txt
+has "and the other value" "'0.001' +B" out.txt
+hasnot "ref written three ways is one value" '^  ref$' out.txt
+hasnot "a list over several lines is the list on one" '^  wombat_config_list$' out.txt
+has "cohort keys that differ are only named" 'belong to a cohort: cohort_name, steps$' out.txt
+has "a parameter set in some files only" '^  wombat_acmg_ruleset = acmg-svi-2024.1$' out.txt
+has "with who sets it and who does not" 'set in A, C; not in B' out.txt
+has "an inert key" '^  bin_size: A$' out.txt
+has "an undocumented key" '^  mystery_key: B$' out.txt
+has "a run flag left in a file" '^  clean_stale_families: B \(true\)$' out.txt
+has "the cohorts sharing a family" 'A and B: 1 families \(1 of 2, 1 of 1\)' out.txt
+has "the step one lists and the other does not" 'steps only A lists: mei$' out.txt
+has "what they disagree on, a key only one sets included" 'disagree on: gnomad_filter_threshold, mystery_key \(only B sets it\), wombat_acmg_ruleset \(only A sets it\)$' out.txt
+has "a key of a step the other does not list is counted apart" '\(1 more are set by one only, for steps the other does not list\)' out.txt
+hasnot "cohorts with no family in common are not paired" 'A and C|B and C' out.txt
+
+status=0
+"${matrix}" data --doc doc.md --strict > /dev/null 2> err.txt || status=$?
+[[ ${status} -eq 1 ]] && echo "  ok    --strict exits 1 on a disagreement" || { echo "  FAIL  --strict exit ${status}"; fail=1; }
+has "and says why" 'strict: 1 differing parameters, 1 undocumented keys' err.txt
+
+status=0
+"${matrix}" data/cohorts/A/A.params.yml data/cohorts/C/C.params.yml --doc doc.md --strict > two.txt || status=$?
+[[ ${status} -eq 0 ]] && echo "  ok    two files that agree pass --strict" || { echo "  FAIL  agreeing files exit ${status}"; fail=1; }
+has "files can be named one by one" '^2 parameters files' two.txt
+
+if "${matrix}" data/cohorts/empty --doc doc.md > /dev/null 2>&1; then
+    echo "  FAIL  a directory without a parameters file was accepted"; fail=1
+else
+    echo "  ok    a directory without a parameters file is refused"
+fi
+
+if (( fail )); then echo "params_matrix: FAILED"; exit 1; fi
+echo "params_matrix: all checks passed"

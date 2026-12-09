@@ -36,6 +36,29 @@ In this order:
 Anything left over is either a tuning knob with a sane default or, quite possibly, dead. Look
 it up in the [index](#every-key-a-to-z): absent from it means it does nothing.
 
+### Comparing the files of cohorts that share families
+
+The cohorts of a data directory share one `samples/` and one `families/` tree, and each has its
+own parameters file. A parameter that shapes a file there (the gnomAD threshold, the VEP
+config, the Wombat configs, `wombat_acmg_ruleset`...) should have one value across them: two
+cohorts that list the same family with different values each rebuild it in turn, or leave it
+as whichever ran last. `scripts/params_matrix` reads every cohort's file and says where they
+stand:
+
+```bash
+scripts/params_matrix /pasteur/helix/projects/ghfc_wgs/WGS/GHFC-GRCh38
+scripts/params_matrix /pasteur/helix/projects/ghfc_wgs/WGS/GHFC-GRCh38 --strict   # exit 1 on a disagreement
+```
+
+It prints the parameters whose value differs between files, apart from those that belong to a
+cohort (`cohort_name`, `pedigree`, `steps`, `extractor_tsvs_list`, `resources`, `exclude_nodes`,
+`freq_*`, `cnv_panel_version`, `cnv_panel_max_fit_mad`); those only some files set; the inert
+keys of the [index](#every-key-a-to-z), the keys it does not list, and the run flags left in a
+file; then each pair of cohorts with families in common, with the steps one lists and the
+other does not and the parameters they disagree on. It writes nothing, needs only Python 3.6,
+and reads top-level keys without a YAML library: a value written as a block list in one file
+and a flow list in another is shown as different.
+
 ### What an empty string means
 
 The example files are full of `""`, and it means three different things:
