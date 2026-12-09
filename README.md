@@ -622,7 +622,7 @@ modules/expansionhunter/scripts/eh_tables_test
 
 #### MEI Workflow
 
-Mobile element insertion (MEI) calling with [MEGAnE](https://github.com/fcliquet/MEGAnE) v1.1.1 (image `fcliquet/megane:1.1.1-1`, which adds `ps` for Nextflow to v1.1.1), per sample, then joint-called per family and scored per cohort:
+Mobile element insertion (MEI) calling with [MEGAnE](https://github.com/fcliquet/MEGAnE) v1.1.1 (image `fcliquet/megane:1.1.1-2`, which adds to v1.1.1 `ps` for Nextflow and pysam 0.21, to read CRAM 3.1), per sample, then joint-called per family and scored per cohort:
 1. **Calling** - Per sample, MEGAnE's `call_genotype_38` calls and genotypes the insertions of Alu, L1, SVA and Dfam's other mobile elements in the CRAM, and the reference elements the sample lacks (absent MEs), against `ref` and its k-mer set (`mei_kmer`). The fork adds the SVAs MEGAnE misses (INFO/RESCUE, rules R1 to R5) and gives the same calls from run to run
 2. **Family joint calling** - MEGAnE's `joint_calling_hs` merges the members' insertions into one site list and genotypes every member at every site from the evidence each member's call kept, without reading the CRAMs again; the same for the absent MEs. Each PASS Alu, L1 or SVA insertion of a child with a genotyped parent is then checked against each parent's joint genotype and its own nearest call of any class within 100 bp, and labelled inherited, absent in both parents (a de novo candidate), uncertain, or undecided for want of a genotyped parent
 3. **Cohort scoring** - Every sample's PASS Alu, L1 and SVA sites are chained into cohort loci per class, a site joining a locus when it starts at most 50 bp after it ends, with the share of samples carrying each. Every PASS insertion is then ranked by `2(1 - gnomAD-SV AF) + 2(1 - cohort AF) + impact + 2 NDD + 0.5 CN_conf`, impact being 1 exonic, 0.5 genic, 0 intergenic, and `CN_conf` 1 when MEGAnE's genotype is of high confidence
@@ -1500,7 +1500,7 @@ The pipeline uses the following containers by default:
 - **DeepVariant**: `google/deepvariant:1.10.0-beta` for `MAKE_EXAMPLES`, `google/deepvariant:1.9.0` for `CALL_VARIANTS` and `POSTPROCESS_VARIANTS`. The mix gives the calls of 1.9.0 for the three stages; see [the DeepVariant versions](documentation/params.md#the-deepvariant-versions) before changing one
 - **GLnexus**: `cgrlab/glnexus:v1.4.1`
 - **VEP**: `fcliquet/ensembl-vep:release_115.0-samtools` (Ensembl's release 115 image plus samtools 1.24, which LOFTEE's `ANC_ALLELE` check needs; see `containers/vep/Dockerfile`)
-- **MEI**: `fcliquet/megane:1.1.1-1` (the [MEGAnE fork](https://github.com/fcliquet/MEGAnE), with samtools, bcftools, bedtools and python 3.7; its Dockerfile is in the fork)
+- **MEI**: `fcliquet/megane:1.1.1-2` (the [MEGAnE fork](https://github.com/fcliquet/MEGAnE), with samtools, bcftools, bedtools and python 3.7; its Dockerfile is in the fork)
 - **Sample QC**: `fcliquet/sampleqc:1.0.0` (somalier 0.3.5, bcftools 1.24, python3; see `containers/sampleqc/Dockerfile`)
 - **Genome QC**: `fcliquet/genomeqc:1.0.0` (samtools, bcftools and htslib 1.24, python3; see `containers/genomeqc/Dockerfile`)
 - **UPD**: `fcliquet/sampleqc:1.0.0`, for its bcftools 1.24 and python3
