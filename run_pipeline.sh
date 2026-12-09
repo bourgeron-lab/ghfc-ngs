@@ -79,6 +79,12 @@ OPTIONS:
                                 .ghfc-ngs.state.json; it is not carried over by --resume,
                                 so give it again.
     --here                      Launch from the current directory, not \$GHFC_NGS_RUNS/COHORT
+    --effective-params          With a COHORT whose project has a parameters file
+                                (<PROJECT>/<PROJECT>.params.yml beside cohorts/): write
+                                the effective parameters, the project file then the
+                                cohort file, into the launch directory, print the path
+                                and stop. Every run of such a cohort writes and reads
+                                that file.
 
 ENVIRONMENT:
     GHFC_NGS_REVISION           Branch, tag or commit to run instead of main
@@ -178,6 +184,65 @@ resolve_cohort_params() {
        Check the name, set GHFC_NGS_COHORTS, or pass --params-file FILE."
 }
 
+# Function to name the project parameters file of a cohort directory: <ROOT>/<PROJECT>.params.yml,
+# beside the cohorts/ directory and named after the directory that holds it (GHFC-GRCh38/
+# GHFC-GRCh38.params.yml). Prints nothing when there is none.
+project_params_of() {
+    local root file
+    root="$(dirname "$(dirname "$1")")"
+    file="$root/$(basename "$root").params.yml"
+    [[ -f "$file" ]] && printf '%s\n' "$file"
+    return 0
+}
+
+# Function to write the effective parameters of a run: the project file, then the cohort file.
+#   write_effective_params PROJECT_FILE COHORT_FILE OUTPUT
+# The cohorts of a project share samples/ and families/, so what shapes those is said once, in
+# the project file; a cohort file says what is the cohort's own (documentation/params.md).
+# Nextflow takes one parameters file, and reads some keys before the pipeline starts, so the
+# two are put together here, as text, top-level key by top-level key:
+#   - a key both files set is taken from the cohort file (the run says so, and names it);
+#   - the project's `resources` becomes `project_resources`: the pipeline applies it first and
+#     the cohort's `resources` over it, entry by entry;
+#   - two header lines name the files, which is how the run knows where its parameters are from.
+# Needs only awk: this script runs before any pipeline code is at hand.
+write_effective_params() {
+    local project="$1" cohort="$2" out="$3"
+    awk -v project="$project" -v cohort="$cohort" '
+        function key_of(line) {
+            if (match(line, /^[A-Za-z_][A-Za-z0-9_]*[ \t]*:/)) {
+                key = substr(line, 1, RLENGTH); sub(/[ \t]*:$/, "", key); return key
+            }
+            return ""
+        }
+        BEGIN {
+            while ((getline line < cohort) > 0) { k = key_of(line); if (k != "") in_cohort[k] = 1 }
+            close(cohort)
+            print "# Effective parameters of a ghfc-ngs run: the project file, then the cohort file."
+            print "# Written by the launcher at every launch. Do not edit: edit the two files it names."
+            print "#ghfc-ngs:project-params " project
+            print "#ghfc-ngs:cohort-params " cohort
+            print ""
+            print "# ---- " project
+            skip = 0
+            while ((getline line < project) > 0) {
+                if (line == "---" || line == "...") continue
+                k = key_of(line)
+                if (k == "resources") { sub(/^resources/, "project_resources", line); skip = 0 }
+                else if (k != "") skip = (k in in_cohort)
+                if (!skip) print line
+            }
+            close(project)
+            print ""
+            print "# ---- " cohort
+            while ((getline line < cohort) > 0) {
+                if (line == "---" || line == "...") continue
+                print line
+            }
+        }' > "$out.tmp.$$" || { rm -f "$out.tmp.$$"; return 1; }
+    mv "$out.tmp.$$" "$out"
+}
+
 # Default values
 PROFILE="slurm,apptainer"
 CONFIG=""
@@ -198,6 +263,8 @@ STUB_RUN=""
 EXTRA_ARGS=""
 COHORT=""
 COHORT_DIR=""
+PROJECT_PARAMS=""
+EFFECTIVE_ONLY=""
 RESUME_ID=""
 SUBMIT=""
 HERE=""
@@ -326,6 +393,10 @@ while [[ $# -gt 0 ]]; do
             HERE=1
             shift
             ;;
+        --effective-params)
+            EFFECTIVE_ONLY=1
+            shift
+            ;;
         --dry-run)
             DRY_RUN="-preview"
             shift
@@ -351,8 +422,10 @@ if [[ -n "$COHORT" ]]; then
         echo "WARNING: --params-file given; ignoring cohort name '$COHORT'." >&2
     else
         resolve_cohort_params "$COHORT"
+        PROJECT_PARAMS="$(project_params_of "$COHORT_DIR")"
     fi
 fi
+[[ -z "$EFFECTIVE_ONLY" || -n "$COHORT_DIR" ]] || die "--effective-params needs a cohort name"
 
 # The label of this run: the cohort name, else the params file's cohort_name. It names the
 # Slurm job, which is how a live run is found again
@@ -366,6 +439,10 @@ fi
 DATA_DIR="${DATA#--data }"
 if [[ -z "$DATA_DIR" && -n "$PARAMS_FILE" ]]; then
     DATA_DIR="$(sed -n 's/^data:[[:space:]]*["'"'"']\{0,1\}\([^"'"'"' ]*\).*/\1/p' "${PARAMS_FILE#-params-file }" | head -1)"
+fi
+# data is the project's to say: with a project parameters file, it is there
+if [[ -z "$DATA_DIR" && -n "$PROJECT_PARAMS" ]]; then
+    DATA_DIR="$(sed -n 's/^data:[[:space:]]*["'"'"']\{0,1\}\([^"'"'"' ]*\).*/\1/p' "$PROJECT_PARAMS" | head -1)"
 fi
 PROJECT=""
 if [[ -n "$DATA_DIR" ]]; then
@@ -393,14 +470,14 @@ fi
 
 # A second real run of the same cohort would race the first one on every output it publishes.
 # Inside the submitted job, the job itself is the one squeue finds, so it is left out.
-if [[ -n "$LABEL" && -z "$DRY_RUN" ]] && command -v squeue &> /dev/null; then
+if [[ -n "$LABEL" && -z "$DRY_RUN" && -z "$EFFECTIVE_ONLY" ]] && command -v squeue &> /dev/null; then
     # ghfc-ngs.<COHORT> too: the name jobs had before the project was part of it
     LIVE="$(squeue -h -u "$USER" -n "$JOB_NAME,ghfc-ngs.${LABEL}" -o %i 2>/dev/null | grep -vx "${SLURM_JOB_ID:-none}" | head -1 || true)"
     [[ -z "$LIVE" ]] || die "$JOB_NAME is already queued or running as Slurm job $LIVE. Stop it first: scancel --signal=TERM --batch $LIVE"
 fi
 
 # Hand the very same command line, minus --submit, to a Slurm job, and return
-if [[ -n "$SUBMIT" ]]; then
+if [[ -n "$SUBMIT" && -z "$EFFECTIVE_ONLY" ]]; then
     [[ -n "$LABEL" ]] || die "--submit needs a cohort name, or a params file that sets cohort_name"
     command -v sbatch &> /dev/null || die "--submit: sbatch is not available on $(hostname)"
     mkdir -p "$LAUNCH_DIR/.submit"
@@ -459,6 +536,21 @@ fi
 
 mkdir -p "$LAUNCH_DIR"
 cd "$LAUNCH_DIR"
+
+# A project parameters file beside cohorts/: the run reads the two files as one, written here
+# at every launch, so that it holds what the files say now
+if [[ -n "$PROJECT_PARAMS" ]]; then
+    EFFECTIVE="$LAUNCH_DIR/$COHORT.effective.params.yml"
+    write_effective_params "$PROJECT_PARAMS" "${PARAMS_FILE#-params-file }" "$EFFECTIVE" \
+        || die "could not write $EFFECTIVE"
+    echo "Parameters: $PROJECT_PARAMS, then ${PARAMS_FILE#-params-file }"
+    PARAMS_FILE="-params-file $EFFECTIVE"
+fi
+if [[ -n "$EFFECTIVE_ONLY" ]]; then
+    [[ -n "$PROJECT_PARAMS" ]] || die "no project parameters file beside $(dirname "$COHORT_DIR"): the run reads ${PARAMS_FILE#-params-file } alone"
+    echo "$EFFECTIVE"
+    exit 0
+fi
 
 # --resume with a cohort and no session: the cohort's own last run, which a bare -resume in a
 # directory shared by several cohorts would not be

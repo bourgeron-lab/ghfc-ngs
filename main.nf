@@ -315,6 +315,9 @@ def buildStateRecord(Map opts) {
             individuals: n_individuals
         ],
         params_file: params_file ? [path: params_file, sha256: CohortState.sha256(params_file)] : null,
+        // The project file and the cohort file the effective file above was written from, null
+        // for a run on one parameters file
+        params_sources: paramsSourcesRecord(),
         // Where the run lives, so a tool can go from a cohort to its log and its Slurm job
         launch: launchInfo(),
         params_effective_sha256: effectiveParamsSha(),
@@ -878,14 +881,20 @@ def validateParams() {
 
     // The cohort's `resources:` overrides are only read by sized() in nextflow.config, task by task,
     // so a typo there would surface hours into the run, or - for a key that matches nothing - never.
+    // project_resources is the project file's resources: block, applied first (run_pipeline.sh
+    // renames it when it writes the effective parameters file)
+    def process_names = ResourceOverrides.processNames(projectDir.toFile())
     // containsKey first: reading an unset params key, even with get(), logs a warning every run.
-    def resource_check = ResourceOverrides.check(params.containsKey('resources') ? params.resources : null,
-        ResourceOverrides.processNames(projectDir.toFile()),
-        [memory: params.max_memory, cpus: params.max_cpus, time: params.max_time])
-    resource_check.warnings.each { log.warn(it) }
-    if (resource_check.errors) {
-        recordFailedRun("invalid resources: ${resource_check.errors.join('; ')}")
-        exit 1, "ERROR: invalid resources in the parameters file:\n  ${resource_check.errors.join('\n  ')}"
+    def ceilings = [memory: params.max_memory, cpus: params.max_cpus, time: params.max_time]
+    def resource_check = ResourceOverrides.check(params.containsKey('resources') ? params.resources : null, process_names, ceilings)
+    def project_check = ResourceOverrides.check(params.containsKey('project_resources') ? params.project_resources : null, process_names, ceilings)
+    // What both report is about the ceilings, which each check looks at: said once
+    def in_project = { String text -> "in the project parameters file, ${text}".toString() }
+    (resource_check.warnings + project_check.warnings.findAll { !(it in resource_check.warnings) }.collect(in_project)).each { log.warn(it) }
+    def resource_errors = resource_check.errors + project_check.errors.findAll { !(it in resource_check.errors) }.collect(in_project)
+    if (resource_errors) {
+        recordFailedRun("invalid resources: ${resource_errors.join('; ')}")
+        exit 1, "ERROR: invalid resources in the parameters file:\n  ${resource_errors.join('\n  ')}"
     }
 }
 
@@ -1918,6 +1927,22 @@ def checkPedigreeConflicts(pedigree_file) {
     }
 }
 
+// params_sources of the run record: {project: {path, sha256}, cohort: {path, sha256}}, or null
+def paramsSourcesRecord() {
+    def sources = paramsSources()
+    if (!sources) return null
+    return sources.collectEntries { kind, path -> [(kind): [path: path, sha256: CohortState.sha256(path)]] }
+}
+
+// The project file and the cohort file this run's parameters were put together from, when
+// run_pipeline.sh wrote the effective file it reads: [project: path, cohort: path]. Null for a
+// run on one parameters file (lib/ParamScope.groovy).
+def paramsSources() {
+    def path = resolveParamsFilePath()
+    if (!path || !new File(path.toString()).isFile()) return null
+    return ParamScope.sources(new File(path.toString()).getText('UTF-8'))
+}
+
 // The top-level keys of a parameters file, or null when it cannot be read or is not a mapping.
 // A function, not a closure held in a variable: the strict syntax parser does not call those by name.
 def readParamsYaml(String path) {
@@ -1944,9 +1969,27 @@ def warnParamsOfSharedCohorts(Map mine, Map others) {
     def my_params = readParamsYaml(my_path.toString())
     if (my_params == null) return
 
-    def flags = ParamScope.runFlags(my_params)
-    if (flags) {
-        log.warn "PARAMETERS: ${new File(my_path.toString()).name} sets ${flags.join(', ')}. ${flags.size() == 1 ? 'It says' : 'They say'} what one run may do, and ${flags.size() == 1 ? 'applies' : 'apply'} to every run while in the file: give ${flags.size() == 1 ? 'it' : 'them'} on the command line instead"
+    // With a project parameters file, the run reads the effective file run_pipeline.sh wrote
+    // from it and the cohort file: its header names the two, and each is read for what it says
+    def sources = paramsSources()
+    def project_params = sources ? readParamsYaml(sources.project) : null
+    def cohort_params = sources ? readParamsYaml(sources.cohort) : null
+    if (sources && project_params != null && cohort_params != null) {
+        def misplaced = ParamScope.misplaced(project_params, cohort_params)
+        if (misplaced.in_cohort) {
+            log.warn "PARAMETERS: ${new File(sources.cohort).name} sets ${misplaced.in_cohort.join(', ')}, which ${misplaced.in_cohort.size() == 1 ? 'is' : 'are'} the project's to say: ${misplaced.in_cohort.size() == 1 ? 'it shapes' : 'they shape'} files under samples/ or families/, which the cohorts of ${new File(sources.project).name} share. The cohort's value is used for this run; move ${misplaced.in_cohort.size() == 1 ? 'it' : 'them'} to the project file"
+        }
+        if (misplaced.in_project) {
+            log.warn "PARAMETERS: ${new File(sources.project).name} sets ${misplaced.in_project.join(', ')}, which ${misplaced.in_project.size() == 1 ? 'is' : 'are'} a cohort's own: ${misplaced.in_project.size() == 1 ? 'it applies' : 'they apply'} to every cohort of the project that does not set ${misplaced.in_project.size() == 1 ? 'it' : 'them'}"
+        }
+    }
+
+    def flagged = sources ? [(sources.project): project_params, (sources.cohort): cohort_params] : [(my_path.toString()): my_params]
+    flagged.each { path, file_params ->
+        def flags = ParamScope.runFlags(file_params)
+        if (flags) {
+            log.warn "PARAMETERS: ${new File(path.toString()).name} sets ${flags.join(', ')}. ${flags.size() == 1 ? 'It says' : 'They say'} what one run may do, and ${flags.size() == 1 ? 'applies' : 'apply'} to every run while in the file: give ${flags.size() == 1 ? 'it' : 'them'} on the command line instead"
+        }
     }
 
     def my_families = mine.keySet()
@@ -1958,6 +2001,8 @@ def warnParamsOfSharedCohorts(Map mine, Map others) {
         if (!new File(their_path).isFile()) return
         def their_params = readParamsYaml(their_path)
         if (their_params == null) return
+        // Another cohort of the project runs on the same project file, with its own over it
+        if (project_params != null) their_params = ParamScope.effective(project_params, their_params)
         def found = ParamScope.disagreements(my_params, their_params)
         if (found) {
             log.warn "PARAMETERS: ${params.cohort_name} shares ${common.size()} ${common.size() == 1 ? 'family' : 'families'} with ${cohort}, and their parameters files differ on ${found.size()} project-level ${found.size() == 1 ? 'key' : 'keys'}: ${found.collect { ParamScope.describe(it) }.join('; ')}. Each cohort's run builds the shared families its own way: give the two files one value (scripts/params_matrix compares them)"

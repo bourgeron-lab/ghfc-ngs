@@ -81,6 +81,7 @@ across many cohorts into one list without losing track of which is which.
     "path": "/pasteur/helix/projects/ghfc_wgs/WGS/GHFC-GRCh38/cohorts/EAGER/EAGER.params.yml",
     "sha256": "fb6d11d8c0335d176533755eb7d926635d6d013aae7fb2463d2481613d4a248c"
   },
+  "params_sources": null,
   "params_effective_sha256": "4f50615493b5f007beb00925c53982225215ffc7a6b5f214256ff3c83f7557b2",
   "launch": {
     "dir": "/pasteur/helix/projects/ghfc_wgs/WGS/GHFC-GRCh38/runs/EAGER",
@@ -151,6 +152,7 @@ across many cohorts into one list without losing track of which is which.
 | `pedigree.families` | int | no pedigree parsed | Distinct FIDs. The denominator for family-level steps. |
 | `pedigree.individuals` | int | no pedigree parsed | Distinct barcodes. The denominator for sample-level steps. |
 | `params_file` | object | **no `-params-file` given** | `{path, sha256}` of the YAML. Recovered from the command line, since Nextflow does not expose it. |
+| `params_sources` | object | **the run read one parameters file** | Only when the project has a parameters file of its own: `{project: {path, sha256}, cohort: {path, sha256}}`, the two files the launcher wrote `params_file` from. `params_file` is then the effective file in the launch directory (`<COHORT>.effective.params.yml`), rewritten at every launch: to know whether the parameters were edited since the run, compare these two checksums, not `params_file.sha256`. See documentation/params.md, "A project file and a cohort file". |
 | `params_effective_sha256` | string | rarely, if params will not serialise | SHA-256 of the resolved parameter map. See [Checksums](#checksums). |
 | `launch.dir` | string | — | Nextflow's `launchDir`: where `.nextflow.log`, `reports/` and the session cache of this run are. `$GHFC_NGS_RUNS/<COHORT>` for a run started by cohort name. |
 | `launch.slurm_job_id` | string | **not run inside Slurm** | The job running Nextflow itself, for `--submit` runs. `squeue -j` on it is the liveness check a `running` record otherwise lacks. |

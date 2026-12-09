@@ -76,6 +76,10 @@ on 1 project-level key: wombat_acmg_ruleset (here acmg-svi-2024.1, not set there
   that never runs `mei` has no say on `mei_label`.
 - A value given on the command line is not seen: only the files are.
 
+With a [project file](#a-project-file-and-a-cohort-file), the other cohort is read as the run
+itself is: the project's keys with its own over them. Two cohorts of one project can then only
+differ on what a cohort file wrongly holds.
+
 It also warns when the file sets a key of scope **run** (`clean_stale_families`,
 `clean_ploidy_stale_families`, `deepvariant_sex_recall`, `deepvariant_sex_recall_limit`,
 `pedigree_conflicts`, `pedigree_strict`, `freq_rebuild`, `freq_snapshot`): it then applies to
@@ -97,7 +101,7 @@ The example files are full of `""`, and it means three different things:
 
 ## Every key, A to Z
 
-105 keys are read by the code; 20 more are in circulation and do nothing. Everything either
+106 keys are read by the code; 20 more are in circulation and do nothing. Everything either
 program can see is in this table. A key that is not here is not read by anything.
 
 **Scope** says whose decision a key is. The cohorts of a data directory share one `samples/` and
@@ -199,6 +203,7 @@ The run warns when it finds otherwise ([Parameters two cohorts disagree on](#par
 | `pedigree` | optional — defaults to the cohort's pedigree | [Core paths and identity](#core-paths-and-identity) | cohort |
 | `pedigree_conflicts` | always | [Core paths and identity](#core-paths-and-identity) | run |
 | `pedigree_strict` | always | [Core paths and identity](#core-paths-and-identity) | run |
+| `project_resources` | always, checked at startup — written by the launcher, not by hand | [`resources`](#resources-per-cohort-cpus-memory-and-time) | both |
 | `ref` | most steps | [Reference genomes](#reference-genomes) | project |
 | `ref_name` 📄 | `alignment` and everything downstream | [Reference genomes](#reference-genomes) | project |
 | `ref_par1_end` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
@@ -270,6 +275,46 @@ are tried, in order:
 
 A local copy therefore wins over the shared one. If neither exists the runner stops before
 launching Nextflow and prints both paths it tried.
+
+### A project file and a cohort file
+
+The cohorts of a data directory share one `samples/` and one `families/` tree. What shapes
+the files there (the reference, the DeepVariant and annotation settings, the Wombat configs,
+every label of a family-level step: the keys of scope **project** in the
+[index](#every-key-a-to-z)) is one decision for the project, not one per cohort. A project can
+say it once, in a parameters file of its own beside `cohorts/`, named after the directory
+that holds it:
+
+```
+GHFC-GRCh38/
+  GHFC-GRCh38.params.yml            the project: data, ref, gnomad_*, vep_*, wombat_*, labels...
+  cohorts/
+    CANDY_mpx/CANDY_mpx.params.yml  the cohort: cohort_name, steps, extractor_tsvs_list, freq_*...
+```
+
+When that file exists, a run started by cohort name reads the two as one. Nextflow takes a
+single parameters file, and reads some keys before the pipeline starts, so the launcher
+writes the **effective parameters** into the launch directory at every launch,
+`runs/<COHORT>/<COHORT>.effective.params.yml`, and passes that:
+
+- the project's keys, then the cohort's;
+- a key both files set is taken from the cohort file, and the run warns: it is the project's
+  to say (the warning will become a refusal);
+- `resources` may be in both: the project's is applied first (it travels as
+  `project_resources`), the cohort's over it, entry by entry, so a family that needs more
+  memory is said once for every cohort that lists it;
+- two header lines name the files it was written from, and the run records them
+  (`params_sources` in the [state file](../COHORT_STATE.md)).
+
+```bash
+ghfc-ngs CANDY_mpx --effective-params    # write the file, print its path, stop
+```
+
+The run also warns when the project file sets a key of scope **cohort** (`steps`, say, would
+then apply to every cohort that sets none), and when either file sets a key of scope **run**.
+
+Without a project file nothing changes: the cohort file is read alone, as is any file given
+with `--params-file`.
 
 ### Giving the file by path
 
@@ -1494,6 +1539,12 @@ The cpus, memory and time of every process have defaults in `nextflow.config`, s
 family. A cohort that needs something else — an exome cohort needs far less, a 40-member
 family far more — says so here rather than in a config file of its own, so that it is part of
 the file every run of the cohort is recorded against.
+
+A [project parameters file](#a-project-file-and-a-cohort-file) may hold a `resources:` block
+too, for what follows a process or a family in every cohort. It is applied first and the
+cohort's block over it: for one task, the project's process entry, its glob, its exact family
+or sample, then the same three of the cohort's, each setting only the fields it names. The
+launcher passes the project's block as `project_resources`; do not write that key by hand.
 
 ```yaml
 resources:

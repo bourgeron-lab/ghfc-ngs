@@ -44,6 +44,9 @@
 #                   BC004 under FAM99, which is reported as FAM02's alias. Then a real run with
 #                   nothing to do writes the state file, which must record FAM01 as held, and a
 #                   run with pedigree_conflicts: fail is refused.
+#   9. projectfile - a project parameters file beside cohorts/ and a cohort one: the launcher
+#                   writes the effective file from the two, a real run reads it, warns of a key
+#                   in the wrong file either way, and records the file and its two sources.
 #
 # A pass fails on any FAILED task, and when the tasks it ran - name and tag, sorted - differ from
 # expected/<pass>.tasks.txt. The rerun is the planner's own test: anything it schedules is
@@ -772,6 +775,69 @@ then
 else
     echo "  ok    conflict: FAM01 held and recorded in the state file, with the per-step record"
 fi
+cp "${state}" "${out}/state.before.json" 2> /dev/null || true
+
+# --- 9. a project parameters file and a cohort one ------------------------------------------
+
+# The project says what shapes samples/ and families/, the cohort what is its own. The launcher
+# writes the effective file from the two (run_pipeline.sh --effective-params: no Nextflow, and
+# the cluster's modules and limits made to do nothing), and a real run reads it. The cohort file
+# also sets a key that is the project's, and the project file three that are a cohort's (the
+# fixture's extractor list, and the scenario's panel version and frequency label): the run
+# warns of both, goes on with the cohort's value, and records where its parameters came from.
+{
+    cat "${base}"
+    printf '%s\n' "${valid_scenario[@]:2}"
+    printf '%s\n' 'resources:' '  PYWOMBAT:' '    memory: 9.GB'
+} > "${data}/data.params.yml"
+printf '%s\n' 'cohort_name: "STUB"' 'steps: ["deepvariant_family"]' 'wombat_acmg_ruleset: "acmg-svi-2024.1"' \
+    'resources:' '  GLNEXUS_FAMILY: { cpus: 2 }' > "${data}/cohorts/STUB/STUB.params.yml"
+printf 'module() { :; }\nulimit() { :; }\n' > "${out}/no_cluster.sh"
+effective=$(GHFC_NGS_COHORTS="${data}/cohorts" GHFC_NGS_RUNS="${out}/runs" BASH_ENV="${out}/no_cluster.sh" \
+    bash "${root}/run_pipeline.sh" STUB --effective-params 2> "${out}/projectfile.launcher.err" | tail -n 1) || true
+rm -f "${state}"
+echo "=== projectfile"
+if [[ ! -f "${effective}" ]]; then
+    echo "  FAIL  projectfile: the launcher wrote no effective parameters file (see ${out}/projectfile.launcher.err)"; fail=1
+elif ! (cd "${out}/launch" && "${nextflow}" run "${root}/main.nf" -params-file "${effective}" \
+        -c "${here}/ci.config" > "${out}/projectfile.out" 2>&1); then
+    echo "  FAIL  projectfile: the run on the effective file failed (see ${out}/projectfile.out)"; fail=1
+else
+    if ! grep -qF "STUB.params.yml sets wombat_acmg_ruleset, which is the project's to say" "${out}/projectfile.out"; then
+        echo "  FAIL  projectfile: no warning for a project key in the cohort file"; fail=1
+    elif ! grep -qF "data.params.yml sets cnv_panel_version, extractor_tsvs_list, freq_label, which are a cohort's own" "${out}/projectfile.out"; then
+        echo "  FAIL  projectfile: no warning for a cohort key in the project file"; fail=1
+    else
+        echo "  ok    projectfile: the run warns of a key in the wrong file, either way"
+    fi
+    if python3 - "${state}" "${effective}" "${data}" << 'PY'
+import hashlib, json, sys
+state, effective, data = sys.argv[1:4]
+run = json.load(open(state))["last_run"]
+sha = lambda path: hashlib.sha256(open(path, "rb").read()).hexdigest()
+assert run["status"] == "success", run["status"]
+assert run["params_file"] == {"path": effective, "sha256": sha(effective)}, run["params_file"]
+project, cohort = data + "/data.params.yml", data + "/cohorts/STUB/STUB.params.yml"
+assert run["params_sources"] == {
+    "project": {"path": project, "sha256": sha(project)},
+    "cohort": {"path": cohort, "sha256": sha(cohort)},
+}, run["params_sources"]
+assert run["wombat_acmg_ruleset"] == "acmg-svi-2024.1", run["wombat_acmg_ruleset"]
+PY
+    then
+        echo "  ok    projectfile: the run record names the effective file and its two sources, and the cohort's value won"
+    else
+        echo "  FAIL  projectfile: the state file does not record the effective file and its sources (${state})"; fail=1
+    fi
+fi
+# A run on one parameters file has no sources
+if python3 -c 'import json, sys; sys.exit(0 if json.load(open(sys.argv[1]))["last_run"].get("params_sources", 0) is None else 1)' \
+        "${out}/state.before.json" 2> /dev/null; then
+    echo "  ok    projectfile: a run on one parameters file records no sources"
+else
+    echo "  FAIL  projectfile: the single-file run's record has params_sources set, or was not kept"; fail=1
+fi
+rm -f "${data}/data.params.yml" "${data}/cohorts/STUB/STUB.params.yml"
 
 expect_refusal pedigree_conflicts_fail "another cohort lists with other rows, and pedigree_conflicts is fail" \
     "${valid_scenario[@]}" 'pedigree_conflicts: "fail"'
