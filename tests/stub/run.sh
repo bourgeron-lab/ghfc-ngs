@@ -823,6 +823,9 @@ assert run["params_sources"] == {
     "cohort": {"path": cohort, "sha256": sha(cohort)},
 }, run["params_sources"]
 assert run["wombat_acmg_ruleset"] == "acmg-svi-2024.1", run["wombat_acmg_ruleset"]
+# The step the run asked for holds the checksum of each of the two files
+entry = json.load(open(state))["last_run_by_step"]["deepvariant_family"]["last"]
+assert entry["params_sources_sha256"] == {"project": sha(project), "cohort": sha(cohort)}, entry
 PY
     then
         echo "  ok    projectfile: the run record names the effective file and its two sources, and the cohort's value won"
