@@ -188,9 +188,9 @@ resolve_cohort_params() {
 # beside the cohorts/ directory and named after the directory that holds it (GHFC-GRCh38/
 # GHFC-GRCh38.params.yml). Prints nothing when there is none.
 project_params_of() {
-    local root
+    local root file
     root="$(dirname "$(dirname "$1")")"
-    local file="$root/$(basename "$root").params.yml"
+    file="$root/$(basename "$root").params.yml"
     [[ -f "$file" ]] && printf '%s\n' "$file"
     return 0
 }
