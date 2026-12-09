@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Self-contained coverage for build_annotation_bundle.
+
+A synthetic chrM (random bases, N at 3107, a few codons planted) and tiny source files in the
+formats of the real downloads. Asserts the vertebrate mitochondrial code (TGA is W, AGA and AGG are
+stops, ATA starts), the minus strand of MT-ND6, the ATP8/ATP6 overlap, the incomplete terminal codon,
+one row per possible SNV, per-allele MITOMAP fields and percent frequencies, ClinVar stars, HelixMTdb
+rows with two ALT alleles skipped, the modified MLC, REF disagreements counted, a missing known
+variant failing the build, and two builds giving the same bytes. Needs only python3.
+
+    scripts/mito/build_annotation_bundle_test
+"""
+
+import csv
+import gzip
+import importlib.machinery
+import importlib.util
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = os.path.join(HERE, "build_annotation_bundle")
+_loader = importlib.machinery.SourceFileLoader("bundle", SCRIPT)
+_spec = importlib.util.spec_from_loader("bundle", _loader)
+bundle = importlib.util.module_from_spec(_spec)
+_loader.exec_module(bundle)
+
+failures = []
+
+
+def check(label, condition):
+    print("  {}  {}".format("ok  " if condition else "FAIL", label))
+    if not condition:
+        failures.append(label)
+
+
+# ---------------------------------------------------------------------------------------------
+# A synthetic chrM
+
+rng = random.Random(7)
+seq = [rng.choice("ACGT") for _ in range(bundle.CHRM_LENGTH)]
+
+
+def plant(pos, bases):
+    for i, base in enumerate(bases):
+        seq[pos - 1 + i] = base
+
+
+plant(3107, "N")
+plant(3307, "ATA")    # MT-ND1 codon 1: ATA, a start in table 2
+plant(3310, "TGG")    # MT-ND1 codon 2: W; G>A at 3312 makes TGA, still W
+plant(3313, "AGA")    # MT-ND1 codon 3: AGA, a stop in table 2
+plant(3316, "CTG")    # MT-ND1 codon 4: L
+plant(14671, "CAT")   # MT-ND6 (minus strand) codon 1: ATG read on the other strand
+KNOWN_REFS = {3243: "A", 1555: "A", 11778: "G", 8993: "T", 3271: "T", 8344: "A"}
+for pos, base in KNOWN_REFS.items():
+    plant(pos, base)
+plant(9000, "C")
+seq = "".join(seq)
+
+# ---------------------------------------------------------------------------------------------
+# Unit checks of the code
+
+c = bundle.protein_consequences(seq, 3312, "A")
+check("TGG>TGA is synonymous (W) in the mitochondrial code", c == [("MT-ND1", "synonymous_variant", "TGG/TGA", "p.W2W")])
+c = bundle.protein_consequences(seq, 3313, "G")
+check("AGA is a stop: AGA>GGA is stop_lost", c[0][1] == "stop_lost" and c[0][3] == "p.*3G")
+c = bundle.protein_consequences(seq, 3315, "G")
+check("AGA>AGG keeps the stop", c[0][1] == "stop_retained_variant")
+c = bundle.protein_consequences(seq, 3317, "A")
+check("CTG>CAG is missense L>Q", c[0][1:] == ("missense_variant", "CTG/CAG", "p.L4Q"))
+c = bundle.protein_consequences(seq, 3309, "G")
+check("ATA>ATG at codon 1 keeps the start", c[0][1] == "start_retained_variant" and c[0][3] == "p.M1M")
+c = bundle.protein_consequences(seq, 3308, "C")
+check("ATA>ACA at codon 1 loses the start", c[0][1] == "start_lost")
+c = bundle.protein_consequences(seq, 14672, "C")
+check("MT-ND6 on the minus strand: ATG>AGG loses the start", c == [("MT-ND6", "start_lost", "ATG/AGG", "p.M1*")])
+c = bundle.consequence_columns(seq, 8530, "A")
+check("ATP8/ATP6 overlap gives both genes", c["gene"] == "MT-ATP8,MT-ATP6")
+c = bundle.protein_consequences(seq, 4262, "A")
+check("MT-ND1's last, incomplete codon", c == [("MT-ND1", "incomplete_terminal_codon_variant", ".", ".")])
+check("tRNA position", bundle.consequence_columns(seq, 3243, "G")["consequence"] == "non_coding_transcript_exon_variant")
+check("control region", bundle.consequence_columns(seq, 16100, "A")["consequence"] == "control_region_variant")
+check("frameshift from length", bundle.indel_consequences(3320, "C", "CA")["consequence"] == "frameshift_variant")
+check("inframe deletion", bundle.indel_consequences(3320, "CAAA", "C")["consequence"] == "inframe_deletion")
+check("mlc_mod with no homoplasmy is MLC", bundle.mlc_mod("0.8", "0") == 0.8)
+check("mlc_mod with 99 homoplasmic carriers is MLC/3", abs(bundle.mlc_mod("0.9", "99") - 0.3) < 1e-9)
+check("start notation: I1L vs M1L agree", bundle.same_but_start({("MT-ND2", "p.I1L")}, {("MT-ND2", "p.M1L")}))
+check("start notation: a real difference stays one", not bundle.same_but_start({("MT-ND2", "p.L5P")}, {("MT-ND2", "p.L5R")}))
+
+# ---------------------------------------------------------------------------------------------
+# Sources in the formats of the real files
+
+
+def write(path, text, gz=False):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if gz:
+        with gzip.open(path, "wt") as handle:
+            handle.write(text)
+    else:
+        with open(path, "w") as handle:
+            handle.write(text)
+
+
+def alt_of(pos):
+    return {3243: "G", 1555: "G", 11778: "A", 8993: "G", 3271: "C", 8344: "G"}[pos]
+
+
+def make_raw(raw, with_clinvar_3243=True):
+    known = sorted(KNOWN_REFS)
+    lines = ["##fileformat=VCFv4.2",
+             '##INFO=<ID=AC,Number=A,Type=Float,Description="x">',
+             '##INFO=<ID=AF,Number=A,Type=Float,Description="x">',
+             '##INFO=<ID=homoplasmy,Number=A,Type=String,Description="x">',
+             '##INFO=<ID=Disease,Number=.,Type=String,Description="x">',
+             '##INFO=<ID=DiseaseStatus,Number=.,Type=String,Description="x">',
+             "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"]
+    for pos in known:
+        if pos == 8993:
+            lines.append("MT\t8993\t.\tT\tC,G\t.\t.\tAC=2,6;AF=0.0030,0.0090;homoplasmy=-,+;"
+                         "Disease=Leigh-A,NARP-B;DiseaseStatus=Cfrm-[LP],Cfrm-[P]")
+        else:
+            lines.append("MT\t{}\t.\t{}\t{}\t.\t.\tAF=1.5;Disease=Disease-{};DiseaseStatus=Cfrm-[P]".format(
+                pos, KNOWN_REFS[pos], alt_of(pos), pos))
+    lines.append("MT\t9000\t.\tG\tA\t.\t.\tAF=1;Disease=x;DiseaseStatus=Reported")  # REF is C here
+    write(os.path.join(raw, "mitomap_disease", "disease.vcf"), "\n".join(lines) + "\n")
+    write(os.path.join(raw, "mitomap_polymorphisms", "polymorphisms.vcf"),
+          "##fileformat=VCFv4.2\n" + lines[2] + "\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+          "MT\t3317\t.\tT\tA\t.\t.\tAF=25.0\n")
+    write(os.path.join(raw, "mitotip", "mitotip_scores.txt"),
+          "Position\trCRS\tAlt\tMitoTIP_Score\tQuartile\tCount\tPercentage\tMitomap_Status\n"
+          "3243\tA\t:\t20.1\tQ1\t0\t0\tAbsent\n3243\tA\tG\t13.3\tQ2\t0\t0\tConfirmed\n")
+    clin = ["##fileformat=VCFv4.1", "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"]
+    for pos in known:
+        if pos == 3243 and not with_clinvar_3243:
+            continue
+        status = "reviewed_by_expert_panel" if pos == 3243 else "criteria_provided,_single_submitter"
+        clin.append("MT\t{}\t{}\t{}\t{}\t.\t.\tCLNSIG=Pathogenic;CLNREVSTAT={};CLNDN=Some_disease".format(
+            pos, 1000 + pos, KNOWN_REFS[pos], alt_of(pos), status))
+    write(os.path.join(raw, "clinvar", "clinvar_MT.vcf"), "\n".join(clin) + "\n")
+    gn = ["##fileformat=VCFv4.2", '##INFO=<ID=hap_defining_variant,Number=0,Type=Flag,Description="x">',
+          "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"]
+    for pos in known:
+        gn.append("chrM\t{}\t.\t{}\t{}\t.\tPASS\tAN=56434;AC_hom=1;AF_hom=1.8e-05;AC_het=0;AF_het=0;max_hl=1;"
+                  "pon_mt_trna_prediction=likely_pathogenic;pon_ml_probability_of_pathogenicity=0.7".format(
+                      pos, KNOWN_REFS[pos], alt_of(pos)))
+    gn.append("chrM\t3317\t.\tT\tA\t.\tPASS\tAN=56434;AC_hom=9000;AF_hom=0.16;AC_het=1;AF_het=0;max_hl=1;"
+              "hap_defining_variant")
+    gn.append("chrM\t3320\t.\t{}\t{}A\t.\tnpg\tAN=56434;AC_hom=0;AF_hom=0;AC_het=3;AF_het=5e-05;max_hl=0.4".format(
+        seq[3319], seq[3319]))
+    write(os.path.join(raw, "gnomad", "gnomad.genomes.v3.1.sites.chrM.vcf.bgz"), "\n".join(gn) + "\n", gz=True)
+    write(os.path.join(raw, "helixmtdb", "HelixMTdb_20200327.tsv"),
+          "locus\talleles\tfeature\tgene\tcounts_hom\tAF_hom\tcounts_het\tAF_het\tmean_ARF\tmax_ARF\th1\th2\n"
+          'chrM:3317\t["T","A"]\tprotein_coding_gene\tMT-ND1\t99\t0.25\t2\t1e-5\t0.8\t0.9\t[]\t[]\n'
+          'chrM:3317\t["T","A","G"]\tprotein_coding_gene\tMT-ND1\t0\t0.0\t1\t5e-6\t0.7\t0.7\t[]\t[]\n')
+    rows = ["Mithril_id,Start,Ref,Alt,Gene_symbol,ref_aa,alt_aa,aa_pos,APOGEE2_score,APOGEE2",
+            "M1,3317,T,A,MT-ND1,L,Q,4,0.91,Pathogenic",
+            "M2,3308,T,C,MT-ND1,I,T,1,0.5,VUS",
+            "M3,8993,T,G,MT-ATP6,,,,0.97,Pathogenic"]
+    os.makedirs(os.path.join(raw, "mitimpact"), exist_ok=True)
+    with zipfile.ZipFile(os.path.join(raw, "mitimpact", "MitImpact4_V059.zip"), "w") as archive:
+        archive.writestr("MitImpact4_V059.csv", "\n".join(rows) + "\n")
+    mlc = ["Position\tReference\tAlternate\tConsequence\tMLC_score"]
+    for pos in known:
+        mlc.append("{}\t{}\t{}\tx\t0.8".format(pos, KNOWN_REFS[pos], alt_of(pos)))
+    mlc.append("3317\tT\tA\tmissense_variant\t0.9")
+    os.makedirs(os.path.join(raw, "mlc"), exist_ok=True)
+    with zipfile.ZipFile(os.path.join(raw, "mlc", "MOESM3_ESM.zip"), "w") as archive:
+        archive.writestr("supplementary_dataset_7.tsv", "\n".join(mlc) + "\n")
+        archive.writestr("supplementary_dataset_8.tsv", "Variant\tCriteria\nm.3317T>A\thaplogroup_variant\n"
+                         "m.1555A>G\tlowest_decile_phyloP\n")
+    for directory in os.listdir(raw):
+        write(os.path.join(raw, directory, "downloaded"), "2026-12-09\n")
+
+
+def run_build(raw, ref, out):
+    return subprocess.run([sys.executable, SCRIPT, "build", "--raw", raw, "--ref", ref, "--out", out],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+
+
+def table(path):
+    with gzip.open(path, "rt") as handle:
+        return {(int(r["pos"]), r["ref"], r["alt"]): r for r in csv.DictReader(handle, delimiter="\t")}
+
+
+work = tempfile.mkdtemp()
+try:
+    ref = os.path.join(work, "ref.fa")
+    with open(ref, "w") as handle:
+        handle.write(">chr1\nACGT\n>chrM\n")
+        for i in range(0, len(seq), 60):
+            handle.write(seq[i:i + 60] + "\n")
+    with open(ref + ".fai", "w") as handle:
+        handle.write("chr1\t4\t6\t4\t5\n")
+        handle.write("chrM\t{}\t{}\t60\t61\n".format(len(seq), len(">chr1\nACGT\n>chrM\n")))
+    check("chrM read through the .fai", bundle.read_chrm(ref) == seq)
+
+    raw = os.path.join(work, "raw")
+    make_raw(raw)
+    result = run_build(raw, ref, os.path.join(work, "b1"))
+    check("build passes", result.returncode == 0)
+    if result.returncode != 0:
+        print(result.stdout + result.stderr)
+    snv = table(os.path.join(work, "b1", "snv.tsv.gz"))
+    check("one row per possible SNV, none at the N", len(snv) == 3 * 16568 and not any(k[0] == 3107 for k in snv))
+    row = snv[(8993, "T", "G")]
+    check("MITOMAP per-allele fields split", row["mitomap_status"] == "Cfrm-[P]" and row["mitomap_disease"] == "NARP B")
+    check("MITOMAP percent made a fraction", snv[(8993, "T", "C")]["mitomap_genbank_af"] == "9e-05"
+          or snv[(8993, "T", "G")]["mitomap_genbank_af"] == "9e-05")
+    check("ClinVar expert panel is 3 stars", snv[(3243, "A", "G")]["clinvar_stars"] == "3")
+    check("ClinVar single submitter is 1 star", snv[(1555, "A", "G")]["clinvar_stars"] == "1")
+    r = snv[(3317, "T", "A")]
+    check("HelixMTdb two-ALT row skipped", r["helix_ac_hom"] == "99")
+    check("mlc_mod = 0.9 / (log10(100) + 1)", r["mlc_mod"] == "0.3")
+    check("phylotree marker from both sources", r["phylotree_marker"] == "gnomad,mlc")
+    check("missense with APOGEE 2", r["consequence"] == "missense_variant" and r["apogee2_score"] == "0.91")
+    check("MitoTIP ':' rows ignored", snv[(3243, "A", "G")]["mitotip_score"] == "13.3")
+    check("PON-mt-tRNA from gnomAD", snv[(3243, "A", "G")]["pon_mt_trna_prediction"] == "likely_pathogenic")
+    checks = open(os.path.join(work, "b1", "checks.tsv")).read()
+    check("REF disagreement counted", "ref_mismatch\tmitomap_disease\t1\twarn" in checks)
+    check("start codon notation not a failure", "1 differ only in how a start codon is written, 0 differ\tok" in checks)
+    indel = table(os.path.join(work, "b1", "indel.tsv.gz"))
+    check("gnomAD insertion in MT-ND1 is a frameshift", indel[(3320, seq[3319], seq[3319] + "A")]["consequence"]
+          == "frameshift_variant")
+    check("sources.tsv has every source", len(open(os.path.join(work, "b1", "sources.tsv")).read().splitlines())
+          == 1 + len(bundle.SOURCES))
+
+    result = run_build(raw, ref, os.path.join(work, "b1"))
+    check("refuses to overwrite a bundle", result.returncode != 0)
+    result = run_build(raw, ref, os.path.join(work, "b2"))
+    same = open(os.path.join(work, "b1", "MANIFEST.tsv")).read().splitlines()[1] == \
+        open(os.path.join(work, "b2", "MANIFEST.tsv")).read().splitlines()[1]
+    check("same inputs, same snv.tsv.gz bytes", result.returncode == 0 and same)
+
+    raw2 = os.path.join(work, "raw2")
+    make_raw(raw2, with_clinvar_3243=False)
+    result = run_build(raw2, ref, os.path.join(work, "b3"))
+    check("a known variant missing from ClinVar fails the build", result.returncode != 0
+          and "known_variant\tm.3243A>G" in open(os.path.join(work, "b3", "checks.tsv")).read())
+finally:
+    shutil.rmtree(work)
+
+if failures:
+    print("{} failed".format(len(failures)))
+    sys.exit(1)
+print("all passed")
