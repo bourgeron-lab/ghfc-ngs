@@ -11,8 +11,8 @@ and a cohort file"). This writes that file from the cohort files a project has t
     sets it gives one value, and every file that does not set it lists none of the steps that
     read it ("Read when" in the same table): saying mei_label for a cohort that never runs
     mei changes nothing, saying wombat_acmg_ruleset for one that runs wombat changes its runs;
-  - when they do not agree, the key stays where it is, and is reported: the run warns about
-    it, and someone has to choose. --promote KEY takes the one value the files give, for
+  - when they do not agree, the key stays where it is, and is reported: the run refuses a
+    cohort file that sets it, so someone has to choose before the next run. --promote KEY takes the one value the files give, for
     every cohort. --reference COHORT takes that cohort's value for every such key it sets;
   - a key of scope cohort or both, and a key nothing documents, stays in its cohort file;
   - a key of scope run stays too, and is reported: it belongs on the command line;
