@@ -179,6 +179,14 @@ class CohortState {
         STEP_ENTRY_KEYS.each { key -> if (record.containsKey(key)) entry[key] = record[key] }
         entry.pedigree_sha256 = (record.pedigree instanceof Map) ? record.pedigree.sha256 : null
         entry.params_sha256 = (record.params_file instanceof Map) ? record.params_file.sha256 : null
+        // A run of a project with a parameters file read two files as one: the checksum of each,
+        // which is what a reader can hold against the files (params_sha256 is then the
+        // effective file's, in the launch directory). No such key for a run on one file.
+        if (record.params_sources instanceof Map) {
+            entry.params_sources_sha256 = ((Map) record.params_sources).collectEntries { kind, source ->
+                [(kind): (source instanceof Map) ? source.sha256 : null]
+            }
+        }
         entry.completion = ((Map) record.completion)[step]
         return entry
     }

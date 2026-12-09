@@ -83,6 +83,16 @@ Check.that('a QC-only run after a full one leaves every other step its own entry
     assert s.keySet().toList() == ['schema_version', 'cohort_name', 'last_run', 'last_successful_run',
                                    'last_run_by_step', 'history']
 }
+Check.that('a run on a project file and a cohort file gives each step the checksum of both') {
+    def sources = [project: [path: '/d/P.params.yml', sha256: 'sha-project'], cohort: [path: '/d/cohorts/C/C.params.yml', sha256: 'sha-cohort']]
+    def s = CohortState.merge([:], planned('r1', 'success', ['wombat'], [params_sources: sources]))
+    def entry = s[CohortState.BY_STEP].wombat.last
+    assert entry.params_sources_sha256 == [project: 'sha-project', cohort: 'sha-cohort']
+    assert entry.params_sha256 == 'par-r1'
+    // A later run on one parameters file has no such key, and replaces the entry
+    s = CohortState.merge(s, planned('r2', 'success', ['wombat'], [params_sources: null]))
+    assert !s[CohortState.BY_STEP].wombat.last.containsKey('params_sources_sha256')
+}
 Check.that('a failed run is a step\'s last run, never its last success') {
     def s = CohortState.merge([:], planned('r1', 'success', ['roh']))
     s = CohortState.merge(s, planned('r2', 'failed', ['roh'], [outputs_may_be_incomplete: true]))

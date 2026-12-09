@@ -436,7 +436,11 @@ to date with its pedigree, while Wombat, UPD and de novo still hold the old one.
 - **An entry** is the run's `run_id`, `status`, `started_at`, `finished_at`,
   `completion_measured`, `outputs_may_be_incomplete`, `pedigree_sha256` (`pedigree.sha256`),
   `params_sha256` (`params_file.sha256`), and `completion`: that step's block alone, `null` for
-  `extractor`, which is never measured.
+  `extractor`, which is never measured. A run of a project with a parameters file of its own
+  adds `params_sources_sha256`, `{project, cohort}`: the checksum of each file it read as one
+  (`params_sources`). It is what to hold against the two files to know whether the step's
+  parameters were edited since; `params_sha256` is then the effective file's. Absent for a
+  run on one parameters file.
 - **What does not count**:
   - a `running` record (the progress file is the live view);
   - an `interrupted` one;
