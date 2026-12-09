@@ -39,14 +39,16 @@ from collections import OrderedDict
 
 # The parameters a cohort file is meant to hold: what names the cohort, says what to run, or
 # only changes files under cohorts/<COHORT>/. Everything else shapes samples/ or families/,
-# which the cohorts share. (To be read from documentation/params.md once it has a scope column.)
+# which the cohorts share. Read from the Scope column of documentation/params.md (cohort,
+# both); these are used when the table has no such column.
 COHORT_KEYS = {
     "cohort_name", "pedigree", "steps", "extractor_tsvs_list", "resources", "exclude_nodes",
     "freq_label", "freq_exclude", "freq_snapshot", "freq_rebuild",
     "cnv_panel_version", "cnv_panel_max_fit_mad",
 }
 
-# What one run may do: for the command line, not for a file
+# What one run may do: for the command line, not for a file. The Scope column's run keys;
+# these when the table has no such column.
 RUN_FLAGS = {
     "clean_stale_families", "clean_ploidy_stale_families", "deepvariant_sex_recall",
     "deepvariant_sex_recall_limit", "pedigree_conflicts", "pedigree_strict",
@@ -135,18 +137,22 @@ def read_doc(path):
     """The "Every key, A to Z" table of documentation/params.md.
 
     Returns (key -> 'live' or 'inert', key -> the steps its "Read when" cell names in
-    backticks). A key marked with a cross is inert.
+    backticks, key -> its scope: project, cohort, both or run; empty when the table has no
+    Scope column). A key marked with a cross is inert.
     """
-    keys, steps = {}, {}
+    keys, steps, scopes = {}, {}, {}
     if not path or not os.path.isfile(path):
-        return keys, steps
+        return keys, steps, scopes
     with open(path, encoding="utf-8") as handle:
         for line in handle:
             match = DOC_ROW.match(line)
             if match and match.group(1) not in keys:
                 keys[match.group(1)] = "inert" if "\u2717" in match.group(2) else "live"
                 steps[match.group(1)] = set(re.findall(r"`([a-z_]+)`", match.group(3)))
-    return keys, steps
+                last = line.rstrip().rstrip("|").rsplit("|", 1)[-1].strip()
+                if last in ("project", "cohort", "both", "run"):
+                    scopes[match.group(1)] = last
+    return keys, steps, scopes
 
 
 def cohort_name(path, values):
@@ -235,7 +241,12 @@ def main():
             sys.exit("two parameters files for " + name + ": " + source[name] + " and " + path)
         params[name], source[name] = values, path
     cohorts = list(params)
-    documented, read_by = read_doc(args.doc)
+    documented, read_by, scopes = read_doc(args.doc)
+    if scopes:
+        cohort_keys = {key for key, scope in scopes.items() if scope in ("cohort", "both")}
+        run_flags = {key for key, scope in scopes.items() if scope == "run"}
+    else:
+        cohort_keys, run_flags = COHORT_KEYS, RUN_FLAGS
     keys = sorted(set(key for values in params.values() for key in values))
 
     print("{} parameters files, {} keys".format(len(cohorts), len(keys)))
@@ -247,7 +258,7 @@ def main():
     # --- values that differ -------------------------------------------------------------
     differing = [key for key in keys if len(groups(key, cohorts, params)) > 1]
     shared = [key for key in differing
-              if key not in COHORT_KEYS and documented.get(key) != "inert"]
+              if key not in cohort_keys and documented.get(key) != "inert"]
     print("\n== Parameters that differ between files and do not belong to a cohort: {}".format(len(shared)))
     for key in shared:
         print("  " + key)
@@ -256,13 +267,13 @@ def main():
         unset = [cohort for cohort in cohorts if key not in params[cohort]]
         if unset:
             print("      {:<40} {}".format("(not set)", ", ".join(unset)))
-    own = [key for key in differing if key in COHORT_KEYS]
+    own = [key for key in differing if key in cohort_keys]
     print("\n== Parameters that differ and belong to a cohort: {}".format(", ".join(own) or "none"))
 
     # --- set in some files only -----------------------------------------------------------
     partial = [key for key in keys
-               if len(groups(key, cohorts, params)) == 1 and key not in COHORT_KEYS
-               and documented.get(key, "live") == "live" and key not in RUN_FLAGS
+               if len(groups(key, cohorts, params)) == 1 and key not in cohort_keys
+               and documented.get(key, "live") == "live" and key not in run_flags
                and any(key not in params[cohort] for cohort in cohorts)]
     print("\n== One value, set in some files only: {}".format(len(partial)))
     for key in partial:
@@ -274,7 +285,7 @@ def main():
     # --- keys that should not be there ----------------------------------------------------
     inert = [key for key in keys if documented.get(key) == "inert"]
     unknown = [key for key in keys if documented and key not in documented]
-    flags = [key for key in keys if key in RUN_FLAGS]
+    flags = [key for key in keys if key in run_flags]
     print("\n== Inert keys (documented as doing nothing): {}".format(len(inert)))
     for key in inert:
         print("  {}: {}".format(key, ", ".join(c for c in cohorts if key in params[c])))
@@ -314,7 +325,7 @@ def main():
             listed = {first: set(steps[0]), second: set(steps[1])}
             disagree, with_steps = [], 0
             for key in keys:
-                if key in COHORT_KEYS or key in RUN_FLAGS or documented.get(key) == "inert":
+                if key in cohort_keys or key in run_flags or documented.get(key) == "inert":
                     continue
                 mine, theirs = params[first].get(key), params[second].get(key)
                 if mine == theirs:

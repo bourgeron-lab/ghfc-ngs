@@ -1908,12 +1908,57 @@ def checkPedigreeConflicts(pedigree_file) {
     RunContext.state.pedigree_conflicts = conflicts
     RunContext.state.pedigree_aliases = FamilyPedigree.aliases(mine, others.rows)
     RunContext.state.held_families = mode == 'hold' ? (conflicts.collect { it.family } as Set) : ([] as Set)
+    warnParamsOfSharedCohorts(mine, others.rows)
 
     if (mode == 'fail' && conflicts) {
         def lines = conflicts.collectMany { FamilyPedigree.describeConflict(it) }
         log.error "PEDIGREE CONFLICTS: ${conflicts.size()} ${conflicts.size() == 1 ? 'family' : 'families'} of ${params.cohort_name} another cohort lists with other rows:\n    ${lines.take(50).join('\n    ')}${lines.size() > 50 ? '\n    and others' : ''}"
         recordFailedRun("${conflicts.size()} ${conflicts.size() == 1 ? 'family' : 'families'} another cohort lists with other rows, and pedigree_conflicts is fail")
         exit 1, "ERROR: ${conflicts.size()} ${conflicts.size() == 1 ? 'family' : 'families'} another cohort lists with other rows, and pedigree_conflicts is fail - see PEDIGREE CONFLICTS above. Make the cohorts' pedigrees agree, or set pedigree_conflicts to hold or overwrite"
+    }
+}
+
+// The cohorts of a data directory share samples/ and families/, and each has its own parameters
+// file. A parameter that shapes a file there (scope 'project' in documentation/params.md) should
+// have one value across the cohorts that list the same families: otherwise each cohort's run
+// builds those families its own way, in turn. This compares this run's parameters file with the
+// file of every cohort it shares families with (cohorts/<NAME>/<NAME>.params.yml) and warns; it
+// stops nothing. It also warns about a run flag left in the file: what one run may do belongs
+// on the command line (lib/ParamScope.groovy).
+def warnParamsOfSharedCohorts(Map mine, Map others) {
+    def my_path = resolveParamsFilePath()
+    if (!my_path || !new File(my_path.toString()).isFile()) return
+    // Fully qualified: the strict syntax parser refuses Groovy imports
+    def read = { String path ->
+        try {
+            def loaded = new org.yaml.snakeyaml.Yaml().load(new File(path).getText('UTF-8'))
+            return loaded instanceof Map ? loaded : null
+        } catch (Exception e) {
+            log.warn "The parameters file ${path} cannot be read, so it is not compared: ${e.message}"
+            return null
+        }
+    }
+    def my_params = read(my_path.toString())
+    if (my_params == null) return
+
+    def flags = ParamScope.runFlags(my_params)
+    if (flags) {
+        log.warn "PARAMETERS: ${new File(my_path.toString()).name} sets ${flags.join(', ')}. ${flags.size() == 1 ? 'It says' : 'They say'} what one run may do, and ${flags.size() == 1 ? 'applies' : 'apply'} to every run while in the file: give ${flags.size() == 1 ? 'it' : 'them'} on the command line instead"
+    }
+
+    def my_families = mine.keySet()
+    others.each { cohort, families ->
+        def common = my_families.intersect(families.keySet())
+        if (!common) return
+        // The file name in parts: params_doc.py reads "params." followed by a word as a key
+        def their_path = "${params.data}/cohorts/${cohort}/${[cohort, 'params', 'yml'].join('.')}".toString()
+        if (!new File(their_path).isFile()) return
+        def their_params = read(their_path)
+        if (their_params == null) return
+        def found = ParamScope.disagreements(my_params, their_params)
+        if (found) {
+            log.warn "PARAMETERS: ${params.cohort_name} shares ${common.size()} ${common.size() == 1 ? 'family' : 'families'} with ${cohort}, and their parameters files differ on ${found.size()} project-level ${found.size() == 1 ? 'key' : 'keys'}: ${found.collect { ParamScope.describe(it) }.join('; ')}. Each cohort's run builds the shared families its own way: give the two files one value (scripts/params_matrix compares them)"
+        }
     }
 }
 

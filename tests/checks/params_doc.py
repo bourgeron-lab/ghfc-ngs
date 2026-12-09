@@ -7,9 +7,14 @@ Fails when
   - the table lists a live key that nothing reads any more;
   - a key set in nextflow.config's params block, params.yml or params_example/*.yml is not in
     the table, so an operator meets a key nobody explained;
-  - the counts in the sentence above the table no longer match it.
+  - the counts in the sentence above the table no longer match it;
+  - a live key has no scope (project, cohort, both or run) in the table's last column, or an
+    inert one has one;
+  - lib/ParamIndex.groovy, which gives the pipeline each key's scope and steps, is not what the
+    table generates.
 
     tests/checks/params_doc.py
+    tests/checks/params_doc.py --update     # write lib/ParamIndex.groovy from the table
 """
 
 import re
@@ -18,6 +23,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DOC = ROOT / "documentation" / "params.md"
+INDEX = ROOT / "lib" / "ParamIndex.groovy"
+SCOPES = ("project", "cohort", "both", "run")
 
 # Spellings the code accepts that are deliberately not documented as keys of their own
 ALIASES = {"cleanStaleFamilies"}  # camelCase form of clean_stale_families, main.nf
@@ -63,6 +70,59 @@ def yaml_top_keys(path):
     return {m.group(1) for m in re.finditer(r"(?m)^([A-Za-z_]\w*)\s*:", path.read_text())}
 
 
+def valid_steps():
+    """The step names main.nf accepts in `steps`."""
+    match = re.search(r"def valid_steps = \[([^\]]*)\]", (ROOT / "main.nf").read_text())
+    if not match:
+        sys.exit("params_doc: no `def valid_steps = [...]` in main.nf")
+    return re.findall(r"'(\w+)'", match.group(1))
+
+
+def index_rows(section):
+    """[key, inert, read when, scope] for every row of the A-Z table."""
+    rows = []
+    for line in section.splitlines():
+        match = re.match(r"^\| `(\w+)`( [^|]*)?\|(.*)\|\s*$", line)
+        if match:
+            cells = [cell.strip() for cell in match.group(3).split("|")]
+            rows.append((match.group(1), "✗" in (match.group(2) or ""), cells[0], cells[-1]))
+    return rows
+
+
+def render_index(rows, steps):
+    """The text of lib/ParamIndex.groovy: each live key's scope and the steps that read it."""
+    lines = [
+        "/**",
+        " * Every parameter's scope, and the steps that read it.",
+        " *",
+        " * GENERATED from the \"Every key, A to Z\" table of documentation/params.md by",
+        " * tests/checks/params_doc.py --update. Do not edit: change the table, then regenerate.",
+        " * CI fails when the two differ.",
+        " *",
+        " * SCOPE: 'project' for a key that shapes files under samples/ or families/, which the cohorts",
+        " * of a data directory share; 'cohort' for one that names the cohort, says what it runs or only",
+        " * changes files under cohorts/<cohort>/; 'both' for resources; 'run' for what one run may do,",
+        " * which belongs on the command line. STEPS: the steps the table's \"Read when\" names for the",
+        " * key, empty when it is read whatever the steps.",
+        " */",
+        "class ParamIndex {",
+        "",
+        "    static final Map<String, String> SCOPE = [",
+    ]
+    live = [(key, read_when, scope) for key, inert, read_when, scope in rows if not inert]
+    for key, _read_when, scope in sorted(live):
+        lines.append(f"        '{key}': '{scope}',")
+    lines += ["    ]", "", "    static final Map<String, List<String>> STEPS = ["]
+    for key, read_when, _scope in sorted(live):
+        # "always", "most steps", "optional", "... and everything downstream": no step decides
+        whatever = read_when.startswith(("always", "most steps", "optional")) or "everything downstream" in read_when
+        named = [] if whatever else [name for name in re.findall(r"`(\w+)`", read_when) if name in steps]
+        named = sorted(set(named), key=steps.index)
+        lines.append(f"        '{key}': [{', '.join(repr(name) for name in named)}],")
+    lines += ["    ]", "}", ""]
+    return "\n".join(lines)
+
+
 def main():
     doc = DOC.read_text()
     section = re.search(r"(?ms)^## Every key, A to Z\n(.*?)^## ", doc)
@@ -101,6 +161,21 @@ def main():
     elif (int(counts.group(1)), int(counts.group(2))) != (len(live), len(inert)):
         errors.append(f"the A-Z section says {counts.group(1)} live and {counts.group(2)} inert keys; "
                       f"the table has {len(live)} and {len(inert)}")
+
+    table = index_rows(section.group(1))
+    for key, is_inert, _read_when, scope in table:
+        if is_inert and scope != "–":
+            errors.append(f"`{key}` is inert and has the scope '{scope}': give it –")
+        elif not is_inert and scope not in SCOPES:
+            errors.append(f"`{key}` has the scope '{scope}': one of {', '.join(SCOPES)}")
+    generated = render_index(table, valid_steps())
+    if "--update" in sys.argv[1:]:
+        if not errors:
+            INDEX.write_text(generated)
+            print(f"params_doc: wrote {INDEX.relative_to(ROOT)}")
+    elif not INDEX.is_file() or INDEX.read_text() != generated:
+        errors.append("lib/ParamIndex.groovy is not what the A-Z table generates: "
+                      "run tests/checks/params_doc.py --update")
 
     if errors:
         print("documentation/params.md is out of step with the code:")
