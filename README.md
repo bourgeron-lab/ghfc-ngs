@@ -743,6 +743,14 @@ The script ships with a self-contained test, which needs `python3`:
 modules/mito/scripts/mito_tables_test
 ```
 
+**Annotation bundle.** With `mito_annotation` set, the family's `transmission.tsv` and the cohort's `sites.tsv` get the bundle's columns after their own; a new bundle redoes those tables and calls no sample. `scripts/mito/build_annotation_bundle` builds a directory with every possible chrM SNV of the rCRS (49,704) and the indels a source knows, with each source's own evidence: the consequence (computed with the vertebrate mitochondrial code and checked against MitImpact), gnomAD v3.1 and HelixMTdb frequencies, MITOMAP and ClinVar status, APOGEE 2, MitoTIP, PON-mt-tRNA, MLC and a modified MLC, and the PhyloTree markers. No column is a verdict. Some sources are non-commercial or state no data licence (its `sources.tsv` says which), so the bundle is built in-house and not redistributed. Build your own with:
+
+```bash
+scripts/mito/build_annotation_bundle fetch --raw <dir>                  # curl, and tabix for ClinVar's chrM records
+scripts/mito/build_annotation_bundle build --raw <dir> --ref <GRCh38.fasta> --out <bundle>
+scripts/mito/build_annotation_bundle_test
+```
+
 **Outputs:** Per sample: the metrics, calls and allele counts tables and the VCF. Per family: the lineage and transmission tables and the inputs snapshot. Per cohort: the samples, sites and artefacts tables and the snapshot.
 
 #### UPD Workflow

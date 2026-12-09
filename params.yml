@@ -209,6 +209,7 @@ genomeqc_sample_info: "" # TSV of sample, library (pcr, pcr_free), dna_source; s
 # cohort's samples, sites and artefacts. Report-only: read families/.../mito/<FID>.<label>.transmission.tsv
 # and cohorts/<cohort>/mito/<cohort>.<label>.samples.tsv.
 mito_label: "mt_v1" # Label baked into output file names; a new one calls every sample again (default: mt_v1)
+mito_annotation: "" # Bundle of scripts/mito/build_annotation_bundle, added to the family and cohort tables; a new one redoes those only; empty = none (default: "")
 
 # UPD (step "upd")
 # Uniparental disomy segments of every member, from the family norm.bcf: with both parents in it, one

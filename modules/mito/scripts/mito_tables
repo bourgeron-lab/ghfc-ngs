@@ -85,6 +85,13 @@ cohort
       RECURRENT_MIN of them, whichever is more (gnomAD's common_low_heteroplasmy); numt_like when,
       across those carriers, its level rises with 1 / (1 + mtCN) (Spearman rho >= NUMT_RHO), as
       a NUMT's reads do.
+
+annotation (family and cohort, with --annotation)
+    The bundle of scripts/mito/build_annotation_bundle: snv.tsv.gz (every possible chrM SNV) and
+    indel.tsv.gz (the indels and MNVs a source knows). Its columns, all but pos, ref, alt and
+    gene, are added after the table's own, to transmission.tsv and sites.tsv, as the bundle holds
+    them: each source's own evidence, no verdict. An allele the bundle lacks gets its consequence
+    from its locus and length (frameshift, inframe, protein_altering), and '.' elsewhere.
 """
 
 import argparse
@@ -235,6 +242,66 @@ def variant_type(ref, alt):
     if len(ref) == len(alt):
         return "snv" if len(ref) == 1 else "mnv"
     return "ins" if len(alt) > len(ref) else "del"
+
+
+ANNOTATION_KEYS = ("pos", "ref", "alt", "gene")
+
+
+def read_annotation(directory, wanted):
+    """The bundle's columns (but pos, ref, alt, gene) and its rows for the wanted (pos, ref, alt)."""
+    columns, found = None, {}
+    for name in ("snv.tsv.gz", "indel.tsv.gz"):
+        path = os.path.join(directory, name)
+        if not os.path.exists(path):
+            sys.exit(f"ERROR: {directory} is not a mito annotation bundle: it lacks {name}")
+        with gzip.open(path, "rt") as handle:
+            reader = csv.DictReader(handle, delimiter="\t")
+            own = [c for c in reader.fieldnames or [] if c not in ANNOTATION_KEYS]
+            if columns is None:
+                columns = own
+            elif own != columns:
+                sys.exit(f"ERROR: {path} has other columns than snv.tsv.gz")
+            for row in reader:
+                key = (int(row["pos"]), row["ref"], row["alt"])
+                if key in wanted:
+                    found[key] = row
+    return columns, found
+
+
+def fallback_consequence(pos, ref, alt):
+    """The consequence of an allele the bundle lacks (indels, MNVs): from its locus and length."""
+    last = pos + max(len(ref), 1) - 1
+    hits = []
+    for start, end, _name, kind in GENES:
+        if start <= last and pos <= end:
+            if kind == "protein":
+                delta = len(alt) - len(ref)
+                if delta == 0:
+                    hits.append("protein_altering_variant")
+                elif delta % 3:
+                    hits.append("frameshift_variant")
+                else:
+                    hits.append("inframe_insertion" if delta > 0 else "inframe_deletion")
+            else:
+                hits.append("non_coding_transcript_exon_variant")
+    if not hits:
+        hits.append("control_region_variant" if (pos >= 16024 or last <= 576) else "intergenic_variant")
+    return ",".join(hits)
+
+
+def annotate(rows, directory):
+    """Adds the bundle's columns to rows (dicts with pos, ref, alt); returns those columns."""
+    if not directory:
+        return []
+    wanted = {(int(r["pos"]), r["ref"], r["alt"]) for r in rows}
+    columns, found = read_annotation(directory, wanted)
+    for r in rows:
+        hit = found.get((int(r["pos"]), r["ref"], r["alt"]))
+        if hit:
+            r.update({c: hit[c] for c in columns})
+        elif "consequence" in columns:
+            r["consequence"] = fallback_consequence(int(r["pos"]), r["ref"], r["alt"])
+    return columns
 
 
 def unshift(pos):
@@ -768,7 +835,8 @@ def cmd_family(args):
             trans.append(row)
 
     write_tsv(f"{args.out_prefix}.lineage.tsv", LINEAGE_COLUMNS, lineage)
-    write_tsv(f"{args.out_prefix}.transmission.tsv", TRANSMISSION_COLUMNS, trans)
+    extra = annotate(trans, args.annotation)
+    write_tsv(f"{args.out_prefix}.transmission.tsv", TRANSMISSION_COLUMNS + extra, trans)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -849,7 +917,7 @@ def cmd_cohort(args):
     columns = ["sample", "family_id", "founder"] + [c for c in SAMPLE_COLUMNS if c != "sample"] + \
         ["maternal_check", "sibling_mismatch"]
     write_tsv(f"{args.out_prefix}.samples.tsv", columns, sample_rows)
-    write_tsv(f"{args.out_prefix}.sites.tsv", SITE_COLUMNS, site_rows)
+    write_tsv(f"{args.out_prefix}.sites.tsv", SITE_COLUMNS + annotate(site_rows, args.annotation), site_rows)
     write_tsv(f"{args.out_prefix}.artefacts.tsv", ARTEFACT_COLUMNS, artefacts)
 
 
@@ -895,6 +963,7 @@ def main():
     p.add_argument("--counts", required=True)
     p.add_argument("--label", required=True)
     p.add_argument("--out-prefix", required=True)
+    p.add_argument("--annotation", default=None, help="annotation bundle directory (optional)")
     p.set_defaults(func=cmd_family)
 
     p = sub.add_parser("cohort")
@@ -904,6 +973,7 @@ def main():
     p.add_argument("--lineage", required=True)
     p.add_argument("--label", required=True)
     p.add_argument("--out-prefix", required=True)
+    p.add_argument("--annotation", default=None, help="annotation bundle directory (optional)")
     p.set_defaults(func=cmd_cohort)
 
     args = parser.parse_args()

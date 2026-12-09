@@ -58,6 +58,11 @@ mkdir -p "${refs}/denovo_masks"
 printf 'flag\tfile\nLCR\tlcr.bed.gz\n' > "${refs}/denovo_masks/MANIFEST.tsv"
 touch "${refs}/denovo_masks/lcr.bed.gz" "${refs}/denovo_masks/lcr.bed.gz.tbi" \
       "${refs}/denovo_masks/union.bed.gz" "${refs}/denovo_masks/union.bed.gz.tbi"
+# A mito annotation bundle: main.nf checks for its three files, and the mito stubs stage two
+mkdir -p "${refs}/mito_annot"
+printf 'file\tsha256\n' > "${refs}/mito_annot/MANIFEST.tsv"
+printf 'pos\tref\talt\tgene\tconsequence\n' | gzip -n > "${refs}/mito_annot/snv.tsv.gz"
+printf 'pos\tref\talt\tgene\tconsequence\n' | gzip -n > "${refs}/mito_annot/indel.tsv.gz"
 # BC001's coverage, already measured and XY: its chrX and chrY are called haploid at its first
 # call. The CNV_COVERAGE_SAMPLE stub writes XX for every sample it measures, so BC002 (female)
 # is diploid by its karyotype and BC003 (male in the pedigree) by the disagreement.

@@ -125,6 +125,7 @@ valid_scenario=(
     'sampleqc_label: "sqc_stub"'
     'genomeqc_label: "gqc_stub"'
     'mito_label: "mt_stub"'
+    "mito_annotation: \"${fixture}/refs/mito_annot\""
     'upd_label: "upd_stub"'
     'denovo_label: "dnm_stub"'
     "denovo_masks: \"${fixture}/refs/denovo_masks\""
@@ -235,6 +236,8 @@ expect_refusal genomeqc_no_sample_info "the 'genomeqc' step cannot find genomeqc
     'steps: ["genomeqc"]' 'genomeqc_label: "gqc_stub"' "genomeqc_sample_info: \"${fixture}/refs/none.tsv\""
 expect_refusal mito_bad_label "mito_label 'mt/stub' may only hold" "${v[0]}" 'steps: ["mito"]' \
     'mito_label: "mt/stub"'
+expect_refusal mito_not_a_bundle "is not an annotation bundle" "${v[0]}" 'steps: ["mito"]' \
+    'mito_label: "mt_stub"' "mito_annotation: \"${fixture}/refs/bundle\""
 expect_refusal denovo_bad_label "denovo_label 'dnm/stub' may only hold" "${v[0]}" 'steps: ["denovo"]' \
     'denovo_label: "dnm/stub"' "denovo_masks: \"${fixture}/refs/denovo_masks\""
 expect_refusal denovo_not_a_bundle "is not a mask bundle" "${v[0]}" 'steps: ["denovo"]' \

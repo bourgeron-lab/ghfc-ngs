@@ -33,6 +33,8 @@ process MITO_COHORT {
     The cohort's inputs snapshot, as text
   label : val
     mito_label
+  annotation : path
+    The annotation bundle's snv.tsv.gz and indel.tsv.gz, or nothing (mito_annotation empty)
   tables_script : path
     mito_tables
 
@@ -52,7 +54,7 @@ process MITO_COHORT {
   input:
   tuple val(cohort), path(samples, stageAs: 'samples/*'), path(calls, stageAs: 'calls/*'),
         path(lineage, stageAs: 'lineage/*'), path(pedigree, stageAs: 'pedigree/*'), val(snapshot), val(label),
-        path(tables_script)
+        path(annotation, stageAs: 'annotation/*'), path(tables_script)
 
   output:
   tuple val(cohort), path("${prefix}.samples.tsv"), path("${prefix}.sites.tsv"), path("${prefix}.artefacts.tsv"),
@@ -60,6 +62,7 @@ process MITO_COHORT {
 
   script:
   prefix = "${cohort}.${label}"
+  def annotate = annotation ? "--annotation annotation" : ""
   """
   set -euo pipefail
 
@@ -68,7 +71,7 @@ process MITO_COHORT {
   mkdir -p samples calls lineage
   # Directories rather than the paths themselves, which a large cohort would take past ARG_MAX
   python3 ${tables_script} cohort --pedigree ${pedigree} --samples samples --calls calls --lineage lineage \\
-      --label ${label} --out-prefix ${prefix}
+      --label ${label} --out-prefix ${prefix} ${annotate}
   """
 
   stub:

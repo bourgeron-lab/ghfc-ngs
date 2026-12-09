@@ -756,6 +756,14 @@ def validateParams() {
             recordFailedRun("mito inputs not found: ${mito_absent.keySet().join(', ')}")
             exit 1, "ERROR: the 'mito' step cannot find ${mito_absent.collect { key, path -> "${key} (${path})" }.join(', ')}"
         }
+        if (params.mito_annotation) {
+            def bundle = params.mito_annotation.toString()
+            def unreadable = ['MANIFEST.tsv', 'snv.tsv.gz', 'indel.tsv.gz'].findAll { name -> !new File(bundle, name).isFile() }
+            if (unreadable) {
+                recordFailedRun("mito_annotation is not an annotation bundle")
+                exit 1, "ERROR: mito_annotation ${bundle} is not an annotation bundle (scripts/mito/build_annotation_bundle): it lacks ${unreadable.join(', ')}"
+            }
+        }
     }
 
     // The UPD analysis reads each family's norm.bcf with the gnomAD frequencies of upd_af_field, and
@@ -3230,6 +3238,11 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         def label = params.mito_label.toString()
         def aligning = 'alignment' in RunContext.steps
         def rules_key = CohortState.sha256("${projectDir}/modules/mito/scripts/mito_tables".toString()).take(16)
+        // The annotation bundle's MANIFEST checksum, in the family and cohort snapshots when a
+        // bundle is set: a new bundle redoes those tables, and no sample. Without one, the
+        // snapshots are what they were before the bundle existed.
+        def annotation_key = params.mito_annotation ?
+            [annotation: CohortState.sha256("${params.mito_annotation}/MANIFEST.tsv".toString()).take(16)] : [:]
         def sample_prefix = { barcode -> "${Sharding.getSampleDir(params.data, barcode)}/mito/${barcode}.${label}" }
 
         individuals.each { barcode ->
@@ -3257,7 +3270,7 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             }
             mt.members[fid] = members
             def snapshot = InputsSnapshot.render([step: 'mito', label: label, family: fid.toString(),
-                                                  members: members.join(','), rules: rules_key],
+                                                  members: members.join(','), rules: rules_key] + annotation_key,
                                                  rows)
             mt.snapshots[fid] = snapshot
             def prefix = "${Sharding.getFamilyDir(params.data, fid)}/mito/${fid}.${label}"
@@ -3284,7 +3297,7 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             def cohort_rows = (with_tables as List).collect { barcode -> ['sample', barcode.toString()] }.sort() +
                 (mt.snapshots.keySet() as List).collect { fid -> ['family', fid.toString()] }.sort()
             mt.cohort_snapshot = InputsSnapshot.render([step: 'mito', label: label, cohort: params.cohort_name.toString(),
-                                                        rules: rules_key],
+                                                        rules: rules_key] + annotation_key,
                                                        cohort_rows)
             def cohort_prefix = "${params.data}/cohorts/${params.cohort_name}/mito/${params.cohort_name}.${label}"
             def cohort_exist = ['samples', 'sites', 'artefacts'].every { kind -> new File("${cohort_prefix}.${kind}.tsv").exists() } &&

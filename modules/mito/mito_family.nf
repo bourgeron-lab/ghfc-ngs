@@ -35,6 +35,8 @@ process MITO_FAMILY {
     The family's inputs snapshot, as text
   label : val
     mito_label
+  annotation : path
+    The annotation bundle's snv.tsv.gz and indel.tsv.gz, or nothing (mito_annotation empty)
   tables_script : path
     mito_tables
 
@@ -58,7 +60,8 @@ process MITO_FAMILY {
   // Staged into subdirectories, so a family named after one of its members cannot have an
   // input and an output under the same name
   tuple val(fid), path(samples, stageAs: 'samples/*'), path(calls, stageAs: 'calls/*'),
-        path(counts, stageAs: 'counts/*'), val(snapshot), val(label), path(tables_script)
+        path(counts, stageAs: 'counts/*'), val(snapshot), val(label), path(annotation, stageAs: 'annotation/*'),
+        path(tables_script)
 
   output:
   tuple val(fid), path("${prefix}.lineage.tsv"), path("${prefix}.transmission.tsv"), path("${prefix}.inputs.tsv"),
@@ -66,13 +69,14 @@ process MITO_FAMILY {
 
   script:
   prefix = "${fid}.${label}"
+  def annotate = annotation ? "--annotation annotation" : ""
   """
   set -euo pipefail
 
   ${InputsSnapshot.decodeCommand(snapshot, "${prefix}.inputs.tsv")}
 
   python3 ${tables_script} family --family ${fid} --pedigree ${prefix}.inputs.tsv \\
-      --samples samples --calls calls --counts counts --label ${label} --out-prefix ${prefix}
+      --samples samples --calls calls --counts counts --label ${label} --out-prefix ${prefix} ${annotate}
   """
 
   stub:
