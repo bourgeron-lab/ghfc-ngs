@@ -116,6 +116,28 @@ status=0
 [[ ${status} -eq 0 ]] && echo "  ok    two files that agree pass --strict" || { echo "  FAIL  agreeing files exit ${status}"; fail=1; }
 has "files can be named one by one" '^2 parameters files' two.txt
 
+# With a Scope column, the table says which keys are a cohort's and which are run flags
+cat > scoped.md <<'DOC'
+| Key | Read when | Documented under | Scope |
+|---|---|---|---|
+| `cohort_name` | always | x | cohort |
+| `steps` | always | x | cohort |
+| `pedigree` | optional | x | cohort |
+| `ref` | always | x | project |
+| `gnomad_filter_threshold` | `annotation` | x | cohort |
+| `wombat_config_list` 📄 | `wombat` | x | project |
+| `wombat_acmg_ruleset` | `wombat` | x | project |
+| `mei_label` 📄 | `mei` — **required** | x | project |
+| `resources` | always | x | both |
+| `clean_stale_families` | optional — a repair flag | x | project |
+| `bin_size` ✗ | never | x | – |
+DOC
+status=0
+"${matrix}" data --doc scoped.md --strict > scoped.txt 2> /dev/null || status=$?
+has "the Scope column decides what belongs to a cohort" 'do not belong to a cohort: 0$' scoped.txt
+has "and a key it gives a cohort is then only named" 'belong to a cohort: cohort_name, gnomad_filter_threshold, steps$' scoped.txt
+has "a key the column does not call a run flag is not one" 'Run flags set in a file: 0$' scoped.txt
+
 if "${matrix}" data/cohorts/empty --doc doc.md > /dev/null 2>&1; then
     echo "  FAIL  a directory without a parameters file was accepted"; fail=1
 else

@@ -50,14 +50,40 @@ scripts/params_matrix /pasteur/helix/projects/ghfc_wgs/WGS/GHFC-GRCh38
 scripts/params_matrix /pasteur/helix/projects/ghfc_wgs/WGS/GHFC-GRCh38 --strict   # exit 1 on a disagreement
 ```
 
-It prints the parameters whose value differs between files, apart from those that belong to a
-cohort (`cohort_name`, `pedigree`, `steps`, `extractor_tsvs_list`, `resources`, `exclude_nodes`,
-`freq_*`, `cnv_panel_version`, `cnv_panel_max_fit_mad`); those only some files set; the inert
+It prints the parameters whose value differs between files, apart from those the
+[index](#every-key-a-to-z) gives the scope cohort or both; those only some files set; the inert
 keys of the [index](#every-key-a-to-z), the keys it does not list, and the run flags left in a
 file; then each pair of cohorts with families in common, with the steps one lists and the
 other does not and the parameters they disagree on. It writes nothing, needs only Python 3.6,
 and reads top-level keys without a YAML library: a value written as a block list in one file
 and a flow list in another is shown as different.
+
+### Parameters two cohorts disagree on
+
+The run makes the same comparison for itself. At startup it reads its parameters file and the
+file of every cohort of the data directory that lists some of its families
+(`cohorts/<NAME>/<NAME>.params.yml`), and warns for each such cohort:
+
+```
+WARN: PARAMETERS: COHORT_A shares 10 families with COHORT_B, and their parameters files differ
+on 1 project-level key: wombat_acmg_ruleset (here acmg-svi-2024.1, not set there). ...
+```
+
+- Only keys of scope **project** in the [index](#every-key-a-to-z) are compared.
+- The files are compared, not what the runs would use: a key one file leaves unset runs on the
+  default, which the other may or may not have written, so "not set there" is reported too.
+- A key read by given steps counts only when both cohorts list one of those steps: a cohort
+  that never runs `mei` has no say on `mei_label`.
+- A value given on the command line is not seen: only the files are.
+
+It also warns when the file sets a key of scope **run** (`clean_stale_families`,
+`clean_ploidy_stale_families`, `deepvariant_sex_recall`, `deepvariant_sex_recall_limit`,
+`pedigree_conflicts`, `pedigree_strict`, `freq_rebuild`, `freq_snapshot`): it then applies to
+every run for as long as it stays in the file.
+
+Both are warnings: the run goes on. The scopes live in the index's last column, from which
+`lib/ParamIndex.groovy` is generated (`tests/checks/params_doc.py --update`); CI fails when the
+two differ.
 
 ### What an empty string means
 
@@ -74,136 +100,143 @@ The example files are full of `""`, and it means three different things:
 105 keys are read by the code; 20 more are in circulation and do nothing. Everything either
 program can see is in this table. A key that is not here is not read by anything.
 
+**Scope** says whose decision a key is. The cohorts of a data directory share one `samples/` and
+one `families/` tree, so a key that shapes a file there is the **project**'s: it should have
+one value across the cohorts. A **cohort** key names the cohort, says what it runs, or only
+changes files under `cohorts/<cohort>/`. `resources` is **both**. A **run** key says what one
+run may do (a repair, a rebuild, a re-call) and belongs on the command line, not in a file.
+The run warns when it finds otherwise ([Parameters two cohorts disagree on](#parameters-two-cohorts-disagree-on)).
+
 📄 marks a key whose value becomes part of output filenames — see
 [Filename keys are the cache](#filename-keys-are-the-cache). ✗ marks an inert key.
 
-| Key | Read when | Documented under |
-|---|---|---|
-| `aligner` | `alignment` | [Alignment tools and coverage](#alignment-tools-and-coverage) |
-| `ancestry_catalog` | `ancestry` — **required** | [Ancestry and PGS](#ancestry-and-polygenic-scores) |
-| `ancestry_min_coverage` | `ancestry` | [Ancestry and PGS](#ancestry-and-polygenic-scores) |
-| `ancestry_min_dp` | `ancestry` | [Ancestry and PGS](#ancestry-and-polygenic-scores) |
-| `ancestry_min_gq` | `ancestry` | [Ancestry and PGS](#ancestry-and-polygenic-scores) |
-| `ancestry_model` | `ancestry` | [Ancestry and PGS](#ancestry-and-polygenic-scores) |
-| `ancestry_panel_name` 📄 | `ancestry`, `roh` — **required**; `upd`, to find the roh tables | [Ancestry and PGS](#ancestry-and-polygenic-scores) |
-| `ancestry_reference` | `ancestry`, `roh` — **required**; `upd`, for its mask | [Ancestry and PGS](#ancestry-and-polygenic-scores) |
-| `annotation_annotation_list` | `annotation` | [Annotation](#annotation) |
-| `annotation_annotation_path` | `annotation`, `wisecondorx`, `roh` | [Annotation](#annotation) |
-| `annotation_dnm_min_callrate` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
-| `annotation_dnm_min_DP` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
-| `annotation_dnm_min_GQ` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
-| `annotation_dnm_min_VAF` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
-| `annotation_engine` | `annotation` | [Annotation](#annotation) |
-| `annotation_gencode` | `wisecondorx`, `roh` | [Annotation](#annotation) |
-| `apptainer_cache` | always, at config-parse time | [Containers and resources](#containers-and-resources) |
-| `bazam` ✗ | never — realignment re-extracts with samtools | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
-| `bin` 📄 | `alignment`; `svengers`, which needs `1000` | [Alignment tools and coverage](#alignment-tools-and-coverage) |
-| `bin_size` ✗ | never — you want `bin` | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
-| `bwa_mem2` | `alignment` | [Alignment tools and coverage](#alignment-tools-and-coverage) |
-| `clean_ploidy_stale_families` | optional — a repair flag, not a run setting | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
-| `clean_stale_families` | optional — a repair flag, not a run setting | [Core paths and identity](#core-paths-and-identity) |
-| `cnv_cov_bin` 📄 | `cnv_coverage`, `cnv_panel`; `sampleqc`, `upd`, to find the coverage JSONs | [CNV coverage and control panel](#cnv-coverage-and-control-panel) |
-| `cnv_cov_mapq` 📄 | `cnv_coverage`, `cnv_panel`; `sampleqc`, `upd`, to find the coverage JSONs | [CNV coverage and control panel](#cnv-coverage-and-control-panel) |
-| `cnv_cov_round` | `cnv_coverage`, `cnv_panel` | [CNV coverage and control panel](#cnv-coverage-and-control-panel) |
-| `cnv_panel_dir` | `cnv_coverage` | [CNV coverage and control panel](#cnv-coverage-and-control-panel) |
-| `cnv_panel_max_fit_mad` | `cnv_panel` | [CNV coverage and control panel](#cnv-coverage-and-control-panel) |
-| `cnv_panel_version` 📄 | `cnv_panel` — **required** | [CNV coverage and control panel](#cnv-coverage-and-control-panel) |
-| `cohort_name` 📄 | always — **required** | [Core paths and identity](#core-paths-and-identity) |
-| `cram4realignment_pattern` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
-| `data` | always — **required** | [Core paths and identity](#core-paths-and-identity) |
-| `deepvariant_haploid` | `deepvariant_sample` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
-| `deepvariant_sex_recall` | `deepvariant_sample` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
-| `deepvariant_sex_recall_limit` | `deepvariant_sample` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
-| `deepvariant_sex_recall_threads` | `deepvariant_sample` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
-| `deepvariant_threads` | `deepvariant_sample` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
-| `denovo_label` 📄 | `denovo` | [De novo](#de-novo) |
-| `denovo_masks` | `denovo` — **required** | [De novo](#de-novo) |
-| `denovo_wombat_config` | `denovo` | [De novo](#de-novo) |
-| `enable_conda` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
-| `exclude_nodes` | always, by every task's Slurm options | [Containers and resources](#containers-and-resources) |
-| `expansionhunter_catalog` | `expansionhunter` — **required** | [ExpansionHunter](#expansionhunter) |
-| `expansionhunter_catalog_name` 📄 | `expansionhunter` — **required** | [ExpansionHunter](#expansionhunter) |
-| `expansionhunter_reviewer` | `expansionhunter` | [ExpansionHunter](#expansionhunter) |
-| `expansionhunter_thresholds` | `expansionhunter` | [ExpansionHunter](#expansionhunter) |
-| `extractor_tsvs_list` | `extractor` | [Extractor](#extractor) |
-| `fastq_pattern` | `alignment` | [Input discovery](#input-discovery) |
-| `freq_exclude` | `freq` | [Cohort frequencies](#cohort-frequencies) |
-| `freq_label` 📄 | `freq` — **required** | [Cohort frequencies](#cohort-frequencies) |
-| `freq_rebuild` | `freq` | [Cohort frequencies](#cohort-frequencies) |
-| `freq_snapshot` | `freq` | [Cohort frequencies](#cohort-frequencies) |
-| `fastvep_cache_dir` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) |
-| `fastvep_fasta` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) |
-| `fastvep_gff3` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) |
-| `fastvep_transcript_cache` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) |
-| `genomeqc_label` 📄 | `genomeqc`; `denovo`, to find the cohort's genome QC table | [Genome QC](#genome-qc) |
-| `genomeqc_sample_info` | `genomeqc` | [Genome QC](#genome-qc) |
-| `genomeqc_tr_bed` | `genomeqc` | [Genome QC](#genome-qc) |
-| `mito_label` 📄 | `mito` | [Mitochondrial DNA](#mitochondrial-dna) |
-| `glnexus_bed` | `deepvariant_family`; `svengers`, which refuses an exome cohort | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
-| `glnexus_config` | `deepvariant_family` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
-| `gnomad_file` | `annotation`; `upd` — **required** | [Annotation](#annotation) |
-| `gnomad_filter_field` | `annotation` | [Annotation](#annotation) |
-| `gnomad_filter_threshold` | `annotation` | [Annotation](#annotation) |
-| `liftover_chain` | `extractor`, GRCh37 inputs | [Extractor](#extractor) |
-| `loftee_args` | `annotation`, with `annotation_engine: fastvep` | [Annotation](#annotation) |
-| `loftee_gtf` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) |
-| `loftee_resources` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) |
-| `max_cpus` | always, at config-parse time | [Containers and resources](#containers-and-resources) |
-| `max_memory` | always, at config-parse time | [Containers and resources](#containers-and-resources) |
-| `max_time` | always, at config-parse time | [Containers and resources](#containers-and-resources) |
-| `mei_gnomad_sv` | `mei` — **required** | [Mobile element insertions](#mobile-element-insertions) |
-| `mei_kmer` | `mei` — **required** | [Mobile element insertions](#mobile-element-insertions) |
-| `mei_label` 📄 | `mei` — **required** | [Mobile element insertions](#mobile-element-insertions) |
-| `mei_ndd_columns` | `mei` | [Mobile element insertions](#mobile-element-insertions) |
-| `mei_ndd_genes` | `mei` — **required** | [Mobile element insertions](#mobile-element-insertions) |
-| `minibwa` | `alignment`, with `aligner: minibwa` | [Alignment tools and coverage](#alignment-tools-and-coverage) |
-| `minibwa_index` | `alignment`, with `aligner: minibwa` | [Alignment tools and coverage](#alignment-tools-and-coverage) |
-| `old_cram_37` | `alignment`, realignment only | [Reference genomes](#reference-genomes) |
-| `old_cram_38` | `alignment`, realignment only | [Reference genomes](#reference-genomes) |
-| `old_ref_37` | `alignment`, realignment only | [Reference genomes](#reference-genomes) |
-| `old_ref_38` | `alignment`, realignment only | [Reference genomes](#reference-genomes) |
-| `oldref` ✗ | never — you want `old_ref_38` | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
-| `pedigree` | optional — defaults to the cohort's pedigree | [Core paths and identity](#core-paths-and-identity) |
-| `pedigree_conflicts` | always | [Core paths and identity](#core-paths-and-identity) |
-| `pedigree_strict` | always | [Core paths and identity](#core-paths-and-identity) |
-| `ref` | most steps | [Reference genomes](#reference-genomes) |
-| `ref_name` 📄 | `alignment` and everything downstream | [Reference genomes](#reference-genomes) |
-| `ref_par1_end` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
-| `ref_par1_start` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
-| `ref_par2_end` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
-| `ref_par2_start` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
-| `resources` | always, checked at startup | [`resources`](#resources-per-cohort-cpus-memory-and-time) |
-| `roh_min_gene_roh_mb` | `roh` | [ROH and inbreeding](#roh-and-inbreeding) |
-| `sambamba` ✗ | never — samtools sorts | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
-| `samblaster` | `alignment` | [Alignment tools and coverage](#alignment-tools-and-coverage) |
-| `sampleqc_hom_cutoff` | `sampleqc` | [Sample QC](#sample-qc) |
-| `sampleqc_label` 📄 | `sampleqc` — **required**; `denovo`, to find the cohort's flags; `genomeqc`, which refuses the same label | [Sample QC](#sample-qc) |
-| `samtools` | `alignment` | [Alignment tools and coverage](#alignment-tools-and-coverage) |
-| `scratch` ✗ | never — alignment keeps its temporaries in the task's work directory | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
-| `singularity_cache` | always, at config-parse time | [Containers and resources](#containers-and-resources) |
-| `singularity_pull_docker_container` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
-| `skip_alignment` ✗ | never — use `steps` | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
-| `skip_deepvariant` ✗ | never — use `steps` | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
-| `slurm_account` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
-| `slurm_partition` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) |
-| `somalier_sites` | `sampleqc` — **required** | [Sample QC](#sample-qc) |
-| `steps` | always — **required** | [`steps`](#steps-the-key-that-decides-everything-else) |
-| `svengers_config` | `svengers` — **required** | [SVengers](#svengers) |
-| `svengers_label` 📄 | `svengers` — **required** | [SVengers](#svengers) |
-| `svengers_pon` | `svengers` — **required** | [SVengers](#svengers) |
-| `svengers_resources` | `svengers` — **required** | [SVengers](#svengers) |
-| `upd_af_field` | `upd` | [UPD](#upd) |
-| `upd_label` 📄 | `upd` | [UPD](#upd) |
-| `vaf_bedgraph` | always — decides what counts as a called sample; `svengers` needs it on | [DeepVariant and GLnexus](#deepvariant-and-glnexus) |
-| `vep_config` | `annotation` | [Annotation](#annotation) |
-| `vep_config_name` 📄 | `annotation` and everything downstream | [Annotation](#annotation) |
-| `wisecondorx_binsize` 📄 | `wisecondorx` | [WisecondorX](#wisecondorx) |
-| `wisecondorx_predict_args` | `wisecondorx` | [WisecondorX](#wisecondorx) |
-| `wisecondorx_reference` | `wisecondorx` | [WisecondorX](#wisecondorx) |
-| `wombat_acmg_ruleset` | `wombat` | [Wombat](#wombat) |
-| `wombat_config_list` 📄 | `wombat`; `denovo`, to check `denovo_wombat_config` is in it | [Wombat](#wombat) |
-| `wombat_config_path` | `wombat` | [Wombat](#wombat) |
-| `work_dir` | always, at config-parse time | [Core paths and identity](#core-paths-and-identity) |
+| Key | Read when | Documented under | Scope |
+|---|---|---|---|
+| `aligner` | `alignment` | [Alignment tools and coverage](#alignment-tools-and-coverage) | project |
+| `ancestry_catalog` | `ancestry` — **required** | [Ancestry and PGS](#ancestry-and-polygenic-scores) | project |
+| `ancestry_min_coverage` | `ancestry` | [Ancestry and PGS](#ancestry-and-polygenic-scores) | project |
+| `ancestry_min_dp` | `ancestry` | [Ancestry and PGS](#ancestry-and-polygenic-scores) | project |
+| `ancestry_min_gq` | `ancestry` | [Ancestry and PGS](#ancestry-and-polygenic-scores) | project |
+| `ancestry_model` | `ancestry` | [Ancestry and PGS](#ancestry-and-polygenic-scores) | project |
+| `ancestry_panel_name` 📄 | `ancestry`, `roh` — **required**; `upd`, to find the roh tables | [Ancestry and PGS](#ancestry-and-polygenic-scores) | project |
+| `ancestry_reference` | `ancestry`, `roh` — **required**; `upd`, for its mask | [Ancestry and PGS](#ancestry-and-polygenic-scores) | project |
+| `annotation_annotation_list` | `annotation` | [Annotation](#annotation) | project |
+| `annotation_annotation_path` | `annotation`, `wisecondorx`, `roh` | [Annotation](#annotation) | project |
+| `annotation_dnm_min_callrate` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
+| `annotation_dnm_min_DP` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
+| `annotation_dnm_min_GQ` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
+| `annotation_dnm_min_VAF` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
+| `annotation_engine` | `annotation` | [Annotation](#annotation) | project |
+| `annotation_gencode` | `wisecondorx`, `roh` | [Annotation](#annotation) | project |
+| `apptainer_cache` | always, at config-parse time | [Containers and resources](#containers-and-resources) | project |
+| `bazam` ✗ | never — realignment re-extracts with samtools | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
+| `bin` 📄 | `alignment`; `svengers`, which needs `1000` | [Alignment tools and coverage](#alignment-tools-and-coverage) | project |
+| `bin_size` ✗ | never — you want `bin` | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
+| `bwa_mem2` | `alignment` | [Alignment tools and coverage](#alignment-tools-and-coverage) | project |
+| `clean_ploidy_stale_families` | optional — a repair flag, not a run setting | [DeepVariant and GLnexus](#deepvariant-and-glnexus) | run |
+| `clean_stale_families` | optional — a repair flag, not a run setting | [Core paths and identity](#core-paths-and-identity) | run |
+| `cnv_cov_bin` 📄 | `cnv_coverage`, `cnv_panel`; `sampleqc`, `upd`, to find the coverage JSONs | [CNV coverage and control panel](#cnv-coverage-and-control-panel) | project |
+| `cnv_cov_mapq` 📄 | `cnv_coverage`, `cnv_panel`; `sampleqc`, `upd`, to find the coverage JSONs | [CNV coverage and control panel](#cnv-coverage-and-control-panel) | project |
+| `cnv_cov_round` | `cnv_coverage`, `cnv_panel` | [CNV coverage and control panel](#cnv-coverage-and-control-panel) | project |
+| `cnv_panel_dir` | `cnv_coverage` | [CNV coverage and control panel](#cnv-coverage-and-control-panel) | project |
+| `cnv_panel_max_fit_mad` | `cnv_panel` | [CNV coverage and control panel](#cnv-coverage-and-control-panel) | cohort |
+| `cnv_panel_version` 📄 | `cnv_panel` — **required** | [CNV coverage and control panel](#cnv-coverage-and-control-panel) | cohort |
+| `cohort_name` 📄 | always — **required** | [Core paths and identity](#core-paths-and-identity) | cohort |
+| `cram4realignment_pattern` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
+| `data` | always — **required** | [Core paths and identity](#core-paths-and-identity) | project |
+| `deepvariant_haploid` | `deepvariant_sample` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) | project |
+| `deepvariant_sex_recall` | `deepvariant_sample` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) | run |
+| `deepvariant_sex_recall_limit` | `deepvariant_sample` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) | run |
+| `deepvariant_sex_recall_threads` | `deepvariant_sample` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) | project |
+| `deepvariant_threads` | `deepvariant_sample` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) | project |
+| `denovo_label` 📄 | `denovo` | [De novo](#de-novo) | project |
+| `denovo_masks` | `denovo` — **required** | [De novo](#de-novo) | project |
+| `denovo_wombat_config` | `denovo` | [De novo](#de-novo) | project |
+| `enable_conda` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
+| `exclude_nodes` | always, by every task's Slurm options | [Containers and resources](#containers-and-resources) | cohort |
+| `expansionhunter_catalog` | `expansionhunter` — **required** | [ExpansionHunter](#expansionhunter) | project |
+| `expansionhunter_catalog_name` 📄 | `expansionhunter` — **required** | [ExpansionHunter](#expansionhunter) | project |
+| `expansionhunter_reviewer` | `expansionhunter` | [ExpansionHunter](#expansionhunter) | project |
+| `expansionhunter_thresholds` | `expansionhunter` | [ExpansionHunter](#expansionhunter) | project |
+| `extractor_tsvs_list` | `extractor` | [Extractor](#extractor) | cohort |
+| `fastq_pattern` | `alignment` | [Input discovery](#input-discovery) | project |
+| `freq_exclude` | `freq` | [Cohort frequencies](#cohort-frequencies) | cohort |
+| `freq_label` 📄 | `freq` — **required** | [Cohort frequencies](#cohort-frequencies) | cohort |
+| `freq_rebuild` | `freq` | [Cohort frequencies](#cohort-frequencies) | run |
+| `freq_snapshot` | `freq` | [Cohort frequencies](#cohort-frequencies) | run |
+| `fastvep_cache_dir` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) | project |
+| `fastvep_fasta` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) | project |
+| `fastvep_gff3` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) | project |
+| `fastvep_transcript_cache` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) | project |
+| `genomeqc_label` 📄 | `genomeqc`; `denovo`, to find the cohort's genome QC table | [Genome QC](#genome-qc) | project |
+| `genomeqc_sample_info` | `genomeqc` | [Genome QC](#genome-qc) | project |
+| `genomeqc_tr_bed` | `genomeqc` | [Genome QC](#genome-qc) | project |
+| `mito_label` 📄 | `mito` | [Mitochondrial DNA](#mitochondrial-dna) | project |
+| `glnexus_bed` | `deepvariant_family`; `svengers`, which refuses an exome cohort | [DeepVariant and GLnexus](#deepvariant-and-glnexus) | project |
+| `glnexus_config` | `deepvariant_family` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) | project |
+| `gnomad_file` | `annotation`; `upd` — **required** | [Annotation](#annotation) | project |
+| `gnomad_filter_field` | `annotation` | [Annotation](#annotation) | project |
+| `gnomad_filter_threshold` | `annotation` | [Annotation](#annotation) | project |
+| `liftover_chain` | `extractor`, GRCh37 inputs | [Extractor](#extractor) | project |
+| `loftee_args` | `annotation`, with `annotation_engine: fastvep` | [Annotation](#annotation) | project |
+| `loftee_gtf` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) | project |
+| `loftee_resources` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) | project |
+| `max_cpus` | always, at config-parse time | [Containers and resources](#containers-and-resources) | project |
+| `max_memory` | always, at config-parse time | [Containers and resources](#containers-and-resources) | project |
+| `max_time` | always, at config-parse time | [Containers and resources](#containers-and-resources) | project |
+| `mei_gnomad_sv` | `mei` — **required** | [Mobile element insertions](#mobile-element-insertions) | project |
+| `mei_kmer` | `mei` — **required** | [Mobile element insertions](#mobile-element-insertions) | project |
+| `mei_label` 📄 | `mei` — **required** | [Mobile element insertions](#mobile-element-insertions) | project |
+| `mei_ndd_columns` | `mei` | [Mobile element insertions](#mobile-element-insertions) | project |
+| `mei_ndd_genes` | `mei` — **required** | [Mobile element insertions](#mobile-element-insertions) | project |
+| `minibwa` | `alignment`, with `aligner: minibwa` | [Alignment tools and coverage](#alignment-tools-and-coverage) | project |
+| `minibwa_index` | `alignment`, with `aligner: minibwa` | [Alignment tools and coverage](#alignment-tools-and-coverage) | project |
+| `old_cram_37` | `alignment`, realignment only | [Reference genomes](#reference-genomes) | project |
+| `old_cram_38` | `alignment`, realignment only | [Reference genomes](#reference-genomes) | project |
+| `old_ref_37` | `alignment`, realignment only | [Reference genomes](#reference-genomes) | project |
+| `old_ref_38` | `alignment`, realignment only | [Reference genomes](#reference-genomes) | project |
+| `oldref` ✗ | never — you want `old_ref_38` | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
+| `pedigree` | optional — defaults to the cohort's pedigree | [Core paths and identity](#core-paths-and-identity) | cohort |
+| `pedigree_conflicts` | always | [Core paths and identity](#core-paths-and-identity) | run |
+| `pedigree_strict` | always | [Core paths and identity](#core-paths-and-identity) | run |
+| `ref` | most steps | [Reference genomes](#reference-genomes) | project |
+| `ref_name` 📄 | `alignment` and everything downstream | [Reference genomes](#reference-genomes) | project |
+| `ref_par1_end` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
+| `ref_par1_start` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
+| `ref_par2_end` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
+| `ref_par2_start` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
+| `resources` | always, checked at startup | [`resources`](#resources-per-cohort-cpus-memory-and-time) | both |
+| `roh_min_gene_roh_mb` | `roh` | [ROH and inbreeding](#roh-and-inbreeding) | project |
+| `sambamba` ✗ | never — samtools sorts | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
+| `samblaster` | `alignment` | [Alignment tools and coverage](#alignment-tools-and-coverage) | project |
+| `sampleqc_hom_cutoff` | `sampleqc` | [Sample QC](#sample-qc) | project |
+| `sampleqc_label` 📄 | `sampleqc` — **required**; `denovo`, to find the cohort's flags; `genomeqc`, which refuses the same label | [Sample QC](#sample-qc) | project |
+| `samtools` | `alignment` | [Alignment tools and coverage](#alignment-tools-and-coverage) | project |
+| `scratch` ✗ | never — alignment keeps its temporaries in the task's work directory | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
+| `singularity_cache` | always, at config-parse time | [Containers and resources](#containers-and-resources) | project |
+| `singularity_pull_docker_container` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
+| `skip_alignment` ✗ | never — use `steps` | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
+| `skip_deepvariant` ✗ | never — use `steps` | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
+| `slurm_account` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
+| `slurm_partition` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
+| `somalier_sites` | `sampleqc` — **required** | [Sample QC](#sample-qc) | project |
+| `steps` | always — **required** | [`steps`](#steps-the-key-that-decides-everything-else) | cohort |
+| `svengers_config` | `svengers` — **required** | [SVengers](#svengers) | project |
+| `svengers_label` 📄 | `svengers` — **required** | [SVengers](#svengers) | project |
+| `svengers_pon` | `svengers` — **required** | [SVengers](#svengers) | project |
+| `svengers_resources` | `svengers` — **required** | [SVengers](#svengers) | project |
+| `upd_af_field` | `upd` | [UPD](#upd) | project |
+| `upd_label` 📄 | `upd` | [UPD](#upd) | project |
+| `vaf_bedgraph` | always — decides what counts as a called sample; `svengers` needs it on | [DeepVariant and GLnexus](#deepvariant-and-glnexus) | project |
+| `vep_config` | `annotation` | [Annotation](#annotation) | project |
+| `vep_config_name` 📄 | `annotation` and everything downstream | [Annotation](#annotation) | project |
+| `wisecondorx_binsize` 📄 | `wisecondorx` | [WisecondorX](#wisecondorx) | project |
+| `wisecondorx_predict_args` | `wisecondorx` | [WisecondorX](#wisecondorx) | project |
+| `wisecondorx_reference` | `wisecondorx` | [WisecondorX](#wisecondorx) | project |
+| `wombat_acmg_ruleset` | `wombat` | [Wombat](#wombat) | project |
+| `wombat_config_list` 📄 | `wombat`; `denovo`, to check `denovo_wombat_config` is in it | [Wombat](#wombat) | project |
+| `wombat_config_path` | `wombat` | [Wombat](#wombat) | project |
+| `work_dir` | always, at config-parse time | [Core paths and identity](#core-paths-and-identity) | project |
 
 ## How a parameters file reaches the pipeline
 
