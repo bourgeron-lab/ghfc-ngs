@@ -6,7 +6,8 @@
  * Gathers the cohort's samples, sites and the artefacts it shows
  *
  * A sample is called once, when one of its tables is missing. Rebuilds a family when its inputs
- * snapshot - its pedigree rows, its members with mito tables and the rules of mito_tables - is
+ * snapshot - its pedigree rows, its members with mito tables, the rules of mito_tables and the
+ * annotation bundle's checksum when mito_annotation is set - is
  * not the one on disk, or when a member is called in this run or its tables are newer than the
  * family's, and the cohort when any sample or family is redone or its snapshot changes
  */
@@ -31,6 +32,9 @@ workflow MITO {
     // directory is not mounted inside the task container.
     def tables_script = file("${projectDir}/modules/mito/scripts/mito_tables", checkIfExists: true)
     def sample_script = file("${projectDir}/modules/mito/scripts/mito_sample.sh", checkIfExists: true)
+    // The annotation bundle's two tables, or none: an empty list stages nothing
+    def annotation = params.mito_annotation ?
+        ['snv.tsv.gz', 'indel.tsv.gz'].collect { name -> file("${params.mito_annotation}/${name}", checkIfExists: true) } : []
 
     // =====================================================================
     // Step 1: Each sample
@@ -70,7 +74,7 @@ workflow MITO {
                     }
                     def tables = members.collect { barcode -> by_sample[barcode] }
                     return tuple(fid, tables.collect { row -> row[1] }, tables.collect { row -> row[2] },
-                                 tables.collect { row -> row[3] }, mt.snapshots[fid], label, tables_script)
+                                 tables.collect { row -> row[3] }, mt.snapshots[fid], label, annotation, tables_script)
                 }
             }
         MITO_FAMILY(family_input)
@@ -109,7 +113,7 @@ workflow MITO {
                       samples.collect { row -> row[2][0] },
                       samples.collect { row -> row[2][1] },
                       rows.findAll { row -> row[0] == 'family' }.collectMany { row -> row[2] },
-                      pedigree, mt.cohort_snapshot, label, tables_script)
+                      pedigree, mt.cohort_snapshot, label, annotation, tables_script)
             }
 
         MITO_COHORT(cohort_input)

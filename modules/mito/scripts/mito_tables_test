@@ -297,6 +297,54 @@ t = [r for r in read(path("out", "FAM2.mt_t.transmission.tsv")) if r["pos"] == "
 check("mnv read in the mother", (t["transmission"], t["mother_depth"]), ("inherited", "3000"))
 close("mnv mother level", t["mother_level"], 0.999)
 
+# --- annotation bundle (scripts/mito/build_annotation_bundle), joined to the family and cohort ---
+bundle_cols = ["pos", "ref", "alt", "gene", "consequence", "aa_change", "clinvar_sig", "mlc_score"]
+os.makedirs(path("bundle"), exist_ok=True)
+with gzip.open(path("bundle", "snv.tsv.gz"), "wt") as h:
+    h.write("\t".join(bundle_cols) + "\n")
+    h.write("750\tA\tG\tMT-RNR1\tnon_coding_transcript_exon_variant\t.\tBenign\t0.2\n")
+    h.write("15226\tA\tG\tMT-CYB\tmissense_variant\tMT-CYB:p.N160S\t.\t0.7\n")
+    h.write("3243\tA\tG\tMT-TL1\tnon_coding_transcript_exon_variant\t.\tPathogenic\t0.85\n")
+with gzip.open(path("bundle", "indel.tsv.gz"), "wt") as h:
+    h.write("\t".join(bundle_cols) + "\n")
+header_plain = open(path("out", "FAM2.mt_t.transmission.tsv")).readline().rstrip("\n").split("\t")
+check("no bundle, no annotation columns", "clinvar_sig" in header_plain, False)
+run("family", "--family", "FAM2", "--pedigree", path("ped2.tsv"), "--samples", path("out", "samples"),
+    "--calls", path("out", "calls"), "--counts", path("out", "counts"), "--label", "mt_t",
+    "--out-prefix", path("out", "FAM2A.mt_t"), "--annotation", path("bundle"))
+header = open(path("out", "FAM2A.mt_t.transmission.tsv")).readline().rstrip("\n").split("\t")
+check("annotation columns after the table's own", header,
+      header_plain + ["consequence", "aa_change", "clinvar_sig", "mlc_score"])
+ann = {(r["pos"], r["alt"], r["sample"]): r for r in read(path("out", "FAM2A.mt_t.transmission.tsv"))}
+t = ann[("15226", "G", "KID2")]
+check("annotated from the bundle", (t["consequence"], t["aa_change"], t["mlc_score"], t["transmission"]),
+      ("missense_variant", "MT-CYB:p.N160S", "0.7", "uncertain"))
+t = ann[("16263", "CA", "KID2")]
+check("an MNV the bundle lacks", (t["consequence"], t["clinvar_sig"]), ("control_region_variant", "."))
+import importlib.machinery
+import importlib.util
+_loader = importlib.machinery.SourceFileLoader("tables", script)
+tables = importlib.util.module_from_spec(importlib.util.spec_from_loader("tables", _loader))
+_loader.exec_module(tables)
+check("fallback frameshift", tables.fallback_consequence(3320, "C", "CA"), "frameshift_variant")
+check("fallback inframe, two genes", tables.fallback_consequence(8530, "CAAA", "C"), "inframe_deletion,inframe_deletion")
+check("fallback tRNA", tables.fallback_consequence(3250, "T", "TC"), "non_coding_transcript_exon_variant")
+run("cohort", "--pedigree", path("ped.tsv"), "--samples", path("out", "samples"), "--calls", path("out", "calls"),
+    "--lineage", path("out", "lineage"), "--label", "mt_t", "--out-prefix", path("out", "CA.mt_t"),
+    "--annotation", path("bundle"))
+run("cohort", "--pedigree", path("ped.tsv"), "--samples", path("out", "samples"), "--calls", path("out", "calls"),
+    "--lineage", path("out", "lineage"), "--label", "mt_t", "--out-prefix", path("out", "CN.mt_t"))
+sites_a = read(path("out", "CA.mt_t.sites.tsv"))
+sites_n = read(path("out", "CN.mt_t.sites.tsv"))
+check("cohort site annotated", [r["clinvar_sig"] for r in sites_a if r["pos"] == "3243"], ["Pathogenic"])
+check("cohort counts unchanged by the annotation", [{k: r[k] for k in sites_n[0]} for r in sites_a], sites_n)
+os.remove(path("bundle", "indel.tsv.gz"))
+broken = subprocess.run([sys.executable, script, "cohort", "--pedigree", path("ped.tsv"), "--samples",
+                         path("out", "samples"), "--calls", path("out", "calls"), "--lineage", path("out", "lineage"),
+                         "--label", "mt_t", "--out-prefix", path("out", "CB.mt_t"), "--annotation", path("bundle")],
+                        stderr=subprocess.PIPE, universal_newlines=True)
+check("a bundle without indel.tsv.gz is refused", (broken.returncode != 0, "indel.tsv.gz" in broken.stderr), (True, True))
+
 if failures:
     print("\n".join(f"FAIL {f}" for f in failures))
     sys.exit(1)

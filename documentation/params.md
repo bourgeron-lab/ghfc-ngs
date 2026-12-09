@@ -101,7 +101,7 @@ The example files are full of `""`, and it means three different things:
 
 ## Every key, A to Z
 
-106 keys are read by the code; 20 more are in circulation and do nothing. Everything either
+107 keys are read by the code; 20 more are in circulation and do nothing. Everything either
 program can see is in this table. A key that is not here is not read by anything.
 
 **Scope** says whose decision a key is. The cohorts of a data directory share one `samples/` and
@@ -175,6 +175,7 @@ The run warns when it finds otherwise ([Parameters two cohorts disagree on](#par
 | `genomeqc_label` 📄 | `genomeqc`; `denovo`, to find the cohort's genome QC table | [Genome QC](#genome-qc) | project |
 | `genomeqc_sample_info` | `genomeqc` | [Genome QC](#genome-qc) | project |
 | `genomeqc_tr_bed` | `genomeqc` | [Genome QC](#genome-qc) | project |
+| `mito_annotation` | `mito` | [Mitochondrial DNA](#mitochondrial-dna) | project |
 | `mito_label` 📄 | `mito` | [Mitochondrial DNA](#mitochondrial-dna) | project |
 | `glnexus_bed` | `deepvariant_family`; `svengers`, which refuses an exome cohort | [DeepVariant and GLnexus](#deepvariant-and-glnexus) | project |
 | `glnexus_config` | `deepvariant_family` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) | project |
@@ -478,6 +479,7 @@ holds for `steps: ["ancestry", "roh"]`, since `roh` reads only what `ancestry` w
 | `ERROR: the 'mito' step requires ...` | `mito` listed without `mito_label` or `ref` |
 | `ERROR: the 'mito' step cannot find ...` | the reference or its `.fai` does not exist |
 | `ERROR: mito_label '...' may only hold ...` | as for `expansionhunter_catalog_name` |
+| `ERROR: mito_annotation ... is not an annotation bundle` | `mito_annotation` set to a directory without `MANIFEST.tsv`, `snv.tsv.gz` or `indel.tsv.gz` |
 | `ERROR: the 'upd' step requires ...` | `upd` listed without `upd_label`, `upd_af_field` or `gnomad_file` |
 | `ERROR: upd_label '...' may only hold ...` | as for `expansionhunter_catalog_name` |
 | `ERROR: the 'freq' step requires ...` | `freq` listed without `freq_label` or `ref` |
@@ -1235,6 +1237,7 @@ hundreds of extra de novo calls, and culture can make CNVs and isodisomies of it
 | Key | Type | Default | Effect |
 |---|---|---|---|
 | `mito_label` 📄 | string | `"mt_v1"` | Label for the tables in every output file name. Letters, digits, `.`, `_` and `-` only. A new label calls every sample again. |
+| `mito_annotation` | path | `""` | The annotation bundle of `scripts/mito/build_annotation_bundle` (a directory with `MANIFEST.tsv`, `snv.tsv.gz`, `indel.tsv.gz`). Its columns are added after their own to each family's `transmission.tsv` and the cohort's `sites.tsv`. The checksum of its `MANIFEST.tsv` is in the family and cohort snapshots, so a new bundle redoes those tables and calls no sample. Empty: no annotation columns. |
 
 Also read: `ref` (**required**, the reference the CRAMs were aligned to, with its `.fai`; its
 chrM is rCRS, as in GRCh38). The step is report-only. Every task runs in `fcliquet/mito:1.0.0`
@@ -1282,11 +1285,17 @@ chrM is rCRS, as in GRCh38). The step is report-only. Every task runs in `fcliqu
   its homoplasmic and heteroplasmic counts and denominators, among all samples and among
   founders. Artefacts: the alleles under 5% in 1% of the usable samples or 5 of them, whichever
   is more (`recurrent_low`), and `numt_like` when their level rises with 1 / (1 + mtCN).
+- **Annotation** (with `mito_annotation`): the bundle's columns after the table's own, in
+  `transmission.tsv` and `sites.tsv`. They hold each source's own evidence, and none is a
+  verdict: the consequence (vertebrate mitochondrial code), gnomAD v3.1 and HelixMTdb
+  frequencies, MITOMAP and ClinVar status, APOGEE 2, MitoTIP, PON-mt-tRNA, MLC and `mlc_mod`,
+  and the PhyloTree markers. The bundle's `README.md` and `sources.tsv` describe each column and
+  its source. An indel or MNV the bundle lacks gets its consequence from its locus and length.
 - **What reruns.** The label is the cache for the sample tables: a sample is called once. A
-  family is redone when its `inputs.tsv` (its pedigree rows, its members with tables and the
-  checksum of `mito_tables`) changes, or when a member is called in the run or its calls are
+  family is redone when its `inputs.tsv` (its pedigree rows, its members with tables, the
+  checksum of `mito_tables` and, when set, that of the annotation bundle) changes, or when a member is called in the run or its calls are
   newer than the family's tables. The cohort is redone when any sample or family is, or its
-  snapshot (the samples, the families and the checksum of `mito_tables`) changes. A member with
+  snapshot (the samples, the families, the checksum of `mito_tables` and that of the bundle) changes. A member with
   no CRAM has no tables, and is left out of its family's and the cohort's.
 
 ### UPD

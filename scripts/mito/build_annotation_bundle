@@ -1,0 +1,698 @@
+#!/usr/bin/env python3
+"""Build the annotation bundle the mito step joins to its family and cohort tables.
+
+    scripts/mito/build_annotation_bundle fetch --raw ~/Data/mito_annot/raw
+    scripts/mito/build_annotation_bundle build --raw ~/Data/mito_annot/raw --ref GRCh38.fasta \\
+        --out ~/Data/mito_annot/mito_annot_2026-12
+
+fetch downloads the public sources, one empty directory each under --raw (needs curl, and tabix
+for the chrM records of ClinVar). build reads them, offline, and writes to --out:
+
+  snv.tsv.gz     every possible chrM SNV of the rCRS (16,568 positions x 3; 3107 is N), one row each
+  indel.tsv.gz   the indels and MNVs some source knows, with the same columns
+  sources.tsv    one row per source: file, version, sha256, licence, citation
+  checks.tsv     what build checked: REF agreement per source, consequences against MitImpact's,
+                 known variants
+  MANIFEST.tsv   sha256 of the files above; the mito step reads its checksum
+  README.md
+
+The values are each source's own: no column is a verdict. Consequences are computed here from the
+rCRS with the vertebrate mitochondrial code (NCBI table 2) and checked against MitImpact's. The
+bundle is for in-house use: several sources are non-commercial or state no data licence
+(sources.tsv says which), so it is not redistributed. Others build their own with this script.
+
+Python 3.6, standard library only.
+"""
+
+import argparse
+import csv
+import datetime
+import gzip
+import hashlib
+import io
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import zipfile
+
+CHRM_LENGTH = 16569
+
+# Protein genes of the rCRS: start, end (1-based, inclusive, as in mito_tables), name, strand.
+PROTEIN_GENES = [
+    (3307, 4262, "MT-ND1", "+"), (4470, 5511, "MT-ND2", "+"), (5904, 7445, "MT-CO1", "+"),
+    (7586, 8269, "MT-CO2", "+"), (8366, 8572, "MT-ATP8", "+"), (8527, 9207, "MT-ATP6", "+"),
+    (9207, 9990, "MT-CO3", "+"), (10059, 10404, "MT-ND3", "+"), (10470, 10766, "MT-ND4L", "+"),
+    (10760, 12137, "MT-ND4", "+"), (12337, 14148, "MT-ND5", "+"), (14149, 14673, "MT-ND6", "-"),
+    (14747, 15887, "MT-CYB", "+"),
+]
+RNA_GENES = [
+    (577, 647, "MT-TF"), (648, 1601, "MT-RNR1"), (1602, 1670, "MT-TV"), (1671, 3229, "MT-RNR2"),
+    (3230, 3304, "MT-TL1"), (4263, 4331, "MT-TI"), (4329, 4400, "MT-TQ"), (4402, 4469, "MT-TM"),
+    (5512, 5579, "MT-TW"), (5587, 5655, "MT-TA"), (5657, 5729, "MT-TN"), (5761, 5826, "MT-TC"),
+    (5826, 5891, "MT-TY"), (7446, 7514, "MT-TS1"), (7518, 7585, "MT-TD"), (8295, 8364, "MT-TK"),
+    (9991, 10058, "MT-TG"), (10405, 10469, "MT-TR"), (12138, 12206, "MT-TH"), (12207, 12265, "MT-TS2"),
+    (12266, 12336, "MT-TL2"), (14674, 14742, "MT-TE"), (15888, 15953, "MT-TT"), (15956, 16023, "MT-TP"),
+]
+
+# NCBI translation table 2 (vertebrate mitochondrial): the standard code but TGA = W, ATA = M,
+# AGA and AGG = stop. Start codons of table 2.
+BASES = "TCAG"
+STANDARD = "FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"
+CODE = {a + b + c: STANDARD[16 * i + 4 * j + k]
+        for i, a in enumerate(BASES) for j, b in enumerate(BASES) for k, c in enumerate(BASES)}
+CODE.update({"TGA": "W", "ATA": "M", "AGA": "*", "AGG": "*"})
+STARTS = {"ATT", "ATC", "ATA", "ATG", "GTG"}
+COMPLEMENT = {"A": "T", "C": "G", "G": "C", "T": "A", "N": "N"}
+
+SNV_COLUMNS = [
+    "pos", "ref", "alt", "gene", "consequence", "codon_change", "aa_change",
+    "gnomad_an", "gnomad_ac_hom", "gnomad_af_hom", "gnomad_ac_het", "gnomad_af_het", "gnomad_max_hl",
+    "gnomad_filters", "helix_ac_hom", "helix_af_hom", "helix_ac_het", "helix_af_het", "helix_max_arf",
+    "mitomap_genbank_af", "mitomap_status", "mitomap_disease", "mitomap_homoplasmy", "mitomap_heteroplasmy",
+    "clinvar_id", "clinvar_sig", "clinvar_stars", "clinvar_disease",
+    "apogee2_score", "apogee2_class", "mitotip_score", "mitotip_quartile",
+    "pon_mt_trna_prediction", "pon_mt_trna_probability", "mlc_score", "mlc_mod", "phylotree_marker",
+]
+
+# name, directory under --raw, file, URL (None: fetched another way), licence, citation
+SOURCES = [
+    ("mitomap_disease", "mitomap_disease", "disease.vcf", "https://fr.mitomap.org/cgi-bin/disease.cgi?format=vcf",
+     "CC BY 3.0", "Lott et al. 2013, Curr Protoc Bioinformatics; mitomap.org"),
+    ("mitomap_polymorphisms", "mitomap_polymorphisms", "polymorphisms.vcf",
+     "https://fr.mitomap.org/cgi-bin/polymorphisms.cgi?format=vcf",
+     "CC BY 3.0", "Lott et al. 2013, Curr Protoc Bioinformatics; mitomap.org"),
+    ("mitotip", "mitotip", "mitotip_scores.txt", "https://www.mitomap.org/downloads/mitotip_scores.txt",
+     "CC BY 3.0 (MITOMAP)", "Sonney et al. 2017, PLoS Comput Biol"),
+    ("clinvar", "clinvar", "clinvar_MT.vcf", None,
+     "public domain (NCBI)", "Landrum et al., Nucleic Acids Res; ClinVar"),
+    ("gnomad", "gnomad", "gnomad.genomes.v3.1.sites.chrM.vcf.bgz",
+     "https://storage.googleapis.com/gcp-public-data--gnomad/release/3.1/vcf/genomes/"
+     "gnomad.genomes.v3.1.sites.chrM.vcf.bgz",
+     "CC0; PON-mt-tRNA columns: not stated", "Laricchia et al. 2022, Genome Res"),
+    ("helixmtdb", "helixmtdb", "HelixMTdb_20200327.tsv",
+     "https://helix-research-public.s3.amazonaws.com/mito/HelixMTdb_20200327.tsv",
+     "CC BY-NC 4.0", "Bolze et al. 2019, bioRxiv; helix.com/mito"),
+    ("mitimpact", "mitimpact", "MitImpact4_V059.zip",
+     "https://mitimpact.mcb2lab.org/static/downloads/MitImpact4_V059.zip",
+     "APOGEE 2: CC BY-NC 4.0", "Giovannetti et al. 2026, Nucleic Acids Res; Bianco et al. 2023, Nat Commun"),
+    ("mlc", "mlc", "MOESM3_ESM.zip",
+     "https://static-content.springer.com/esm/art%3A10.1038%2Fs41586-024-08048-x/MediaObjects/"
+     "41586_2024_8048_MOESM3_ESM.zip",
+     "not stated", "Lake et al. 2024, Nature; mlc_mod after Kuiper et al. 2025, iScience"),
+]
+CLINVAR_URL = "https://ftp.ncbi.nlm.nih.gov/pub/clinvar/vcf_GRCh38/clinvar.vcf.gz"
+
+# Checked in every build: a source that loses one of these is a broken download or a format change.
+KNOWN = [
+    (3243, "A", "G", "MT-TL1"), (1555, "A", "G", "MT-RNR1"), (11778, "G", "A", "MT-ND4"),
+    (8993, "T", "G", "MT-ATP6"), (3271, "T", "C", "MT-TL1"), (8344, "A", "G", "MT-TK"),
+]
+
+CLINVAR_STARS = {
+    "practice_guideline": 4,
+    "reviewed_by_expert_panel": 3,
+    "criteria_provided,_multiple_submitters,_no_conflicts": 2,
+    "criteria_provided,_conflicting_classifications": 1,
+    "criteria_provided,_conflicting_interpretations": 1,
+    "criteria_provided,_single_submitter": 1,
+}
+
+
+# --------------------------------------------------------------------------------------------
+# Small helpers
+
+
+def die(message):
+    sys.stderr.write("ERROR: {}\n".format(message))
+    sys.exit(1)
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def open_text(path):
+    with open(path, "rb") as probe:
+        magic = probe.read(2)
+    if magic == b"\x1f\x8b":
+        return io.TextIOWrapper(gzip.open(path, "rb"), encoding="utf-8", errors="replace")
+    return open(path, encoding="utf-8", errors="replace", newline="")
+
+
+def clean(value):
+    """A value fit for a TSV cell: no tabs or newlines, '.' when empty."""
+    if value is None:
+        return "."
+    if isinstance(value, float):
+        if value != value:
+            return "."
+        text = "{:.6g}".format(value)
+        return text
+    text = str(value).strip()
+    text = re.sub(r"[\t\r\n]+", " ", text)
+    return text if text and text.lower() not in ("nan", "na", "none") else "."
+
+
+def as_float(value):
+    try:
+        x = float(value)
+    except (TypeError, ValueError):
+        return None
+    return x if x == x else None
+
+
+def as_int(value):
+    x = as_float(value)
+    return int(round(x)) if x is not None else None
+
+
+def parse_info(text):
+    info = {}
+    if text in (".", ""):
+        return info
+    for item in text.split(";"):
+        if "=" in item:
+            key, value = item.split("=", 1)
+            info[key] = value
+        else:
+            info[item] = True
+    return info
+
+
+def vcf_records(path):
+    """(pos, ref, alt, info, filter, id) for each ALT allele of a VCF; per-allele fields split."""
+    number_a = set()
+    with open_text(path) as handle:
+        for line in handle:
+            if line.startswith("##INFO="):
+                match = re.search(r"ID=([^,>]+),Number=A", line)
+                if match:
+                    number_a.add(match.group(1))
+                continue
+            if line.startswith("#") or not line.strip():
+                continue
+            fields = line.rstrip("\n").split("\t")
+            pos, vid, ref, alts, filt, info = int(fields[1]), fields[2], fields[3].upper(), fields[4], fields[6], fields[7]
+            info = parse_info(info)
+            alts = alts.split(",")
+            for index, alt in enumerate(alts):
+                one = dict(info)
+                for key in set(info):
+                    values = str(info[key]).split(",")
+                    # Number=A fields, and per-allele lists under Number=. (MITOMAP's Disease and
+                    # DiseaseStatus): one value per ALT
+                    if key in number_a or (len(alts) > 1 and len(values) == len(alts)):
+                        one[key] = values[index] if index < len(values) else "."
+                yield pos, ref, alt.upper(), one, filt, vid
+
+
+def read_chrm(fasta):
+    """The chrM sequence of a FASTA with a .fai index."""
+    fai = fasta + ".fai"
+    if not os.path.exists(fai):
+        die("{} has no .fai index (samtools faidx)".format(fasta))
+    with open(fai) as handle:
+        rows = [line.split("\t") for line in handle]
+    hits = [row for row in rows if row[0] in ("chrM", "MT")]
+    if not hits:
+        die("{} has no chrM or MT contig".format(fasta))
+    name, length, offset, line_bases, line_bytes = hits[0][:5]
+    length, offset, line_bases, line_bytes = int(length), int(offset), int(line_bases), int(line_bytes)
+    if length != CHRM_LENGTH:
+        die("{} in {} is {} bp, not the rCRS ({} bp)".format(name, fasta, length, CHRM_LENGTH))
+    lines = (length + line_bases - 1) // line_bases
+    with open(fasta, "rb") as handle:
+        handle.seek(offset)
+        raw = handle.read(lines * line_bytes)
+    sequence = re.sub(r"\s", "", raw.decode("ascii")).upper()[:length]
+    return sequence
+
+
+# --------------------------------------------------------------------------------------------
+# Consequences
+
+
+def protein_consequences(seq, pos, alt):
+    """[(gene, consequence, codon_change, aa_change)] for an SNV in each protein gene it hits."""
+    out = []
+    for start, end, gene, strand in PROTEIN_GENES:
+        if not start <= pos <= end:
+            continue
+        if strand == "+":
+            offset = pos - start
+            codon_start = start + 3 * (offset // 3)
+            codon = seq[codon_start - 1:codon_start + 2]
+            codon_end = codon_start + 2
+            index = offset % 3
+            new_base = alt
+        else:
+            offset = end - pos
+            codon_end_pos = end - 3 * (offset // 3)
+            codon = "".join(COMPLEMENT[b] for b in reversed(seq[codon_end_pos - 3:codon_end_pos]))
+            codon_end = codon_end_pos - 2
+            index = offset % 3
+            new_base = COMPLEMENT[alt]
+        number = offset // 3 + 1
+        # An incomplete terminal codon (T or TA, completed by polyadenylation) runs past the gene.
+        if (strand == "+" and codon_end > end) or (strand == "-" and codon_end < start):
+            out.append((gene, "incomplete_terminal_codon_variant", ".", "."))
+            continue
+        new = codon[:index] + new_base + codon[index + 1:]
+        old_aa, new_aa = CODE.get(codon, "X"), CODE.get(new, "X")
+        if number == 1 and codon in STARTS:
+            consequence = "start_retained_variant" if new in STARTS else "start_lost"
+            old_aa, new_aa = "M", ("M" if new in STARTS else new_aa)
+        elif old_aa == new_aa:
+            consequence = "stop_retained_variant" if old_aa == "*" else "synonymous_variant"
+        elif new_aa == "*":
+            consequence = "stop_gained"
+        elif old_aa == "*":
+            consequence = "stop_lost"
+        else:
+            consequence = "missense_variant"
+        out.append((gene, consequence, "{}/{}".format(codon, new), "p.{}{}{}".format(old_aa, number, new_aa)))
+    return out
+
+
+def locus_consequences(seq, pos, alt):
+    hits = protein_consequences(seq, pos, alt) if alt else []
+    for start, end, gene in RNA_GENES:
+        if start <= pos <= end:
+            hits.append((gene, "non_coding_transcript_exon_variant", ".", "."))
+    if not hits:
+        region = "control_region_variant" if (pos >= 16024 or pos <= 576) else "intergenic_variant"
+        hits.append((".", region, ".", "."))
+    return hits
+
+
+def same_but_start(theirs, ours):
+    """True when every change of theirs matches one of ours, codon 1 aside: there MitImpact writes the
+    codon's literal amino acid (an ATA or ATT start as I, a new ATC start as I), we write a start as M."""
+    def first(change):
+        gene, protein = change
+        return gene if re.match(r"^p\.[A-Z*]1[A-Z*]$", protein) else None
+    ours_first = {first(c) for c in ours} - {None}
+    return all(c in ours or (first(c) is not None and first(c) in ours_first) for c in theirs)
+
+
+def consequence_columns(seq, pos, alt):
+    hits = locus_consequences(seq, pos, alt)
+    return {
+        "gene": ",".join(h[0] for h in hits),
+        "consequence": ",".join(h[1] for h in hits),
+        "codon_change": ",".join(h[2] for h in hits) if any(h[2] != "." for h in hits) else ".",
+        "aa_change": ",".join(h[0] + ":" + h[3] for h in hits if h[3] != ".") or ".",
+    }
+
+
+def indel_consequences(pos, ref, alt):
+    """Gene and consequence of an indel or MNV, from its length: no codon is rebuilt."""
+    last = pos + max(len(ref), 1) - 1
+    hits = []
+    for start, end, gene, _ in PROTEIN_GENES:
+        if start <= last and pos <= end:
+            delta = len(alt) - len(ref)
+            if delta == 0:
+                kind = "protein_altering_variant"
+            elif delta % 3:
+                kind = "frameshift_variant"
+            else:
+                kind = "inframe_insertion" if delta > 0 else "inframe_deletion"
+            hits.append((gene, kind))
+    for start, end, gene in RNA_GENES:
+        if start <= last and pos <= end:
+            hits.append((gene, "non_coding_transcript_exon_variant"))
+    if not hits:
+        hits.append((".", "control_region_variant" if (pos >= 16024 or last <= 576) else "intergenic_variant"))
+    return {"gene": ",".join(h[0] for h in hits), "consequence": ",".join(h[1] for h in hits),
+            "codon_change": ".", "aa_change": "."}
+
+
+# --------------------------------------------------------------------------------------------
+# Sources: each returns {(pos, ref, alt): {column: value}} and counts REF disagreements.
+
+
+class Checks(object):
+    def __init__(self):
+        self.rows = []
+
+    def add(self, check, source, value, status, note=""):
+        self.rows.append((check, source, str(value), status, note))
+
+
+def keep(rows, key, values, ref_seq, source, mismatches):
+    pos, ref, alt = key
+    if len(ref) == 1 and len(alt) == 1 and 1 <= pos <= CHRM_LENGTH and ref_seq[pos - 1] != ref:
+        mismatches[source] = mismatches.get(source, 0) + 1
+        return
+    rows.setdefault(key, {}).update(values)
+
+
+def read_gnomad(path, seq, mismatches):
+    rows = {}
+    for pos, ref, alt, info, filt, _ in vcf_records(path):
+        values = {
+            "gnomad_an": info.get("AN"), "gnomad_ac_hom": info.get("AC_hom"), "gnomad_af_hom": info.get("AF_hom"),
+            "gnomad_ac_het": info.get("AC_het"), "gnomad_af_het": info.get("AF_het"),
+            "gnomad_max_hl": info.get("max_hl"), "gnomad_filters": filt,
+            "pon_mt_trna_prediction": info.get("pon_mt_trna_prediction"),
+            "pon_mt_trna_probability": info.get("pon_ml_probability_of_pathogenicity"),
+        }
+        if info.get("hap_defining_variant"):
+            values["phylotree_marker"] = "gnomad"
+        keep(rows, (pos, ref, alt), values, seq, "gnomad", mismatches)
+    return rows
+
+
+def read_helix(path, seq, mismatches):
+    rows = {}
+    with open_text(path) as handle:
+        for row in csv.DictReader(handle, delimiter="\t"):
+            pos = int(row["locus"].split(":")[1])
+            alleles = json.loads(row["alleles"])
+            if len(alleles) != 2:
+                continue  # people carrying two ALT alleles at once: their own row, not the allele's
+            ref, alt = alleles[0].upper(), alleles[1].upper()
+            keep(rows, (pos, ref, alt), {
+                "helix_ac_hom": row["counts_hom"], "helix_af_hom": row["AF_hom"],
+                "helix_ac_het": row["counts_het"], "helix_af_het": row["AF_het"], "helix_max_arf": row["max_ARF"],
+            }, seq, "helixmtdb", mismatches)
+    return rows
+
+
+def read_mitomap(disease_path, polymorphisms_path, seq, mismatches):
+    rows = {}
+    for pos, ref, alt, info, _, _ in vcf_records(polymorphisms_path):
+        af = as_float(info.get("AF"))
+        keep(rows, (pos, ref, alt), {"mitomap_genbank_af": af / 100.0 if af is not None else None},
+             seq, "mitomap_polymorphisms", mismatches)
+    for pos, ref, alt, info, _, _ in vcf_records(disease_path):
+        key = (pos, ref, alt)
+        before = rows.get(key, {})
+        af = as_float(info.get("AF"))
+
+        def joined(column, value):
+            value = clean(value).replace("-", " ") if column == "mitomap_disease" else clean(value)
+            old = before.get(column)
+            if old and old != "." and value != "." and value not in old.split(" ; "):
+                return old + " ; " + value
+            return value if value != "." else old
+
+        keep(rows, key, {
+            "mitomap_genbank_af": af / 100.0 if af is not None else before.get("mitomap_genbank_af"),
+            "mitomap_status": joined("mitomap_status", info.get("DiseaseStatus")),
+            "mitomap_disease": joined("mitomap_disease", info.get("Disease")),
+            "mitomap_homoplasmy": info.get("homoplasmy"), "mitomap_heteroplasmy": info.get("heteroplasmy"),
+        }, seq, "mitomap_disease", mismatches)
+    return rows
+
+
+def read_clinvar(path, seq, mismatches):
+    rows = {}
+    for pos, ref, alt, info, _, vid in vcf_records(path):
+        if alt in (".", "*") or not re.match(r"^[ACGT]+$", alt) or not re.match(r"^[ACGT]+$", ref):
+            continue
+        status = info.get("CLNREVSTAT", "")
+        keep(rows, (pos, ref, alt), {
+            "clinvar_id": vid, "clinvar_sig": info.get("CLNSIG"),
+            "clinvar_stars": CLINVAR_STARS.get(status, 0),
+            "clinvar_disease": str(info.get("CLNDN", ".")).replace("_", " "),
+        }, seq, "clinvar", mismatches)
+    return rows
+
+
+def read_mitotip(path, seq, mismatches):
+    rows = {}
+    with open_text(path) as handle:
+        for row in csv.DictReader(handle, delimiter="\t"):
+            alt = row["Alt"].upper()
+            if alt not in ("A", "C", "G", "T"):
+                continue
+            keep(rows, (int(row["Position"]), row["rCRS"].upper(), alt),
+                 {"mitotip_score": row["MitoTIP_Score"], "mitotip_quartile": row["Quartile"]}, seq, "mitotip", mismatches)
+    return rows
+
+
+def read_mitimpact(path, seq, mismatches):
+    """APOGEE 2, and MitImpact's own consequence to check ours against."""
+    rows, theirs = {}, {}
+    with zipfile.ZipFile(path) as archive:
+        name = [n for n in archive.namelist() if n.endswith(".csv")][0]
+        with archive.open(name) as raw:
+            for row in csv.DictReader(io.TextIOWrapper(raw, encoding="utf-8", errors="replace")):
+                key = (int(row["Start"]), row["Ref"].upper(), row["Alt"].upper())
+                if row["APOGEE2_score"]:
+                    keep(rows, key, {"apogee2_score": row["APOGEE2_score"], "apogee2_class": row["APOGEE2"]},
+                         seq, "mitimpact", mismatches)
+                if row["ref_aa"] and row["alt_aa"] and row["aa_pos"]:
+                    theirs.setdefault(key, set()).add(
+                        (row["Gene_symbol"], "p.{}{}{}".format(row["ref_aa"], row["aa_pos"], row["alt_aa"])))
+    return rows, theirs
+
+
+def read_mlc(path, seq, mismatches):
+    rows = {}
+    with zipfile.ZipFile(path) as archive:
+        names = archive.namelist()
+        scores = [n for n in names if n.endswith("supplementary_dataset_7.tsv")]
+        markers = [n for n in names if n.endswith("supplementary_dataset_8.tsv")]
+        if not scores:
+            die("{} lacks supplementary_dataset_7.tsv (MLC scores)".format(path))
+        with archive.open(scores[0]) as raw:
+            for row in csv.DictReader(io.TextIOWrapper(raw, encoding="utf-8"), delimiter="\t"):
+                keep(rows, (int(row["Position"]), row["Reference"].upper(), row["Alternate"].upper()),
+                     {"mlc_score": row["MLC_score"]}, seq, "mlc", mismatches)
+        marked = set()
+        if markers:
+            with archive.open(markers[0]) as raw:
+                for row in csv.DictReader(io.TextIOWrapper(raw, encoding="utf-8"), delimiter="\t"):
+                    if row.get("Criteria") == "haplogroup_variant":
+                        match = re.match(r"^m\.(\d+)([ACGT])>([ACGT])$", row["Variant"])
+                        if match:
+                            marked.add((int(match.group(1)), match.group(2), match.group(3)))
+    return rows, marked
+
+
+def mlc_mod(mlc, helix_ac_hom):
+    """Kuiper et al. 2025: MLC / (log10(homoplasmy_count + 1) + 1), here with HelixMTdb's count."""
+    score = as_float(mlc)
+    if score is None:
+        return None
+    count = as_int(helix_ac_hom) or 0
+    return score / (math.log10(count + 1) + 1)
+
+
+# --------------------------------------------------------------------------------------------
+# fetch
+
+
+def fetch(args):
+    for tool in ("curl", "tabix"):
+        if subprocess.call(["sh", "-c", "command -v {} > /dev/null".format(tool)]) != 0:
+            die("missing tool: {}".format(tool))
+    for name, directory, filename, url, _, _ in SOURCES:
+        target_dir = os.path.join(args.raw, directory)
+        target = os.path.join(target_dir, filename)
+        if os.path.exists(target):
+            print("== {}: already there".format(name))
+            continue
+        os.makedirs(target_dir, exist_ok=True)
+        print("== {}".format(name))
+        if url is None:
+            # ClinVar's GRCh38 VCF is about 200 MB; tabix reads its index and the MT records only.
+            with open(target + ".tmp", "w") as handle:
+                subprocess.check_call(["tabix", "-h", CLINVAR_URL, "MT"], stdout=handle, cwd=target_dir)
+            for leftover in os.listdir(target_dir):
+                if leftover.endswith(".tbi"):
+                    os.remove(os.path.join(target_dir, leftover))
+        else:
+            subprocess.check_call(["curl", "-fsSL", "--retry", "3", "-o", target + ".tmp", url])
+        os.rename(target + ".tmp", target)
+        with open(os.path.join(target_dir, "downloaded"), "w") as handle:
+            handle.write(datetime.date.today().isoformat() + "\n")
+
+
+# --------------------------------------------------------------------------------------------
+# build
+
+
+def source_version(name, directory):
+    path = os.path.join(directory, "downloaded")
+    downloaded = open(path).read().strip() if os.path.exists(path) else "."
+    return downloaded
+
+
+def build(args):
+    if os.path.exists(os.path.join(args.out, "MANIFEST.tsv")):
+        die("{} already holds a bundle; remove it or pick another --out".format(args.out))
+    paths = {}
+    for name, directory, filename, _, _, _ in SOURCES:
+        path = os.path.join(args.raw, directory, filename)
+        if not os.path.exists(path):
+            die("missing source {}: {} (run fetch first)".format(name, path))
+        paths[name] = path
+    seq = read_chrm(args.ref)
+    checks = Checks()
+    mismatches = {}
+
+    tables = [
+        read_gnomad(paths["gnomad"], seq, mismatches),
+        read_helix(paths["helixmtdb"], seq, mismatches),
+        read_mitomap(paths["mitomap_disease"], paths["mitomap_polymorphisms"], seq, mismatches),
+        read_clinvar(paths["clinvar"], seq, mismatches),
+        read_mitotip(paths["mitotip"], seq, mismatches),
+    ]
+    apogee, theirs = read_mitimpact(paths["mitimpact"], seq, mismatches)
+    mlc, marked = read_mlc(paths["mlc"], seq, mismatches)
+    tables += [apogee, mlc]
+
+    merged = {}
+    for table in tables:
+        for key, values in table.items():
+            merged.setdefault(key, {}).update({k: v for k, v in values.items() if clean(v) != "."})
+    for key in marked:
+        row = merged.setdefault(key, {})
+        row["phylotree_marker"] = "gnomad,mlc" if row.get("phylotree_marker") == "gnomad" else "mlc"
+
+    for name, _, _, _, _, _ in SOURCES:
+        count = mismatches.get(name, 0)
+        checks.add("ref_mismatch", name, count, "ok" if count == 0 else "warn",
+                   "SNVs whose REF is not the rCRS base, dropped")
+
+    snvs, indels = [], []
+    agree = disagree = start_notation = 0
+    disagreements = []
+    for pos in range(1, CHRM_LENGTH + 1):
+        ref = seq[pos - 1]
+        if ref not in "ACGT":
+            continue
+        for alt in "ACGT":
+            if alt == ref:
+                continue
+            row = {"pos": pos, "ref": ref, "alt": alt}
+            row.update(consequence_columns(seq, pos, alt))
+            row.update(merged.get((pos, ref, alt), {}))
+            row["mlc_mod"] = mlc_mod(row.get("mlc_score"), row.get("helix_ac_hom"))
+            snvs.append(row)
+            ours = {tuple(item.split(":", 1)) for item in row["aa_change"].split(",")} if row["aa_change"] != "." else set()
+            if (pos, ref, alt) in theirs:
+                if theirs[(pos, ref, alt)] <= ours:
+                    agree += 1
+                elif same_but_start(theirs[(pos, ref, alt)], ours):
+                    # codon 1: MitImpact writes an ATA or ATT start as I; it is read as M (HGVS)
+                    start_notation += 1
+                else:
+                    disagree += 1
+                    if len(disagreements) < 20:
+                        disagreements.append("m.{}{}>{} ours {} MitImpact {}".format(
+                            pos, ref, alt, sorted(ours), sorted(theirs[(pos, ref, alt)])))
+    checks.add("aa_change_vs_mitimpact", "mitimpact",
+               "{} agree, {} differ only in how a start codon is written, {} differ".format(agree, start_notation, disagree),
+               "ok" if disagree == 0 and agree > 0 else "FAIL", "; ".join(disagreements))
+
+    snv_keys = {(r["pos"], r["ref"], r["alt"]) for r in snvs}
+    for key in sorted(merged):
+        if key in snv_keys:
+            continue
+        pos, ref, alt = key
+        if len(ref) == 1 and len(alt) == 1:
+            continue  # an SNV on a non-ACGT rCRS base: none expected
+        row = {"pos": pos, "ref": ref, "alt": alt}
+        row.update(indel_consequences(pos, ref, alt))
+        row.update(merged[key])
+        indels.append(row)
+
+    index = {(r["pos"], r["ref"], r["alt"]): r for r in snvs}
+    for pos, ref, alt, gene in KNOWN:
+        row = index.get((pos, ref, alt), {})
+        missing = [c for c in ("mitomap_status", "clinvar_sig", "gnomad_an", "mlc_score") if clean(row.get(c)) == "."]
+        status = "ok" if not missing and gene in row.get("gene", "") else "FAIL"
+        checks.add("known_variant", "m.{}{}>{}".format(pos, ref, alt),
+                   "{} | {} | {} | {}".format(row.get("gene"), row.get("consequence"),
+                                              clean(row.get("mitomap_status")), clean(row.get("clinvar_sig"))),
+                   status, "missing: " + ",".join(missing) if missing else "")
+    checks.add("rows", "snv.tsv.gz", len(snvs), "ok" if len(snvs) == 3 * sum(b in "ACGT" for b in seq) else "FAIL")
+    checks.add("rows", "indel.tsv.gz", len(indels), "ok")
+
+    os.makedirs(args.out, exist_ok=True)
+    write_table(os.path.join(args.out, "snv.tsv.gz"), SNV_COLUMNS, snvs)
+    write_table(os.path.join(args.out, "indel.tsv.gz"), SNV_COLUMNS, indels)
+    with open(os.path.join(args.out, "sources.tsv"), "w") as handle:
+        handle.write("source\tfile\tdownloaded\tsha256\turl\tlicence\tcitation\n")
+        for name, directory, filename, url, licence, citation in SOURCES:
+            handle.write("\t".join([name, filename, source_version(name, os.path.join(args.raw, directory)),
+                                    sha256(paths[name]), url or CLINVAR_URL + " (MT records, tabix)",
+                                    licence, citation]) + "\n")
+    with open(os.path.join(args.out, "checks.tsv"), "w") as handle:
+        handle.write("check\tsubject\tvalue\tstatus\tnote\n")
+        for row in checks.rows:
+            handle.write("\t".join(clean(x) for x in row) + "\n")
+    with open(os.path.join(args.out, "README.md"), "w") as handle:
+        handle.write(README.format(date=datetime.date.today().isoformat(), snvs=len(snvs), indels=len(indels)))
+    with open(os.path.join(args.out, "MANIFEST.tsv"), "w") as handle:
+        handle.write("file\tsha256\n")
+        for name in ("snv.tsv.gz", "indel.tsv.gz", "sources.tsv", "checks.tsv", "README.md"):
+            handle.write("{}\t{}\n".format(name, sha256(os.path.join(args.out, name))))
+
+    failed = [row for row in checks.rows if row[3] == "FAIL"]
+    for row in checks.rows:
+        print("\t".join(clean(x) for x in row))
+    if failed:
+        die("{} check(s) failed; see {}".format(len(failed), os.path.join(args.out, "checks.tsv")))
+
+
+def write_table(path, columns, rows):
+    # mtime=0: the same inputs give the same bytes, so the MANIFEST checksum only moves with the data
+    with open(path, "wb") as raw:
+        with gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0) as gz:
+            with io.TextIOWrapper(gz, encoding="utf-8", newline="") as handle:
+                handle.write("\t".join(columns) + "\n")
+                for row in rows:
+                    handle.write("\t".join(clean(row.get(c)) for c in columns) + "\n")
+
+
+README = """# mito annotation bundle
+
+Built {date} by `scripts/mito/build_annotation_bundle` (ghfc-ngs). {snvs} SNVs (every possible
+chrM SNV of the rCRS) and {indels} indels or MNVs known to a source. `sources.tsv` lists each source
+with its download date, checksum, licence and citation; `checks.tsv` what the build checked.
+
+For in-house use: HelixMTdb and APOGEE 2 are non-commercial (CC BY-NC 4.0), and the MLC and
+PON-mt-tRNA scores state no data licence. Do not redistribute; build your own with the script.
+
+Columns hold each source's own values; none is a verdict. `consequence` and `aa_change` are computed
+from the rCRS with the vertebrate mitochondrial code and checked against MitImpact. `mitomap_genbank_af`
+is a fraction (MITOMAP gives percent). `mlc_mod` is MLC / (log10(n + 1) + 1) with n the HelixMTdb
+homoplasmic count (Kuiper et al. 2025 used UK Biobank's). `phylotree_marker` says which source lists
+the variant as haplogroup-defining (gnomAD: PhyloTree 17; MLC: Lake et al. 2024).
+"""
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command")
+    p_fetch = sub.add_parser("fetch", help="download the sources")
+    p_fetch.add_argument("--raw", required=True)
+    p_build = sub.add_parser("build", help="build the bundle from the downloaded sources")
+    p_build.add_argument("--raw", required=True)
+    p_build.add_argument("--ref", required=True, help="GRCh38 FASTA with a .fai; its chrM must be the rCRS")
+    p_build.add_argument("--out", required=True)
+    args = parser.parse_args()
+    if args.command == "fetch":
+        fetch(args)
+    elif args.command == "build":
+        build(args)
+    else:
+        parser.print_help()
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
