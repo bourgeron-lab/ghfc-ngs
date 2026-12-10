@@ -3,8 +3,8 @@
  * Calls mobile element insertions, and absent reference elements, in each sample's CRAM with MEGAnE
  * Joint-calls each family's members, and tabulates each child's insertions against its parents
  * Chains the cohort's Alu, L1 and SVA insertions into loci with their carrier frequency, and ranks
- * every PASS insertion against the cohort, gnomAD-SV and the genes (what a gene is worth is
- * left to genetics-viz)
+ * every PASS insertion against the cohort, gnomAD-SV and the gencode transcripts, with its child's
+ * transmission (what a gene is worth is left to genetics-viz)
  * Joint-calls a family again when its inputs snapshot - who its members' parents are - is not
  * the one beside its transmission table
  *
@@ -25,10 +25,10 @@ workflow MEI {
     need_call          // collection: samples that need a MEGAnE call
     existing_calls     // collection: samples whose call is already on disk
     need_family        // collection: families whose VCF must be (re)built
+    existing_families  // collection: families whose VCF and transmission table are already on disk
     family_snapshots   // map: [fid: text] - each family's inputs snapshot
     need_cohort_merge  // boolean: whether the cohort files must be (re)built
-    genes_bed          // string: gencode gene BED (chrom start end symbol)
-    exons_bed          // string: gencode exon BED (chrom start end symbol)
+    gtf                // string: the gencode GTF
 
     main:
 
@@ -127,7 +127,7 @@ workflow MEI {
         // Concat, then a single collect, so the scoring waits for this run's own calls. Never
         // publish cohort files built from part of the cohort: a sample whose call failed
         // blocks the cohort rather than dropping out of its frequencies unnoticed.
-        cohort_input = new_calls
+        cohort_calls = new_calls
             .concat(existing_sample_vcfs)
             .unique { barcode, _files -> barcode }
             .toList()
@@ -139,13 +139,41 @@ workflow MEI {
                 }
                 return !rows.isEmpty()
             }
-            .map { rows ->
+
+        // The families' transmission tables, joined onto their children's insertions: this
+        // run's, and those of the families not joint-called again. A family whose table is
+        // missing blocks the cohort as a missing call does.
+        def expected_families = ((existing_families as Set) + (need_family as Set)).collect { fid -> fid.toString() } as Set
+        existing_transmission = channel.fromList(
+            existing_families.findAll { fid -> !(fid in need_family) }.collect { fid ->
+                tuple(fid.toString(), file(meiFamilyTransmission(fid, label)))
+            })
+        cohort_transmission = new_family_transmission
+            .map { fid, table, _inputs -> tuple(fid.toString(), table) }
+            .concat(existing_transmission)
+            .unique { fid, _table -> fid }
+            .toList()
+            .filter { rows ->
+                def missing = expected_families - (rows.collect { fid, _table -> fid } as Set)
+                if (missing) {
+                    log.warn "Skipping MEI cohort scoring: no transmission table for ${missing.sort().take(20).join(', ')}${missing.size() > 20 ? ' and others' : ''}"
+                    return false
+                }
+                return true
+            }
+
+        // Each list wrapped, so that combine pairs the two lists rather than flattening them
+        cohort_input = cohort_calls
+            .map { rows -> [rows] }
+            .combine(cohort_transmission.map { rows -> [rows] })
+            .map { rows, tables ->
                 // The scoring reads the insertion VCFs only: the first of a sample's files
                 tuple(params.cohort_name,
                       rows.collect { _barcode, files -> files[0] },
+                      tables.collect { _fid, table -> table },
                       file(params.mei_gnomad_sv),
-                      file(genes_bed),
-                      file(exons_bed),
+                      file(gtf),
+                      mask,
                       label, cohort_score)
             }
 
@@ -167,6 +195,11 @@ workflow MEI {
 def meiPublishedFiles(barcode, label) {
     def prefix = "${Sharding.getSampleDir(params.data, barcode)}/mei/megane/${barcode}.${label}"
     return Mei.CALL_SUFFIXES.collect { suffix -> file("${prefix}.${suffix}") }
+}
+
+// A family's published transmission table
+def meiFamilyTransmission(fid, label) {
+    return "${Sharding.getFamilyDir(params.data, fid)}/mei/megane/${fid}.${label}.transmission.tsv".toString()
 }
 
 // The same files from this run's MEI_CALL outputs, in the same order

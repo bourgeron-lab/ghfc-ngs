@@ -125,13 +125,13 @@ The run warns when it finds otherwise ([Parameters two cohorts disagree on](#par
 | `ancestry_panel_name` 📄 | `ancestry`, `roh` — **required**; `upd`, to find the roh tables | [Ancestry and PGS](#ancestry-and-polygenic-scores) | project |
 | `ancestry_reference` | `ancestry`, `roh` — **required**; `upd`, for its mask | [Ancestry and PGS](#ancestry-and-polygenic-scores) | project |
 | `annotation_annotation_list` | `annotation` | [Annotation](#annotation) | project |
-| `annotation_annotation_path` | `annotation`, `wisecondorx`, `roh` | [Annotation](#annotation) | project |
+| `annotation_annotation_path` | `annotation`, `wisecondorx`, `roh`, `mei` | [Annotation](#annotation) | project |
 | `annotation_dnm_min_callrate` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
 | `annotation_dnm_min_DP` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
 | `annotation_dnm_min_GQ` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
 | `annotation_dnm_min_VAF` ✗ | never | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
 | `annotation_engine` | `annotation` | [Annotation](#annotation) | project |
-| `annotation_gencode` | `wisecondorx`, `roh` | [Annotation](#annotation) | project |
+| `annotation_gencode` | `wisecondorx`, `roh`, `mei` | [Annotation](#annotation) | project |
 | `apptainer_cache` | always, at config-parse time | [Containers and resources](#containers-and-resources) | project |
 | `bazam` ✗ | never — realignment re-extracts with samtools | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
 | `bin` 📄 | `alignment`; `svengers`, which needs `1000` | [Alignment tools and coverage](#alignment-tools-and-coverage) | project |
@@ -460,7 +460,7 @@ holds for `steps: ["ancestry", "roh"]`, since `roh` reads only what `ancestry` w
 | `ERROR: the 'expansionhunter' step cannot find ...` | the catalog, the thresholds table or the reference's `.fai` does not exist |
 | `ERROR: expansionhunter_catalog_name '...' may only hold ...` | a label with a character that cannot go in a file name |
 | `ERROR: the 'mei' step requires ...` | `mei` listed without `mei_kmer`, `mei_label`, `mei_gnomad_sv`, `ref`, or the gencode settings `annotation_annotation_path` and `annotation_gencode` |
-| `ERROR: the 'mei' step cannot find ...` | the k-mer set or its `.mi`, gnomAD-SV, the gencode gene or exon BED, or the reference's `.fai` does not exist |
+| `ERROR: the 'mei' step cannot find ...` | the k-mer set or its `.mi`, gnomAD-SV, the gencode GTF, or the reference's `.fai` does not exist |
 | `ERROR: mei_label '...' may only hold ...` | as for `expansionhunter_catalog_name` |
 | `ERROR: mei_kmer '...' is not a MEGAnE k-mer set (.mk)` | `mei_kmer` does not end in `.mk` |
 | `ERROR: the 'melt' step was replaced by the 'mei' step ...` | `melt` listed: MELT is no longer run; see [Mobile element insertions](#mobile-element-insertions) |
@@ -866,9 +866,9 @@ no gVCF still fails the run, by name. See [`params_example/SPARK.params.yml`](..
 | `gnomad_filter_threshold` | string | *no default* | Frequency cutoff for the rare/common split, e.g. `"0.01"`. |
 | `vep_config` | path | *no default* | The VEP `.ini` configuration file. |
 | `vep_config_name` 📄 | string | *no default* | Infix in every VEP-derived filename. Appears in more than twenty path constructions. |
-| `annotation_annotation_path` | dir | *no default* | Directory holding the extra annotation files. **Also used by the `wisecondorx` step.** |
+| `annotation_annotation_path` | dir | *no default* | Directory holding the extra annotation files. **Also used by the `wisecondorx`, `roh` and `mei` steps.** |
 | `annotation_annotation_list` | list of filenames | *no default* | Files inside that directory, applied with `bcftools annotate`. Names only, not paths. |
-| `annotation_gencode` | string | *no default* | Gencode basename used to annotate **WisecondorX** aberrations with genes and exons. |
+| `annotation_gencode` | string | *no default* | Gencode basename used to annotate **WisecondorX** aberrations with genes and exons, the genes of runs of homozygosity, and the consequence of mobile element insertions (its `.annotation.gtf.gz`). |
 | `annotation_engine` | `vep` or `fastvep` | `vep` | What annotates the rare variants: `vep` runs VEP with `vep_config` and its LOFTEE plugin; `fastvep` runs fastVEP, then loftee for the LoF fields (below). The output has the same name, `*.rare.<vep_config_name>.vcf.gz`, so give each engine its own `vep_config_name`. |
 | `fastvep_transcript_cache` | path | *no default* | fastVEP's compiled transcript models (`fastvep cache`), from `fastvep_gff3`. |
 | `fastvep_gff3` | path | *no default* | The Ensembl GFF3 the cache was compiled from: one of the transcript levels below (all, basic, canonical). loftee reads its transcript models from it. |
@@ -878,7 +878,7 @@ no gVCF still fails the run, by name. See [`params_example/SPARK.params.yml`](..
 | `loftee_resources` | dir | *no default* | LOFTEE's data files under their usual names: `gerp_conservation_scores.homo_sapiens.GRCh38.bw`, `loftee.sql`, `human_ancestor.fa.gz` (+ `.fai`, `.gzi`). |
 | `loftee_args` | string | `""` | Extra `loftee annotate` options, e.g. `--compat` for the plugin's exact behaviour. |
 
-Despite its prefix, `annotation_gencode` belongs to the `wisecondorx` and `roh` steps, not to `annotation`.
+Despite its prefix, `annotation_gencode` belongs to the `wisecondorx`, `roh` and `mei` steps, not to `annotation`.
 `annotation_annotation_path` is shared by both.
 
 With `annotation_engine: fastvep`, `FASTVEP_LOFTEE` replaces `VEP_ANNOTATION`: [fastVEP](https://github.com/Huang-lab/fastVEP)
@@ -1037,8 +1037,9 @@ The `mei` step calls mobile element insertions with [MEGAnE](https://github.com/
 - **Reference.** Each sample is called against `ref`, which must be the reference its CRAM was aligned to. A CRAM whose contigs are not all in `ref` (aligned to `1` rather than `chr1`, say) fails at once and is not retried. CRAM 3.1 is read as it is.
 - **Resources.** A 30-40x genome takes 1 to 4 hours on 4 CPUs and up to 8 GB of memory; it asks for 12 GB, with 12 GB more on each of two retries after running out of memory. Each sample publishes, beside its two VCFs, about 60 MB of the intermediate files the family joint calling reads.
 - **Family joint calling.** MEGAnE's `joint_calling_hs` merges the members' insertions and genotypes every member at every site from those files, without reading the CRAMs again: a member is `0/0` at a site it was looked at and lacks, rather than simply missing. The transmission table checks each child's PASS Alu, L1 and SVA insertions against the parents' joint genotypes and their own calls of any class within 100 bp (an SVA is often called Alu or L1 in a parent), and flags those in centromeres and the acrocentric short arms (`modules/mei/resources/GRCh38.mei_mask.bed`, the UCSC acen, gvar and stalk bands with 50 kb on each side), where calls found in a child alone are artefacts.
-- **Genes.** The cohort scoring places insertions in genes and exons with `<annotation_annotation_path>/gencode/<annotation_gencode>.symbol.{genes,exons}.bed.gz`, the BEDs the `roh` and `wisecondorx` steps use, so `mei` needs those two keys set too.
-- **Scoring.** The cohort's candidates table ranks every PASS Alu, L1 and SVA insertion by `2(1 - gnomAD AF) + 2(1 - cohort AF) + impact (1 exonic, 0.5 genic) + 0.5 (high-confidence genotype)`, the weights of the cohort's first MEI analysis, with MEGAnE's `CN_conf` in place of MELT's ASSESS and without its NDD gene term: gene sets are genetics-viz's, from GeneTrek, and change without the calls changing. `mei_ndd_genes` and `mei_ndd_columns` are no longer read ([inert](#keys-that-look-live-but-are-inert)). None of these settings is in a file name: the cohort files are rebuilt whenever a sample is called, or after you delete them.
+- **Genes.** The cohort scoring reads its transcripts from `<annotation_annotation_path>/gencode/<annotation_gencode>.annotation.gtf.gz`, the GTF the `roh` and `wisecondorx` BEDs were made from, so `mei` needs those two keys set too. Each insertion gets the most severe consequence over the transcripts it falls in or within 1 kb upstream of, ties going to MANE Select, then Ensembl canonical: `coding`, `splice_region` (in an intron, at most 50 bp from an exon: donor, acceptor, polypyrimidine tract and most branch points), `utr5`, `utr3`, `noncoding_exon`, `intron`, `upstream`, `intergenic`; with the transcript, the exon or intron number and, in an intron, the distance to the nearer exon.
+- **Transmission.** The candidates table carries each child's `transmission` from its family's table (`absent_in_parents` is a de novo candidate), and `masked` for every insertion in the mask BED. The cohort files are therefore also rebuilt when a family is joint-called again.
+- **Scoring.** The cohort's candidates table ranks every PASS Alu, L1 and SVA insertion by `2(1 - gnomAD AF) + 2(1 - cohort AF) + impact (1 exonic: coding, UTR or non-coding exon; 0.5 genic: splice region or intron) + 0.5 (high-confidence genotype)`, the weights of the cohort's first MEI analysis, with MEGAnE's `CN_conf` in place of MELT's ASSESS and without its NDD gene term: gene sets are genetics-viz's, from GeneTrek, and change without the calls changing. `mei_ndd_genes` and `mei_ndd_columns` are no longer read ([inert](#keys-that-look-live-but-are-inert)). None of these settings is in a file name: the cohort files are rebuilt whenever a sample is called or a family joint-called, or after you delete them.
 - **What reruns.** A family is also joint-called again when its `inputs.tsv`, the snapshot of who its members' parents are, differs from the one the run builds or is missing: the transmission table reads each child against its parents. An edited sex or phenotype redoes nothing.
 - **MELT's calls** stay where they are (`mei/melt/`), untouched; the `mei` step writes under `mei/megane/`.
 

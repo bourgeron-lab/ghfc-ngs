@@ -580,7 +580,8 @@ stub_pass editpedigree
 for task in 'SAMPLEQC:SAMPLEQC_FAMILY (FAM01)' 'SAMPLEQC:SAMPLEQC_COHORT (STUB)' \
             'UPD:UPD_FAMILY (FAM01)' 'UPD:UPD_COHORT (STUB)' \
             'EXPANSIONHUNTER:EXPANSIONHUNTER_FAMILY (FAM01)' 'EXPANSIONHUNTER:EXPANSIONHUNTER_COHORT (STUB)' \
-            'ROH:ROH_CALL (FAM01)' 'ROH:ROH_COHORT_MERGE (STUB)' 'MEI:MEI_FAMILY (FAM01)'; do
+            'ROH:ROH_CALL (FAM01)' 'ROH:ROH_COHORT_MERGE (STUB)' 'MEI:MEI_FAMILY (FAM01)' \
+            'MEI:MEI_COHORT (STUB)'; do
     if ! grep -qxF -- "${task}" "${out}/editpedigree.tasks.txt"; then
         echo "  FAIL  editpedigree: ${task} was not run"; fail=1
     fi
@@ -590,8 +591,9 @@ if grep -E 'SAMPLEQC_FAMILY \(FAM0[23]\)|UPD_FAMILY \(FAM0[23]\)|SOMALIER_EXTRAC
     echo "  FAIL  editpedigree: the unedited families, the extracts or the calls were redone"; fail=1
 fi
 # roh and mei read who the parents are, the CNV coverage fit the sex: a parent edit leaves the
-# fit, the MEI calls and the MEI cohort files alone
-if grep -E 'ROH_CALL \(FAM0[23]\)|MEI_FAMILY \(FAM0[23]\)|MEI_CALL|MEI_COHORT|CNV_COVERAGE_FIT' "${out}/editpedigree.tasks.txt"; then
+# fit and the MEI calls alone (the MEI cohort files, which carry each child's transmission,
+# are rebuilt with the family)
+if grep -E 'ROH_CALL \(FAM0[23]\)|MEI_FAMILY \(FAM0[23]\)|MEI_CALL|CNV_COVERAGE_FIT' "${out}/editpedigree.tasks.txt"; then
     echo "  FAIL  editpedigree: the ROH or MEI files of an unedited family, the MEI calls or the CNV fit were redone"; fail=1
 fi
 
