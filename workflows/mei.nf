@@ -44,6 +44,7 @@ workflow MEI {
     def transmission_script = file("${projectDir}/modules/mei/scripts/mei_family_transmission", checkIfExists: true)
     def mask = file("${projectDir}/modules/mei/resources/GRCh38.mei_mask.bed", checkIfExists: true)
     def known = file("${projectDir}/modules/mei/resources/GRCh38.clinvar_pathogenic_mei.bed", checkIfExists: true)
+    def longread = file("${projectDir}/modules/mei/resources/GRCh38.longread_mei.tsv", checkIfExists: true)
 
     // A family's VCF holds every member that has, or gets in this run, a call; a member with
     // neither a call nor a CRAM is left out of it, as the plan already warned
@@ -179,7 +180,7 @@ workflow MEI {
                       tables.collect { _fid, table -> table },
                       file(params.mei_gnomad_sv),
                       file(gtf),
-                      mask, known,
+                      mask, known, longread,
                       label, cohort_score)
             }
 
