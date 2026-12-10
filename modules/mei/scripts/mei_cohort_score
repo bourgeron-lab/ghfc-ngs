@@ -46,6 +46,22 @@ LTRs) are left out, as gnomAD-SV has none of them.
     before the insertion, so the insertion lies between POS and POS+1: inside a feature
     [start, end] when start <= POS < end.
 
+    `me_strand` is the inserted element's strand on the reference: + when it reads in the
+    reference's direction, its poly-A tail at the insertion's right. MEGAnE's INFO/MEI holds,
+    for a call with both junctions, "subfamily,a/b,s/s": a and b are the element's consensus
+    positions at the left and right junctions, the strand twice; a one-sided call has the
+    element at one junction (INFO/MEI_lbp or MEI_rbp, "subfamily,position,strand") and pA or
+    pT at the other. The strand is taken from the first candidate when its junctions agree,
+    else from the element junction of a one-sided call, else from its poly-A side (pA on the
+    right is +, pT on the left is -); '.' when they disagree. On a cohort's PASS Alus the
+    poly-A side agreed with the element's strand in 99.8% of one-sided calls.
+    `orientation` is sense when that strand is the transcript's, antisense when it is not:
+    a sense insertion can bring in a polyadenylation signal, an antisense one cryptic splice
+    sites. `element_span` is the consensus positions the insertion holds, 5' to 3'
+    ("12-281"), and `element_length` their difference, for a call with both junctions: a
+    5' end near 0 is a full-length element ('.' otherwise). The subfamily is the first
+    candidate's, or a one-sided call's element junction's.
+
     `transmission` is the child's row of its family's transmission table (--transmission),
     joined on sample, chrom, pos and class: inherited_both, inherited_father,
     inherited_mother, absent_in_parents (a de novo candidate), parent_uncertain or
@@ -78,7 +94,7 @@ CLASSES = ("ALU", "LINE1", "SVA")
 SVTYPE_CLASS = {"SINE/Alu": "ALU", "LINE/L1": "LINE1", "Retroposon/SVA": "SVA"}
 WEIGHTS = {"gnomad": 2.0, "internal": 2.0, "genic": 1.0, "cn_conf": 0.5}
 COLUMNS = ["sample", "chrom", "pos", "mei_class", "subfamily", "gene", "transcript", "consequence",
-           "location", "splice_distance", "impact", "gnomad_af", "internal_af", "filter", "cn_conf",
+           "location", "splice_distance", "me_strand", "orientation", "element_span", "element_length", "impact", "gnomad_af", "internal_af", "filter", "cn_conf",
            "rescue", "gt", "transmission", "masked", "composite_score"]
 # Most severe first
 CONSEQUENCES = ("coding", "splice_region", "utr5", "utr3", "noncoding_exon", "intron", "upstream",
@@ -260,7 +276,7 @@ def consequence_in(t, pos):
 
 
 def annotate(index, chrom, pos, splice_window):
-    """(gene, transcript, consequence, location, splice_distance) of the most severe transcript."""
+    """(gene, transcript, consequence, location, splice_distance, strand) of the most severe transcript."""
     best = None
     for t in index.get(chrom, {}).get(pos // BIN, ()):
         found = consequence_in(t, pos)
@@ -271,8 +287,38 @@ def annotate(index, chrom, pos, splice_window):
             cons = "splice_region"
         key = (CONSEQUENCES.index(cons), t.rank, t.gene)
         if best is None or key < best[0]:
-            best = (key, (t.gene, t.tid, cons, location, distance))
-    return best[1] if best else (".", ".", "intergenic", ".", ".")
+            best = (key, (t.gene, t.tid, cons, location, distance, t.strand))
+    return best[1] if best else (".", ".", "intergenic", ".", ".", ".")
+
+
+def element(info):
+    """(subfamily, strand, span, length) of an insertion, from MEGAnE's INFO/MEI, MEI_lbp and MEI_rbp."""
+    def first(value):
+        return value.split("|")[0].split(",") if isinstance(value, str) and value else None
+    mei = first(info.get("MEI"))
+    if mei and len(mei) >= 3:
+        strands = mei[2].split("/")
+        strand = strands[0] if len(set(strands)) == 1 and strands[0] in ("+", "-") else "."
+        span, length = ".", "."
+        ends = mei[1].split("/")
+        if strand != "." and len(ends) == 2 and ends[0].isdigit() and ends[1].isdigit():
+            # Left and right junctions; 5' then 3' along the element
+            lo, hi = sorted((int(ends[0]), int(ends[1])))
+            span, length = "%d-%d" % (lo, hi), hi - lo
+        return mei[0], strand, span, length
+    subfamily, strands = ".", set()
+    for key in ("MEI_lbp", "MEI_rbp"):
+        side = first(info.get(key))
+        if side and len(side) >= 3:
+            subfamily = subfamily if subfamily != "." else side[0]
+            strands.add(side[2])
+    if not strands:
+        if info.get("MEI_rbp") == "pA":
+            strands.add("+")
+        if info.get("MEI_lbp") == "pT":
+            strands.add("-")
+    strand = strands.pop() if len(strands) == 1 and next(iter(strands)) in ("+", "-") else "."
+    return subfamily, strand, ".", "."
 
 
 def read_mask(path):
@@ -412,7 +458,7 @@ def main():
         ann = annotated.get((chrom, pos))
         if ann is None:
             ann = annotated[(chrom, pos)] = annotate(index, chrom, pos, a.splice_window)
-        gene, tid, cons, location, distance = ann
+        gene, tid, cons, location, distance, tx_strand = ann
         impact = IMPACT[cons]
         g_af = max_near(gnomad.get((chrom, cls)), pos, a.window)
         i_af = locus_af(internal.get((chrom, cls)), pos, a.window)
@@ -422,11 +468,15 @@ def main():
                       + WEIGHTS["internal"] * (1.0 - i_af)
                       + WEIGHTS["genic"] * {"exonic": 1.0, "genic": 0.5, "intergenic": 0.0}[impact]
                       + WEIGHTS["cn_conf"] * (1.0 if cn_conf == "H" else 0.0), 4)
-        mei = info.get("MEI")
-        subfamily = mei.split(",")[0] if isinstance(mei, str) and mei else "."
+        subfamily, me_strand, span, length = element(info)
+        if me_strand == "." or tx_strand == ".":
+            orientation = "."
+        else:
+            orientation = "sense" if me_strand == tx_strand else "antisense"
         rescue = info.get("RESCUE")
         is_masked = 1 if any(s < pos <= e for s, e in mask.get(chrom, ())) else 0
-        row = [barcode, chrom, pos, cls, subfamily, gene, tid, cons, location, distance, impact,
+        row = [barcode, chrom, pos, cls, subfamily, gene, tid, cons, location, distance,
+               me_strand, orientation, span, length, impact,
                round(g_af, 6), round(i_af, 6), flt, cn_conf,
                rescue if isinstance(rescue, str) else ".", CN_GT.get(cn, "./."),
                transmission.get((barcode, chrom, pos, cls), "."), is_masked, score]
