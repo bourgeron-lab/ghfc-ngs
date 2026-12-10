@@ -210,11 +210,19 @@ expect_refusal mei_bad_label "mei_label 'mei/stub' may only hold" "${v[0]}" 'ste
 expect_refusal melt_step "the 'melt' step was replaced by the 'mei' step" "${v[0]}" 'steps: ["melt"]'
 expect_refusal cnv_no_version "requires cnv_panel_version to be set" "${v[0]}" 'steps: ["cnv_panel"]'
 expect_refusal cnv_v_version "is written without its v" "${v[0]}" 'steps: ["cnv_panel"]' 'cnv_panel_version: "v1"'
+expect_refusal cnv_c_version "ends in c, which marks the corrected panel" "${v[0]}" 'steps: ["cnv_panel"]' \
+    'cnv_panel_version: "2c"'
+expect_refusal cnv_bad_gc_window "cnv_cov_gc_window '0' must be a whole number" "${v[0]}" 'steps: ["cnv_coverage"]' \
+    'cnv_cov_gc_window: 0'
 expect_refusal cnv_bad_panel_dir "panel.json does not exist" "${v[0]}" 'steps: ["cnv_coverage"]' \
     "cnv_panel_dir: \"${fixture}/refs\""
 mkdir -p "${fixture}/data/cohorts/STUB/cnv_panel/v9"
 echo '{}' > "${fixture}/data/cohorts/STUB/cnv_panel/v9/panel.json"
 expect_refusal cnv_partial_panel "exists but is incomplete" "${v[0]}" 'steps: ["cnv_panel"]' 'cnv_panel_version: "9"'
+mkdir -p "${fixture}/data/cohorts/STUB/cnv_panel/v8c"
+echo '{}' > "${fixture}/data/cohorts/STUB/cnv_panel/v8c/panel.json"
+expect_refusal cnv_partial_corrected_panel "cnv_panel/v8c exists but is incomplete" "${v[0]}" 'steps: ["cnv_panel"]' \
+    'cnv_panel_version: "8"'
 expect_refusal svengers_bad_label "svengers_label 'sv/stub' may only hold" "${v[0]}" 'steps: ["svengers"]' \
     'svengers_label: "sv/stub"'
 expect_refusal svengers_bin "reads the 1000 bp depth bedgraphs, and bin is '500'" "${v[0]}" 'steps: ["svengers"]' \

@@ -9,6 +9,9 @@
  * and a missing MAPQ 40 track when this run's alignment does not make it. Same MOSDEPTH process
  * as the alignment, so the MAPQ 40 track is the same file whichever step makes it.
  *
+ * Then svengers wave-qc on every new call, and on the calls on disk that have no wave QC: a row of
+ * wave scores and causes per sample, and the fitted coverage wave the corrected coverage reads.
+ *
  * Skips processing if output files already exist - only runs necessary modules
  */
 
@@ -16,6 +19,7 @@
 include { MOSDEPTH as SVENGERS_MOSDEPTH } from '../modules/alignment/mosdepth'
 include { TABIX_INDEX as SVENGERS_TABIX_INDEX } from '../modules/alignment/tabix_index'
 include { SVENGERS_CALL } from '../modules/svengers/svengers_call'
+include { SVENGERS_WAVE_QC } from '../modules/svengers/svengers_wave_qc'
 
 workflow SVENGERS {
 
@@ -28,6 +32,7 @@ workflow SVENGERS {
     need_depth            // collection: samples whose MAPQ 40 track is made here
     depth_from_alignment  // collection: samples whose MAPQ 40 track this run's alignment makes
     vaf_from_deepvariant  // collection: samples whose VAF track this run's deepvariant_sample makes
+    need_wave             // collection: samples called before whose wave QC is missing
 
     main:
 
@@ -110,6 +115,24 @@ workflow SVENGERS {
             }
     )
 
+    // =====================================================================
+    // Step 4: wave QC, of every new call and of the calls on disk without one
+    // =====================================================================
+    // The QC row, and with a wave basis in svengers_pon the fitted wave the corrected coverage
+    // of cnv_coverage divides out
+    disk_stores = channel.fromList(need_wave.collect { barcode ->
+        tuple(barcode, file(Svengers.outputs(Sharding.getSampleDir(params.data, barcode), barcode, label).store))
+    })
+    SVENGERS_WAVE_QC(
+        SVENGERS_CALL.out.calls
+            .map { barcode, _vcf, _tbi, store -> tuple(barcode, store) }
+            .mix(disk_stores)
+            .map { barcode, store ->
+                tuple(barcode, store, ref, ref_fai, config, pon, params.svengers_resources, label)
+            }
+    )
+
     emit:
     calls = SVENGERS_CALL.out.calls
+    waves = SVENGERS_WAVE_QC.out.track   // channel: [barcode, track]
 }

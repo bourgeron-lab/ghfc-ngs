@@ -2,7 +2,7 @@
 
 """Normalised coverage for CNV/SV viewing: per-sample bigWigs, a control panel, a cohort fit.
 
-Three subcommands, which share one bin grid, one notion of sex and one set of PAR coordinates.
+Four subcommands, which share one bin grid, one notion of sex and one set of PAR coordinates.
 genetics-viz reads every file they write directly, so names, keys and value definitions are a
 contract: change none of them without changing the viewer.
 
@@ -39,6 +39,33 @@ panel
 fit
     The same fit, of every sample of a cohort against a panel's autosomal median, as one row per
     (family_id, sample) of the pedigree: a sample in two families has two rows.
+
+correct
+    From a sample's bigWig, writes the corrected coverage <id>.cov_b<bin>q<mapq>c.bw and .json
+    beside it: regional GC divided out, then, given SVengers' coverage wave for the sample
+    (svengers wave-qc --tracks-dir: <id>.wave.bedgraph.gz, log2 of the factor per 100 kb bin),
+    the wave too. Its tag ends in c: genetics-viz divides it by a panel built from corrected
+    controls (panel with --tag cov_b<bin>q<mapq>c), never by a raw one, whose median carries
+    the cohort's average GC bias.
+
+    GC: each bin's GC fraction over a --gc-window bp window centred on it (about a fragment;
+    N left out); the median value of the autosomal bins with coverage and at most 10 % N, per
+    1 % GC stratum of at least 1,000 bins, interpolated between strata; every bin divided by
+    its stratum's median over the overall median; beyond the populated strata, by the nearest
+    one's. A bin with more than half N is left as it is.
+    Wave: interpolated linearly between the centres of its bins (flat beyond the first and last,
+    0 on a contig it lacks), as SVengers applies it; every bin divided by 2^wave.
+    The result is scaled so that its autosomal median over the bins with coverage is 2 again,
+    like the raw file. Zeros stay zeros; values are rounded as the raw file's were.
+
+    gc_strata           populated strata; gc_range: their GC range
+    gc_amplitude        SD of log2 of the GC factor over the autosomal bins with coverage
+    wave_source         the wave track's file name, null without one
+    wave_amplitude      SD of the wave over the autosomal bins with coverage (log2)
+    scale               the factor of the final scaling
+    noise100_raw        SD of log2(value / 2) at 100 kb over the autosomal bins (CNVs of
+    noise100_gc         |log2| > 0.3 left out): raw, after GC, after GC and wave. Without a
+    noise100_corrected  panel, so regional mappability is in all three
 
 Coverage sex: X = 2 x chrX_ratio and Y = 2 x chrY_ratio estimate the copy numbers. Each must be
 within 0.25 of a whole number, or the sex is 'ambiguous'; otherwise it is spelled out, XX, XY,
@@ -92,8 +119,8 @@ def log(message):
     print("cnv_coverage: {}".format(message), file=sys.stderr, flush=True)
 
 
-def tag_of(bin_size, mapq):
-    return "cov_b{}q{}".format(bin_size, mapq)
+def tag_of(bin_size, mapq, corrected=False):
+    return "cov_b{}q{}{}".format(bin_size, mapq, "c" if corrected else "")
 
 
 def par_block(par):
@@ -312,6 +339,189 @@ def cmd_sample(args):
         coverage_sex(summary["chrX_ratio"], summary["chrY_ratio"])))
 
 
+def read_wave(path):
+    """SVengers' wave track: {contig: (bin centres in bp, log2 factor)}, its span, its header."""
+    import gzip
+
+    starts, values, header, span = {}, {}, "", None
+    with gzip.open(path, "rt") as handle:
+        for line in handle:
+            if line.startswith("#"):
+                header = header or line[1:].strip()
+                continue
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) < 4:
+                continue
+            start, end = int(fields[1]), int(fields[2])
+            span = span or end - start
+            starts.setdefault(fields[0], []).append((start + end) / 2)
+            values.setdefault(fields[0], []).append(float(fields[3]))
+    return ({chrom: (np.asarray(starts[chrom]), np.asarray(values[chrom])) for chrom in starts},
+            span, header)
+
+
+def wave_per_bin(track, length, bin_size):
+    """The wave (log2) at the centre of every bin of a contig; 0 without a track."""
+    nb = n_bins(length, bin_size)
+    if track is None or not len(track[0]):
+        return np.zeros(nb)
+    centres = (np.arange(nb) + 0.5) * bin_size
+    return np.interp(centres, track[0], track[1])
+
+
+def noise100(values, bin_size, span=100_000):
+    """SD of log2(value / 2) of the autosomes at 100 kb (means of the bins with coverage)."""
+    per = max(1, span // bin_size)
+    out = []
+    for vals in values:
+        nb = len(vals) // per
+        block = vals[: nb * per].reshape(nb, per).astype(np.float64)
+        covered = (block > 0).sum(axis=1)
+        means = np.where(covered >= per // 2, block.sum(axis=1) / np.maximum(covered, 1), np.nan)
+        out.append(np.log2(means[np.isfinite(means) & (means > 0)] / 2))
+    x = np.concatenate(out) if out else np.zeros(0)
+    x = x[np.abs(x - np.median(x)) <= 0.3] if len(x) else x   # CNVs are not noise
+    return float(np.std(x)) if len(x) else None
+
+
+def _round(value, digits=4):
+    return None if value is None else round(value, digits)
+
+
+GC_STEP = 0.01
+GC_MIN_BINS = 1000
+GC_MAX_N = 0.1
+
+
+def gc_fraction(fasta, fai_entry, bin_size, window):
+    """(GC fraction of the ACGT bases, N fraction) over a window centred on each bin."""
+    length, offset, line_bases, line_width = fai_entry
+    n_bytes = (length // line_bases) * line_width + length % line_bases
+    with open(fasta, "rb") as handle:
+        handle.seek(offset)
+        seq = handle.read(n_bytes).translate(None, b"\r\n")
+    if len(seq) != length:
+        fail("{}: read {} bases of a {} bp contig".format(fasta, len(seq), length))
+    bases = np.frombuffer(seq.upper(), dtype=np.uint8)
+    gc_cum = np.zeros(length + 1, dtype=np.int64)
+    np.cumsum((bases == ord("G")) | (bases == ord("C")), out=gc_cum[1:])
+    acgt_cum = np.zeros(length + 1, dtype=np.int64)
+    np.cumsum((bases == ord("A")) | (bases == ord("T")) | (bases == ord("G")) | (bases == ord("C")),
+              out=acgt_cum[1:])
+    nb = n_bins(length, bin_size)
+    centre = np.minimum(np.arange(nb) * bin_size + bin_size // 2, length)
+    lo = np.clip(centre - window // 2, 0, length)
+    hi = np.clip(centre + (window - window // 2), 0, length)
+    acgt = acgt_cum[hi] - acgt_cum[lo]
+    gc = np.where(acgt > 0, (gc_cum[hi] - gc_cum[lo]) / np.maximum(acgt, 1), np.nan)
+    return gc, 1.0 - acgt / np.maximum(hi - lo, 1)
+
+
+def gc_factors(values, gcs, nfracs, autosomes, min_bins=GC_MIN_BINS):
+    """{contig: factor each bin is divided by}, and the populated strata (centres, medians)."""
+    v = np.concatenate([values[c] for c in autosomes])
+    g = np.concatenate([gcs[c] for c in autosomes])
+    n = np.concatenate([nfracs[c] for c in autosomes])
+    keep = (v > 0) & np.isfinite(g) & (n <= GC_MAX_N)
+    v, g = v[keep], g[keep]
+    if not len(v):
+        fail("no autosomal bin with coverage to fit GC on")
+    overall = float(np.median(v))
+    edges = np.arange(0.0, 1.0 + GC_STEP / 2, GC_STEP)
+    idx = np.clip(np.digitize(g, edges) - 1, 0, len(edges) - 2)
+    order = np.argsort(idx, kind="stable")
+    bounds = np.searchsorted(idx[order], np.arange(len(edges)))
+    centres, medians = [], []
+    for k in range(len(edges) - 1):
+        part = v[order[bounds[k]:bounds[k + 1]]]
+        if len(part) >= min_bins:
+            centres.append((edges[k] + edges[k + 1]) / 2)
+            medians.append(float(np.median(part)))
+    centres, medians = np.asarray(centres), np.asarray(medians)
+    if len(centres) < 2:
+        fail("fewer than two GC strata of {} bins".format(min_bins))
+    factors = {}
+    for c in values:
+        gc, nf = gcs[c], nfracs[c]
+        inside = np.isfinite(gc) & (nf <= 0.5)   # beyond the strata: the edge stratum's
+        f = np.ones(len(gc))
+        f[inside] = np.interp(gc[inside], centres, medians) / overall
+        factors[c] = np.where(f > 0, f, 1.0)
+    return factors, centres, medians
+
+
+def cmd_correct(args):
+    bw_path = Path(args.bigwig)
+    summary_in = bw_path.with_suffix(".json")
+    if not bw_path.name.endswith(".bw") or not summary_in.exists():
+        fail("{}: give a sample's .bw with its .json beside it".format(bw_path))
+    raw = json.loads(summary_in.read_text())
+    bin_size, mapq = bin_size_of(raw["tag"])
+    if raw["tag"].endswith("c"):
+        fail("{}: already corrected".format(bw_path))
+    round_to = float(raw["round"])
+    fai = read_fai(args.fai)
+    lengths = bigwig_lengths(bw_path)
+    for chrom, length in lengths.items():
+        if chrom not in fai or fai[chrom][0] != length:
+            fail("{}: {} is not {}'s".format(bw_path, chrom, args.fai))
+    track, span, header = read_wave(args.wave) if args.wave else ({}, None, "")
+    if args.wave and not track:
+        fail("{}: an empty wave track".format(args.wave))
+
+    values, gcs, nfracs = {}, {}, {}
+    for chrom, length in lengths.items():
+        values[chrom] = read_bigwig_contig(bw_path, chrom, length, bin_size).astype(np.float64)
+        gcs[chrom], nfracs[chrom] = gc_fraction(args.fasta, fai[chrom], bin_size, args.gc_window)
+    autosomes = [chrom for chrom in AUTOSOMES if chrom in lengths]
+    factors, centres, medians = gc_factors(values, gcs, nfracs, autosomes, args.gc_min_bins)
+    after_gc = {chrom: values[chrom] / factors[chrom] for chrom in lengths}
+    waves = {chrom: wave_per_bin(track.get(chrom), length, bin_size) for chrom, length in lengths.items()}
+    corrected = {chrom: after_gc[chrom] / np.exp2(waves[chrom]) for chrom in lengths}
+
+    covered = np.concatenate([corrected[chrom][values[chrom] > 0] for chrom in autosomes])
+    scale = 2.0 / float(np.median(covered))
+    stored = {chrom: (np.round(vals * scale / round_to) * round_to).astype(np.float32)
+              for chrom, vals in corrected.items()}
+    tag = tag_of(bin_size, mapq, corrected=True)
+    prefix = "{}.{}".format(raw["sample"], tag)
+    write_bigwig("{}.bw".format(prefix), lengths, stored, bin_size)
+
+    def spread(per_contig):
+        x = np.concatenate([per_contig[c][values[c] > 0] for c in autosomes])
+        return round(float(np.std(x)), 4)
+
+    noise = lambda vals: _round(noise100([vals[c] for c in autosomes], bin_size, args.noise_span))
+    summary = {
+        "sample": raw["sample"],
+        "tag": tag,
+        "raw_tag": raw["tag"],
+        "bin": bin_size,
+        "mapq": mapq,
+        "round": round_to,
+        "reference": os.path.basename(args.fasta),
+        "gc_window": args.gc_window,
+        "gc_strata": len(centres),
+        "gc_range": [round(float(centres[0]), 3), round(float(centres[-1]), 3)],
+        "gc_amplitude": spread({c: np.log2(factors[c]) for c in autosomes}),
+        "wave_source": os.path.basename(args.wave) if args.wave else None,
+        "wave_header": header or None,
+        "wave_span": span,
+        "wave_amplitude": spread(waves) if args.wave else None,
+        "scale": round(scale, 6),
+        "noise100_raw": noise(values),
+        "noise100_gc": noise({c: after_gc[c] * 2 / np.median(np.concatenate(
+            [after_gc[a][values[a] > 0] for a in autosomes])) for c in autosomes}),
+        "noise100_corrected": noise(stored),
+    }
+    with open("{}.json".format(prefix), "w") as handle:
+        json.dump(summary, handle, indent=2)
+        handle.write("\n")
+    log("{}: GC amplitude {}, wave amplitude {}, 100 kb noise {} -> {} -> {}".format(
+        summary["sample"], summary["gc_amplitude"], summary["wave_amplitude"],
+        summary["noise100_raw"], summary["noise100_gc"], summary["noise100_corrected"]))
+
+
 # ---------------------------------------------------------------------------------------------
 # Order statistics and the fit
 # ---------------------------------------------------------------------------------------------
@@ -460,9 +670,9 @@ def fmt(value, digits=4):
 
 
 def bin_size_of(tag):
-    match = re.fullmatch(r"cov_b(\d+)q(\d+)", tag)
+    match = re.fullmatch(r"cov_b(\d+)q(\d+)c?", tag)
     if not match:
-        fail("'{}' is not a cov_b<bin>q<mapq> tag".format(tag))
+        fail("'{}' is not a cov_b<bin>q<mapq>[c] tag".format(tag))
     return int(match.group(1)), int(match.group(2))
 
 
@@ -697,10 +907,19 @@ def main():
     fit.add_argument("--out", required=True)
     fit.add_argument("--threads", type=int, default=1)
 
+    correct = sub.add_parser("correct", help="a sample's coverage with GC, and SVengers' wave, divided out")
+    correct.add_argument("--bigwig", required=True, help="<id>.<tag>.bw, its JSON beside it")
+    correct.add_argument("--fasta", required=True, help="the reference, for GC")
+    correct.add_argument("--fai", required=True)
+    correct.add_argument("--wave", default="", help="svengers wave-qc track, <id>.wave.bedgraph.gz")
+    correct.add_argument("--gc-window", type=int, default=1000, help="bp of sequence a bin's GC is taken over")
+    correct.add_argument("--noise-span", type=int, default=100_000, help=argparse.SUPPRESS)  # tests
+    correct.add_argument("--gc-min-bins", type=int, default=GC_MIN_BINS, help=argparse.SUPPRESS)  # tests
+
     args = parser.parse_args()
     if getattr(args, "round", 1) <= 0:
         fail("--round must be above 0")
-    {"sample": cmd_sample, "panel": cmd_panel, "fit": cmd_fit}[args.command](args)
+    {"sample": cmd_sample, "panel": cmd_panel, "fit": cmd_fit, "correct": cmd_correct}[args.command](args)
 
 
 if __name__ == "__main__":
