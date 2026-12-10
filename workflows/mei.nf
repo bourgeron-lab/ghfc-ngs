@@ -58,6 +58,12 @@ workflow MEI {
     expected_samples.addAll(need_call)
     expected_samples.addAll(existing_calls)
 
+    // ... and the transmission table of every family that has, or gets in this run, one. Built
+    // as expected_samples is: Nextflow 24 refuses need_family in a def's initialiser further down.
+    def expected_families = [] as Set
+    existing_families.each { fid -> expected_families.add(fid.toString()) }
+    need_family.each { fid -> expected_families.add(fid.toString()) }
+
     // =====================================================================
     // Step 1: Call each sample
     // =====================================================================
@@ -143,7 +149,6 @@ workflow MEI {
         // The families' transmission tables, joined onto their children's insertions: this
         // run's, and those of the families not joint-called again. A family whose table is
         // missing blocks the cohort as a missing call does.
-        def expected_families = ((existing_families as Set) + (need_family as Set)).collect { fid -> fid.toString() } as Set
         existing_transmission = channel.fromList(
             existing_families.findAll { fid -> !(fid in need_family) }.collect { fid ->
                 tuple(fid.toString(), file(meiFamilyTransmission(fid, label)))
