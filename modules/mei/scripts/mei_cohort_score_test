@@ -28,18 +28,20 @@ mkdir vcfs
 
 L=t1
 
-# vcf <sample> then one "chrom pos filter svtype cn cn_conf rescue" per record (rescue - for none)
+# vcf <sample> then one "chrom pos filter svtype cn cn_conf rescue [element INFO]" per record (rescue -
+# for none; the element INFO is MEI=AluYa5,12/281,+/+ when left out)
 vcf() {
     local sample=$1; shift
     {
         printf '##fileformat=VCFv4.1\n##source=MEI search version "v1.1.1 2026/12/04"\n'
         printf '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t%s\n' "${sample}"
         while [ $# -gt 0 ]; do
-            read -r chrom pos filter svtype cn conf rescue <<< "$1"; shift
+            read -r chrom pos filter svtype cn conf rescue mei <<< "$1"; shift
+            [ -n "${mei}" ] || mei="MEI=AluYa5,12/281,+/+"
             local extra=""
             [ "${rescue}" = "-" ] || extra=";RESCUE=${rescue}"
-            printf '%s\t%s\t1\tA\t<INS:ME>\t.\t%s\tSVTYPE=%s;MEPRED=PASS;HOMLEN=5;MEI_rpos=%s;MEI=AluYa5,281/281,+/+;CN_conf=%s%s\tCN\t%s\n' \
-                "${chrom}" "${pos}" "${filter}" "${svtype}" "${pos}" "${conf}" "${extra}" "${cn}"
+            printf '%s\t%s\t1\tA\t<INS:ME>\t.\t%s\tSVTYPE=%s;MEPRED=PASS;HOMLEN=5;MEI_rpos=%s;%s;CN_conf=%s%s\tCN\t%s\n' \
+                "${chrom}" "${pos}" "${filter}" "${svtype}" "${pos}" "${mei}" "${conf}" "${extra}" "${cn}"
         done
     } | gzip > "vcfs/${sample}.${L}.mei.vcf.gz"
 }
@@ -48,14 +50,14 @@ vcf() {
 vcf S1 "chr1 1000    PASS   SINE/Alu         1  H    -" \
        "chr1 5000    PASS   SINE/Alu         1  L    -" \
        "chr2 300     LC     SINE/Alu         1  H    -" \
-       "chr3 70000   PASS   Retroposon/SVA   1  H    R3" \
+       "chr3 70000   PASS   Retroposon/SVA   1  H    R3  MEI=SVA_E,10/1500,-/-" \
        "chr4 100     PASS   DNA/TcMar-Tigger 1  H    -"
 vcf S2 "chr1 1030    PASS   SINE/Alu         2  H    -" \
        "chr1 1030    PASS   SINE/Alu         2  H    -" \
        "chr1 5080    PASS   SINE/Alu         1  L    -"
 vcf S3 "chr1 1081    PASS   SINE/Alu         1  L    -" \
        "chr1 1133    PASS   SINE/Alu         1  L    -" \
-       "chr2 300     PASS   SINE/Alu         1  H    -"
+       "chr2 300     PASS   SINE/Alu         1  H    -   MEI_lbp=pT;MEI_rbp=AluYg6,63,-"
 
 # A stranger in the directory, of another label, is ignored
 cp "vcfs/S1.${L}.mei.vcf.gz" vcfs/S1.other.mei.vcf.gz
@@ -134,26 +136,27 @@ check "a VCF of another label is ignored" '[ "$(wc -l < "${bed}")" -eq 6 ]'
 
 # S1 chr1:1000 ALU, coding, CN_conf H: 2*(1-0.05) + 2*(1-1) + 1 + 0.5 = 3.4
 check "every term of the score of a coding insertion, on the MANE transcript" \
-    '[ "$(row S1 1000)" = "GENEA|TA1|coding|exon 2/3|.|exonic|0.05|1.0|PASS|H|.|0/1|.|0|3.4" ]'
+    '[ "$(row S1 1000)" = "GENEA|TA1|coding|exon 2/3|.|+|sense|12-281|269|exonic|0.05|1.0|PASS|H|.|0/1|.|0|3.4" ]'
 # chr1:5000: AF 0.2 with no GRPMAX_AF; intergenic; CN_conf L: 2*0.8 + 2*(1-0.333333) = 2.933334
 check "AF stands in for a missing GRPMAX_AF; upstream of a minus-strand gene and CN_conf L score nothing" \
-    '[ "$(row S1 5000)" = "GENED|TD1|upstream|.|.|intergenic|0.2|0.333333|PASS|L|.|0/1|.|0|2.9333" ]'
-check "gnomAD sites of another class are not matched" '[ "$(row S1 1000 | cut -d"|" -f7)" = "0.05" ]'
+    '[ "$(row S1 5000)" = "GENED|TD1|upstream|.|.|+|antisense|12-281|269|intergenic|0.2|0.333333|PASS|L|.|0/1|.|0|2.9333" ]'
+check "gnomAD sites of another class are not matched" '[ "$(row S1 1000 | cut -d"|" -f11)" = "0.05" ]'
 check "an intronic insertion exactly --splice-window bp from an exon is splice_region, numbered along the minus strand, and scores 0.5" \
-    '[ "$(row S3 300)" = "GENEB|TB1|splice_region|intron 1/1|50|genic|0.0|0.333333|PASS|H|.|0/1|.|0|4.3333" ]'
+    '[ "$(row S3 300)" = "GENEB|TB1|splice_region|intron 1/1|50|-|sense|.|.|genic|0.0|0.333333|PASS|H|.|0/1|.|0|4.3333" ]'
 check "33 bp into an intron is splice_region; the transmission is joined and the mask flags it" \
-    '[ "$(row S3 1133)" = "GENEA|TA1|splice_region|intron 2/2|33|genic|0.0|0.333333|PASS|L|.|0/1|inherited_mother|1|3.8333" ]'
-check "a transmission table of another label is not read" '[ "$(row S1 1000 | cut -d"|" -f13)" = "." ]'
+    '[ "$(row S3 1133)" = "GENEA|TA1|splice_region|intron 2/2|33|+|sense|12-281|269|genic|0.0|0.333333|PASS|L|.|0/1|inherited_mother|1|3.8333" ]'
+check "a transmission table of another label is not read" '[ "$(row S1 1000 | cut -d"|" -f17)" = "." ]'
 check "deep in an intron is intron; the rescue rule and a de novo candidate's transmission are kept" \
-    '[ "$(row S1 70000)" = "GENEC|TC1|intron|intron 1/1|9900|genic|0.0|0.333333|PASS|H|R3|0/1|absent_in_parents|0|4.3333" ]'
-check "CN 2 is 1/1" '[ "$(row S2 1030 | cut -d"|" -f12)" = "1/1" ]'
-check "the subfamily is MEGAnE's first MEI name" '[ "$(awk -F"\t" "NR == 2 { print \$5 }" cand.tsv)" = "AluYa5" ]'
-check "non-PASS insertions are not candidates" '! awk -F"\t" "\$14 != \"PASS\" && NR > 1" cand.tsv | grep -q .'
+    '[ "$(row S1 70000)" = "GENEC|TC1|intron|intron 1/1|9900|-|antisense|10-1500|1490|genic|0.0|0.333333|PASS|H|R3|0/1|absent_in_parents|0|4.3333" ]'
+check "CN 2 is 1/1" '[ "$(row S2 1030 | cut -d"|" -f16)" = "1/1" ]'
+check "the subfamily is MEGAnE's first MEI name, or a one-sided call's element junction's" \
+    '[ "$(awk -F"\t" "\$1 == \"S1\" && \$3 == 1000 { print \$5 }" cand.tsv)" = "AluYa5" ] && [ "$(awk -F"\t" "\$1 == \"S3\" && \$3 == 300 { print \$5 }" cand.tsv)" = "AluYg6" ]'
+check "non-PASS insertions are not candidates" '! awk -F"\t" "\$18 != \"PASS\" && NR > 1" cand.tsv | grep -q .'
 check "every PASS insertion is a candidate, a duplicated one twice" '[ "$(($(wc -l < cand.tsv) - 1))" -eq 9 ]'
 check "candidates are ranked by score, highest first, a tie by sample" \
-    '[ "$(tail -n +2 cand.tsv | cut -f20)" = "$(tail -n +2 cand.tsv | cut -f20 | sort -gr)" ] && [ "$(sed -n 2p cand.tsv | cut -f1,3)" = "S1	70000" ] && [ "$(sed -n 3p cand.tsv | cut -f1,3)" = "S3	300" ]'
+    '[ "$(tail -n +2 cand.tsv | cut -f24)" = "$(tail -n +2 cand.tsv | cut -f24 | sort -gr)" ] && [ "$(sed -n 2p cand.tsv | cut -f1,3)" = "S1	70000" ] && [ "$(sed -n 3p cand.tsv | cut -f1,3)" = "S3	300" ]'
 check "the header" \
-    '[ "$(head -1 cand.tsv)" = "sample	chrom	pos	mei_class	subfamily	gene	transcript	consequence	location	splice_distance	impact	gnomad_af	internal_af	filter	cn_conf	rescue	gt	transmission	masked	composite_score" ]'
+    '[ "$(head -1 cand.tsv)" = "sample	chrom	pos	mei_class	subfamily	gene	transcript	consequence	location	splice_distance	me_strand	orientation	element_span	element_length	impact	gnomad_af	internal_af	filter	cn_conf	rescue	gt	transmission	masked	composite_score" ]'
 
 if command -v bedtools > /dev/null 2>&1; then
     for f in vcfs/*."${L}".mei.vcf.gz; do
@@ -195,9 +198,27 @@ cases = [
 bad = [(t.strand, p, m.consequence_in(t, p), want) for t, p, want in cases if m.consequence_in(t, p) != want]
 for b in bad:
     print("  %s strand, pos %d: got %s, want %s" % b)
+elements = [
+    ({"MEI": "AluYa5,307/0,-/-|AluYa8,306/0,-/-"}, ("AluYa5", "-", "0-307", 307)),
+    ({"MEI": "L1HS,5/6020,+/+"}, ("L1HS", "+", "5-6020", 6015)),
+    ({"MEI": "AluY,10/280,+/-"}, ("AluY", ".", ".", ".")),
+    ({"MEI": "AluY,NA/280,+/+"}, ("AluY", "+", ".", ".")),
+    ({"MEI_lbp": "pT", "MEI_rbp": "AluYg6,63,-"}, ("AluYg6", "-", ".", ".")),
+    ({"MEI_lbp": "AluSx,40,+", "MEI_rbp": "pA"}, ("AluSx", "+", ".", ".")),
+    ({"MEI_lbp": "AluSx,40,+", "MEI_rbp": "AluSx,280,-"}, ("AluSx", ".", ".", ".")),
+    ({"MEI_rbp": "pA"}, (".", "+", ".", ".")),
+    ({"MEI_lbp": "pT"}, (".", "-", ".", ".")),
+    ({"MEI_lbp": "pA", "MEI_rbp": "pA"}, (".", "+", ".", ".")),
+    ({}, (".", ".", ".", ".")),
+]
+for info, want in elements:
+    got = m.element(info)
+    if got != want:
+        print("  element %s: got %s, want %s" % (info, got, want))
+        bad.append(info)
 sys.exit(1 if bad else 0)
 EOF
-check "UTRs, exon and intron numbers, splice distances and upstream on both strands" 'python3 direct.py "${script}"'
+check "UTRs, exon and intron numbers, splice distances, upstream on both strands; the element strand and span" 'python3 direct.py "${script}"'
 
 printf '##fileformat=VCFv4.1\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS9.GRCh38\n' | gzip > "vcfs/S9.${L}.mei.vcf.gz"
 check "a VCF naming another sample is refused" '! run > bad.log 2>&1 && grep -q "names its sample" bad.log'
