@@ -26,7 +26,9 @@ include { ROH } from './workflows/roh'
 include { EXPANSIONHUNTER } from './workflows/expansionhunter'
 include { MEI } from './workflows/mei'
 include { CNV_COVERAGE } from './workflows/cnv_coverage'
+include { CNV_COVERAGE_CORRECTED } from './workflows/cnv_coverage_corrected'
 include { CNV_PANEL } from './workflows/cnv_panel'
+include { CNV_PANEL as CNV_PANEL_CORRECTED } from './workflows/cnv_panel'
 include { SVENGERS } from './workflows/svengers'
 include { FREQ } from './workflows/freq'
 include { SAMPLEQC } from './workflows/sampleqc'
@@ -640,6 +642,11 @@ def validateParams() {
         if (!(params.cnv_cov_round.toString().isBigDecimal() && params.cnv_cov_round.toString().toBigDecimal() > 0)) {
             cnv_failures << "cnv_cov_round '${params.cnv_cov_round}' must be a number above 0"
         }
+        if (!(params.cnv_cov_correct instanceof Boolean)) {
+            cnv_failures << "cnv_cov_correct '${params.cnv_cov_correct}' must be true or false"
+        } else if (params.cnv_cov_correct && !(params.cnv_cov_gc_window.toString() ==~ /[1-9][0-9]*/)) {
+            cnv_failures << "cnv_cov_gc_window '${params.cnv_cov_gc_window}' must be a whole number of bp above 0"
+        }
         if (!params.ref) {
             cnv_failures << "ref must be set"
         } else if (!new File(params.ref.toString()).exists() || !new File("${params.ref}.fai").exists()) {
@@ -653,6 +660,8 @@ def validateParams() {
                 cnv_failures << "cnv_panel_version '${params.cnv_panel_version}' may only hold letters, digits, '.', '_' and '-': it is the directory name v<version>"
             } else if (params.cnv_panel_version.toString() ==~ /[vV][0-9].*/) {
                 cnv_failures << "cnv_panel_version '${params.cnv_panel_version}' is written without its v: the directory is v<version>"
+            } else if (params.cnv_cov_correct == true && params.cnv_panel_version.toString().endsWith('c')) {
+                cnv_failures << "cnv_panel_version '${params.cnv_panel_version}' ends in c, which marks the corrected panel v<version>c that cnv_cov_correct builds beside the raw one"
             }
             if (!params.cnv_panel_max_fit_mad.toString().isBigDecimal()) {
                 cnv_failures << "cnv_panel_max_fit_mad '${params.cnv_panel_max_fit_mad}' must be a number"
@@ -665,10 +674,13 @@ def validateParams() {
         // A panel version is written once and never overwritten. A complete one is simply done; a
         // partial one - a build that died while publishing, or a hand edit - is not something to
         // finish or to rebuild over in silence.
-        if ('cnv_panel' in RunContext.steps && new File(cnvPanelVersionDir()).exists() && !cnvPanelComplete()) {
-            def absent = cnvPanelFiles().findAll { name -> new File("${cnvPanelVersionDir()}/${name}").length() == 0 }
-            recordFailedRun("CNV panel v${params.cnv_panel_version} is incomplete")
-            exit 1, "ERROR: the CNV panel directory ${cnvPanelVersionDir()} exists but is incomplete (${absent.join(', ')} missing or empty), and a panel version is never overwritten: remove it, or set another cnv_panel_version"
+        (params.cnv_cov_correct == true ? [false, true] : [false]).each { corrected ->
+            if ('cnv_panel' in RunContext.steps && new File(cnvPanelVersionDir(corrected)).exists() && !cnvPanelComplete(corrected)) {
+                def absent = cnvPanelFiles(corrected).findAll { name -> new File("${cnvPanelVersionDir(corrected)}/${name}").length() == 0 }
+                def name = "v${params.cnv_panel_version}${corrected ? 'c' : ''}"
+                recordFailedRun("CNV panel ${name} is incomplete")
+                exit 1, "ERROR: the CNV panel directory ${cnvPanelVersionDir(corrected)} exists but is incomplete (${absent.join(', ')} missing or empty), and a panel version is never overwritten: remove it, or set another cnv_panel_version"
+            }
         }
         // The panel to fit the cohort against. One of another tag is not an error, only a fit that
         // cannot be made; the plan skips it, with a warning.
@@ -1401,14 +1413,20 @@ workflow {
             cnv_new_coverage,
             pedigree_file,
             analysis_plan.cnv_coverage.needed,
-            analysis_plan.cnv_coverage.existing
+            analysis_plan.cnv_coverage.existing,
+            false
         )
     }
 
     // Run SVengers if needed and allowed. Like cnv_coverage it reads the CRAMs, existing and newly
     // aligned, and also this run's alignment depth tracks and deepvariant_sample VAF tracks.
-    if (analysis_plan.svengers.needed.size() > 0 && 'svengers' in RunContext.steps) {
+    svengers_waves = Channel.empty()
+    if ((analysis_plan.svengers.needed.size() > 0 || analysis_plan.svengers.need_wave.size() > 0) &&
+        'svengers' in RunContext.steps) {
         def svengers_tasks = ["calls for ${analysis_plan.svengers.needed.size()} individuals"]
+        if (analysis_plan.svengers.need_wave.size() > 0) {
+            svengers_tasks.add("wave QC for ${analysis_plan.svengers.need_wave.size()} called before")
+        }
         if (analysis_plan.svengers.need_allmq.size() > 0) {
             svengers_tasks.add("every-MAPQ depth tracks for ${analysis_plan.svengers.need_allmq.size()}")
         }
@@ -1425,7 +1443,36 @@ workflow {
             analysis_plan.svengers.need_allmq,
             analysis_plan.svengers.need_depth,
             analysis_plan.svengers.depth_from_alignment,
-            analysis_plan.svengers.vaf_from_deepvariant
+            analysis_plan.svengers.vaf_from_deepvariant,
+            analysis_plan.svengers.need_wave
+        )
+        svengers_waves = SVENGERS.out.waves
+    }
+
+    // The corrected coverage, after the svengers step whose wave tracks it may read, and the
+    // corrected panel from it
+    cnv_new_corrected = Channel.empty()
+    if (analysis_plan.cnv_coverage.need_correct.size() > 0 && 'cnv_coverage' in RunContext.steps) {
+        log.info "Running CNV corrected coverage for ${analysis_plan.cnv_coverage.need_correct.size()} individuals " +
+            "(${analysis_plan.cnv_coverage.wave_on_disk.size() + analysis_plan.cnv_coverage.wave_from_run.size()} with a coverage wave)..."
+        CNV_COVERAGE_CORRECTED(
+            cnv_new_coverage,
+            svengers_waves,
+            analysis_plan.cnv_coverage.need_correct,
+            analysis_plan.cnv_coverage.needed,
+            analysis_plan.cnv_coverage.wave_on_disk,
+            analysis_plan.cnv_coverage.wave_from_run
+        )
+        cnv_new_corrected = CNV_COVERAGE_CORRECTED.out.coverage
+    }
+    if (analysis_plan.cnv_panel.corrected_needed && 'cnv_panel' in RunContext.steps) {
+        log.info "Building CNV panel v${params.cnv_panel_version}c from ${analysis_plan.cnv_coverage.corrected_existing.size() + analysis_plan.cnv_coverage.need_correct.size()} corrected samples..."
+        CNV_PANEL_CORRECTED(
+            cnv_new_corrected,
+            pedigree_file,
+            analysis_plan.cnv_coverage.need_correct,
+            analysis_plan.cnv_coverage.corrected_existing,
+            true
         )
     }
 
@@ -1857,19 +1904,31 @@ def cnvTag() {
 }
 
 // The panel version directory the cnv_panel step writes, and the files that make it complete
-def cnvPanelVersionDir() {
-    return "${params.data}/cohorts/${params.cohort_name}/cnv_panel/v${params.cnv_panel_version}".toString()
+// corrected: the corrected panel, v<version>c, of the corrected coverage's tag
+def cnvPanelVersionDir(boolean corrected = false) {
+    return "${params.data}/cohorts/${params.cohort_name}/cnv_panel/v${params.cnv_panel_version}${corrected ? 'c' : ''}".toString()
 }
 
-def cnvPanelFiles() {
+def cnvPanelFiles(boolean corrected = false) {
     def bigwigs = ['autosomes', 'XX', 'XY'].collectMany { group ->
-        ['median', 'mad'].collect { stat -> "panel.${cnvTag()}.${group}.${stat}.bw".toString() }
+        ['median', 'mad'].collect { stat -> "panel.${cnvTag()}${corrected ? 'c' : ''}.${group}.${stat}.bw".toString() }
     }
     return bigwigs + ['panel.json', 'controls.tsv']
 }
 
-def cnvPanelComplete() {
-    return cnvPanelFiles().every { name -> new File("${cnvPanelVersionDir()}/${name}").length() > 0 }
+def cnvPanelComplete(boolean corrected = false) {
+    return cnvPanelFiles(corrected).every { name -> new File("${cnvPanelVersionDir(corrected)}/${name}").length() > 0 }
+}
+
+// The wave track a corrected coverage JSON was made with (its file name): null for GC alone,
+// '(unreadable)' for a JSON that cannot be read, which matches no track and is made again
+def cnvCorrectedWave(String json) {
+    try {
+        def parsed = new groovy.json.JsonSlurper().parse(new File(json), 'UTF-8')
+        return parsed instanceof Map ? parsed.wave_source : null
+    } catch (Exception ignored) {
+        return '(unreadable)'
+    }
 }
 
 // The panel cnv_panel_dir points to, as [dir, version, tag] from its panel.json, or [error] when
@@ -2097,17 +2156,24 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         // usable panel; fit_skip says why a panel was set and cannot be used. fit_snapshot: the
         // fit's inputs snapshot; fit_edited: whether the table on disk was built from another.
         cnv_coverage: [needed: planBucket(), existing: planBucket(), no_cram: planBucket(), need_fit: false, fit_path: null, fit_skip: null,
-                       fit_snapshot: null, fit_edited: false],
+                       fit_snapshot: null, fit_edited: false,
+                       // the corrected coverage (cnv_cov_correct): samples done and to do, and where
+                       // the wave of each to do comes from - wave_on_disk maps it to its track,
+                       // wave_from_run lists those whose track the svengers step makes in this run
+                       corrected_existing: planBucket(), need_correct: planBucket(), wave_on_disk: [:],
+                       wave_from_run: planBucket(), with_wave: 0],
         // One sentinel entry, 'cohort'. stale_controls: samples with coverage that a complete
         // panel was built without.
-        cnv_panel: [needed: planBucket(), existing: planBucket(), stale_controls: []],
+        cnv_panel: [needed: planBucket(), existing: planBucket(), stale_controls: [],
+                    // the corrected panel v<version>c, from the corrected coverage
+                    corrected_needed: planBucket(), corrected_existing: planBucket()],
         // needed/existing/no_cram/no_vaf are samples. The depth and VAF tracks of a sample to call
         // each come from one place: need_allmq and need_depth are made by the step itself,
         // depth_from_alignment and vaf_from_deepvariant by this run's alignment and deepvariant_sample,
         // and the rest are read from disk.
         svengers: [needed: planBucket(), existing: planBucket(), no_cram: planBucket(), no_vaf: planBucket(),
                    need_allmq: planBucket(), need_depth: planBucket(), depth_from_alignment: planBucket(),
-                   vaf_from_deepvariant: planBucket()],
+                   vaf_from_deepvariant: planBucket(), need_wave: planBucket()],
         // needed/existing/no_cram are samples, by their extract; need_family, family_existing and
         // edited families, edited being those whose tables exist and were built from another
         // snapshot. extract_members and coverage_members: family -> its members with an extract
@@ -3008,6 +3074,10 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             def smp_dir = Sharding.getSampleDir(params.data, barcode)
             if (Svengers.called(smp_dir, barcode, label)) {
                 plan.svengers.existing.add(barcode)
+                // A call made before the step ran wave-qc
+                if (new File(Svengers.outputs(smp_dir, barcode, label).wave_qc).length() == 0) {
+                    plan.svengers.need_wave.add(barcode)
+                }
                 return
             }
             // A CRAM to align only counts when this run aligns it
@@ -3035,6 +3105,46 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             // A track of a CRAM aligned again in this run is of the old CRAM
             if (realigned || !Svengers.present(tracks.q0, tracks.q0_tbi)) {
                 plan.svengers.need_allmq.add(barcode)
+            }
+        }
+    }
+
+    // The corrected coverage (cnv_cov_correct), after both: GC divided out of every sample with
+    // coverage and, when svengers_label names a call whose wave-qc fitted one, its coverage wave.
+    // A sample is corrected again when its raw coverage is, when this run's svengers step makes
+    // its wave, or when the wave its corrected JSON names is not the one there is now (a track
+    // that appeared, or a new label). The corrected panel v<version>c is built once, like the raw.
+    if (params.cnv_cov_correct && ('cnv_coverage' in RunContext.steps || 'cnv_panel' in RunContext.steps)) {
+        def ctag = "${cnvTag()}c"
+        def label = params.svengers_label ? params.svengers_label.toString() : ''
+        def making_waves = label && 'svengers' in RunContext.steps
+        (plan.cnv_coverage.existing + plan.cnv_coverage.needed).each { barcode ->
+            def smp_dir = Sharding.getSampleDir(params.data, barcode)
+            def prefix = "${smp_dir}/coverage/${barcode}.${ctag}"
+            def track = label ? Svengers.outputs(smp_dir, barcode, label).wave : null
+            def wave_now = making_waves && (barcode in plan.svengers.needed || barcode in plan.svengers.need_wave)
+            def wave_disk = track && !wave_now && new File(track).length() > 0
+            def expected = (wave_now || wave_disk) ? new File(track).name : null
+            def done = new File("${prefix}.bw").length() > 0 && new File("${prefix}.json").length() > 0
+            if (done && !wave_now && !(barcode in plan.cnv_coverage.needed) && cnvCorrectedWave("${prefix}.json") == expected) {
+                plan.cnv_coverage.corrected_existing.add(barcode)
+            } else if ('cnv_coverage' in RunContext.steps) {
+                plan.cnv_coverage.need_correct.add(barcode)
+                if (wave_now) {
+                    plan.cnv_coverage.wave_from_run.add(barcode)
+                } else if (wave_disk) {
+                    plan.cnv_coverage.wave_on_disk[barcode] = track
+                }
+            }
+            if (expected) {
+                plan.cnv_coverage.with_wave += 1
+            }
+        }
+        if ('cnv_panel' in RunContext.steps) {
+            if (cnvPanelComplete(true)) {
+                plan.cnv_panel.corrected_existing.add('cohort')
+            } else if (plan.cnv_coverage.corrected_existing || plan.cnv_coverage.need_correct) {
+                plan.cnv_panel.corrected_needed.add('cohort')
             }
         }
     }
@@ -3930,10 +4040,10 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
     == Mobile Element Insertions ==
     MEI (MEGAnE): ${'mei' in RunContext.steps ? "${analysis_plan.mei.existing.size()} individuals done and ${analysis_plan.mei.needed.size()} to do (${analysis_plan.mei.no_cram.size()} with no CRAM), ${analysis_plan.mei.need_family.size()} families to joint-call (${analysis_plan.mei.edited.size()} with changed inputs), cohort scoring: ${analysis_plan.mei.need_cohort_merge ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
     == Coverage for CNV/SV ==
-    CNV_COVERAGE: ${'cnv_coverage' in RunContext.steps ? "${analysis_plan.cnv_coverage.existing.size()} individuals done and ${analysis_plan.cnv_coverage.needed.size()} to do (${analysis_plan.cnv_coverage.no_cram.size()} with no CRAM), cohort fit: ${analysis_plan.cnv_coverage.need_fit ? (analysis_plan.cnv_coverage.fit_edited ? 'Yes (changed inputs)' : 'Yes') : (analysis_plan.cnv_coverage.fit_skip ? 'Skipped (panel of another tag)' : 'No')}" : 'Skipped (step not requested)'}
+    CNV_COVERAGE: ${'cnv_coverage' in RunContext.steps ? "${analysis_plan.cnv_coverage.existing.size()} individuals done and ${analysis_plan.cnv_coverage.needed.size()} to do (${analysis_plan.cnv_coverage.no_cram.size()} with no CRAM), cohort fit: ${analysis_plan.cnv_coverage.need_fit ? (analysis_plan.cnv_coverage.fit_edited ? 'Yes (changed inputs)' : 'Yes') : (analysis_plan.cnv_coverage.fit_skip ? 'Skipped (panel of another tag)' : 'No')}${params.cnv_cov_correct == true ? ", corrected: ${analysis_plan.cnv_coverage.corrected_existing.size()} done and ${analysis_plan.cnv_coverage.need_correct.size()} to do (${analysis_plan.cnv_coverage.with_wave} with a coverage wave)" : ''}" : 'Skipped (step not requested)'}
     == SVengers ==
-    SVENGERS: ${'svengers' in RunContext.steps ? "${analysis_plan.svengers.existing.size()} individuals called and ${analysis_plan.svengers.needed.size()} to do (${analysis_plan.svengers.no_cram.size()} with no CRAM, ${analysis_plan.svengers.no_vaf.size()} with no VAF track), depth tracks to make: ${analysis_plan.svengers.need_allmq.size()} every-MAPQ, ${analysis_plan.svengers.need_depth.size()} MAPQ 40" : 'Skipped (step not requested)'}
-    CNV_PANEL: ${'cnv_panel' in RunContext.steps ? "v${params.cnv_panel_version}: ${analysis_plan.cnv_panel.existing ? 'done' : (analysis_plan.cnv_panel.needed ? 'to build' : 'nothing to build it from')}" : 'Skipped (step not requested)'}
+    SVENGERS: ${'svengers' in RunContext.steps ? "${analysis_plan.svengers.existing.size()} individuals called and ${analysis_plan.svengers.needed.size()} to do (${analysis_plan.svengers.no_cram.size()} with no CRAM, ${analysis_plan.svengers.no_vaf.size()} with no VAF track), depth tracks to make: ${analysis_plan.svengers.need_allmq.size()} every-MAPQ, ${analysis_plan.svengers.need_depth.size()} MAPQ 40, wave QC of calls made before: ${analysis_plan.svengers.need_wave.size()}" : 'Skipped (step not requested)'}
+    CNV_PANEL: ${'cnv_panel' in RunContext.steps ? "v${params.cnv_panel_version}: ${analysis_plan.cnv_panel.existing ? 'done' : (analysis_plan.cnv_panel.needed ? 'to build' : 'nothing to build it from')}${params.cnv_cov_correct == true ? ", v${params.cnv_panel_version}c: ${analysis_plan.cnv_panel.corrected_existing ? 'done' : (analysis_plan.cnv_panel.corrected_needed ? 'to build' : 'nothing to build it from')}" : ''}" : 'Skipped (step not requested)'}
     == Sample QC ==
     SAMPLEQC: ${'sampleqc' in RunContext.steps ? "${analysis_plan.sampleqc.existing.size()} individuals extracted and ${analysis_plan.sampleqc.needed.size()} to do (${analysis_plan.sampleqc.no_cram.size()} with no CRAM), ${analysis_plan.sampleqc.need_family.size()} families to check (${analysis_plan.sampleqc.edited.size()} with changed inputs), cohort tables: ${analysis_plan.sampleqc.need_cohort ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
     GENOMEQC: ${'genomeqc' in RunContext.steps ? "${analysis_plan.genomeqc.existing.size()} individuals measured and ${analysis_plan.genomeqc.needed.size()} to do (${analysis_plan.genomeqc.no_cram.size()} with no CRAM), units of ${analysis_plan.genomeqc.units_needed.size()} to read, ${analysis_plan.genomeqc.need_family.size()} families to profile (${analysis_plan.genomeqc.edited.size()} with changed inputs), cohort tables: ${analysis_plan.genomeqc.need_cohort ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}

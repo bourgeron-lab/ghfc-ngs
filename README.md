@@ -667,6 +667,8 @@ Normalised coverage for viewing CNVs and SVs in genetics-viz, which reads these 
 1. **Sample coverage** (`cnv_coverage`) - mosdepth bins the CRAM (`-n --fast-mode --by <cnv_cov_bin> -Q <cnv_cov_mapq>`, its default flag filter). chr1-22, chrX and chrY are kept, on mosdepth's grid from 0 with the last bin of each contig truncated, and every bin is written, zeros included, so a homozygous deletion reads 0 rather than missing. Each bin holds `2 × depth / autosomal median`, the median of the chr1-22 bins with coverage, rounded to `cnv_cov_round`
 2. **Control panel** (`cnv_panel`, in the controls cohort only) - per bin, the median and the unscaled MAD of the controls' values, for `autosomes` (chr1-22, every retained control), `XX` (chrX) and `XY` (chrX and chrY). Each control is fitted against the median of the others, as the MAD of the log2 ratio over the autosomal bins where that median is at least 1; controls above `cnv_panel_max_fit_mad` are excluded and the panel computed once more. Sex comes from the pedigree, and is checked against the coverage: a control whose two disagree, or that looks aneuploid, stays out of the sex groups but in `autosomes`
 3. **Cohort fit** (`cnv_coverage` with `cnv_panel_dir`) - the same fit of every sample against the panel's autosomal median, so that genetics-viz can flag samples that match it poorly
+4. **Corrected coverage** (`cnv_coverage`, `cnv_cov_correct`, on by default) - beside each sample's raw files, `<ID>.cov_b<bin>q<mapq>c.{bw,json}`: the raw coverage with regional GC divided out (the median per 1 % GC stratum of the bins' GC over `cnv_cov_gc_window` bp) and, when `svengers_label` names a SVengers call whose `wave-qc` fitted one, its megabase-scale coverage wave too. Made after the `svengers` step, whose wave tracks it reads, and again when a sample's raw coverage or wave changes
+5. **Corrected panel** (`cnv_panel`, `cnv_cov_correct`) - `cnv_panel/v<version>c/`, the same panel from the corrected coverage, tag `cov_b<bin>q<mapq>c`. genetics-viz divides a corrected sample only by it: the raw panel's median carries the cohort's average GC bias
 
 **Sex.** `chrX_ratio` is the median normalised value over the non-PAR chrX bins with coverage, halved; `chrY_ratio` the same over the non-PAR chrY bins less than half N in the reference, so that an XX sample reads about 0 rather than the level of its mismapped reads. XX reads about 1/0, XY 0.5/0.5. Twice each ratio estimates a copy number, which must be within 0.25 of a whole number, or the sample is `ambiguous`; otherwise it is spelled out: `XX`, `XY`, `X0`, `XXY`, ... The PARs are those of GRCh38; with the no-alt analysis set the chrY PARs are N-masked, so PAR reads land on chrX.
 
@@ -682,7 +684,9 @@ The script behind all three ships with a self-contained test, which needs `pytho
 modules/cnv/scripts/cnv_coverage_test
 ```
 
-**Outputs:** Per sample: the bigWig and its JSON. Per cohort: the fit table with its inputs snapshot, and in the controls cohort the panel version directory.
+**Why corrected.** Many genomes carry coverage waves of a few hundred kb to several Mb that follow regional GC or replication timing (library preparation, proliferating cell lines); they make false CNV-like steps in the viewer. On 25 GHFC genomes, each against the median of 80 panel controls processed alike, the SD of the 100 kb log2 ratio of 20 wavy genomes fell from 0.07-0.18 (raw) to 0.025-0.05 for 17 of them (GC and wave; 0.08-0.10 for the other 3), against 0.07-0.17 with GC alone; that of 5 genomes without a wave from 0.03-0.08 to 0.022. At 1 kb the noise is lower or unchanged in 19 of the 25, and 4-9 % higher in 6 with a GC or replication-timing wave.
+
+**Outputs:** Per sample: the bigWig and its JSON, and the corrected ones. Per cohort: the fit table with its inputs snapshot, and in the controls cohort the panel version directory and its corrected twin.
 
 #### SVengers Workflow
 
@@ -693,7 +697,9 @@ Per-sample CNV/SV calling with SVengers' `call`, on its fast path (`workflows/sv
 
 **Backfill.** Nothing to migrate: `--steps svengers` on a cohort calls every sample without a complete call under the label, after making its missing depth tracks. Run it with `--dry-run` first to see the counts. A call takes 7-10 min on 8 CPUs and about 5 GB, up to ~31 GB for junction-dense genomes; by SVengers' measurements the store is roughly 0.9 GB per genome. SVengers stores from runs outside ghfc-ngs are not imported.
 
-**Outputs:** Per sample: the evidence store, the raw call VCF and the call log; beside the CRAM, the every-MAPQ depth bedgraph.
+3. **Wave QC** - `svengers wave-qc` on every new call, and on calls on disk without one: `<ID>.<label>.wave_qc.tsv`, the sample's coverage-wave scores before and after correction and their likely cause (GC, replication timing), for the sample QC metrics; and, when `svengers_pon` carries a wave basis, `<ID>.<label>.wave.bedgraph.gz`, the fitted wave the corrected coverage of `cnv_coverage` divides out
+
+**Outputs:** Per sample: the evidence store, the raw call VCF, the call log, the wave QC row and wave track; beside the CRAM, the every-MAPQ depth bedgraph.
 
 #### Sample QC Workflow
 
