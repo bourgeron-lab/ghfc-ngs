@@ -162,16 +162,14 @@ expansionhunter_reviewer: true
 # MEGAnE v1.1.1 (the fcliquet/MEGAnE fork, which calls SVAs), against ref. Each family is
 # joint-called, with a table of each child's insertions against its parents; the cohort gets
 # the frequency of every insertion locus and every PASS insertion ranked against gnomAD-SV, the
-# cohort, the genes (the gencode BEDs of annotation_annotation_path/annotation_gencode) and the
-# NDD genes.
+# cohort and the genes (the gencode BEDs of annotation_annotation_path/annotation_gencode). Gene
+# sets (NDD and others) are genetics-viz's, from GeneTrek, not the pipeline's.
 #
 # mei_kmer is ref's MEGAnE k-mer set, built once with the image's build_kmerset (its .mi
 # beside it). mei_label is part of every output file name, like expansionhunter_catalog_name.
 mei_kmer: "/pasteur/helix/projects/ghfc_wgs/references/GRCh38/megane/GRCh38.mk"
 mei_label: "megane111"
 mei_gnomad_sv: "/pasteur/helix/projects/ghfc_wgs/references/GRCh38/gnomAD/gnomad.v4.1.sv.sites.vcf.gz"
-mei_ndd_genes: "/pasteur/helix/projects/ghfc_wgs/references/genesets/NCBI_data_HomoSapiens9606_NDD_DD_gene_lists_v5_20240308.txt"
-mei_ndd_columns: "High Confidence NDD genes v3" # '|'-separated columns of mei_ndd_genes that mark a gene NDD
 
 # Structural variants and CNVs (step "svengers")
 # svengers call per sample from the CRAM's junctions, the 1 kb depth tracks and the VAF bedgraph,

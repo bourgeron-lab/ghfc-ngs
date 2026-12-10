@@ -583,9 +583,9 @@ def validateParams() {
     }
 
     // MEGAnE calls with the alignment reference and its k-mer set, and labels its calls; the
-    // cohort scoring reads gnomAD-SV, the NDD genes and the annotation's gencode gene and exon BEDs.
+    // cohort scoring reads gnomAD-SV and the annotation's gencode gene and exon BEDs.
     if ('mei' in RunContext.steps) {
-        def missing_mei_params = ['mei_kmer', 'mei_label', 'mei_gnomad_sv', 'mei_ndd_genes', 'mei_ndd_columns', 'ref']
+        def missing_mei_params = ['mei_kmer', 'mei_label', 'mei_gnomad_sv', 'ref']
             .findAll { key -> !params[key] }
         if (!rohGeneBeds()[0]) {
             missing_mei_params += ['annotation_annotation_path and annotation_gencode']
@@ -603,13 +603,8 @@ def validateParams() {
             recordFailedRun("invalid mei_kmer")
             exit 1, "ERROR: mei_kmer '${params.mei_kmer}' is not a MEGAnE k-mer set (.mk)"
         }
-        // Quoted into the scoring's command line
-        if (params.mei_ndd_columns.toString().contains("'")) {
-            recordFailedRun("invalid mei_ndd_columns")
-            exit 1, "ERROR: mei_ndd_columns may not hold a single quote"
-        }
         def mei_files = [mei_kmer: params.mei_kmer, 'mei_kmer index': Mei.kmerIndex(params.mei_kmer.toString()),
-                         mei_gnomad_sv: params.mei_gnomad_sv, mei_ndd_genes: params.mei_ndd_genes,
+                         mei_gnomad_sv: params.mei_gnomad_sv,
                          'ref index': "${params.ref}.fai", 'gencode gene BED': rohGeneBeds()[0],
                          'gencode exon BED': meiExonBed()]
         def absent = mei_files.findAll { _key, path -> !new File(path.toString()).exists() }

@@ -3,7 +3,8 @@
  * Calls mobile element insertions, and absent reference elements, in each sample's CRAM with MEGAnE
  * Joint-calls each family's members, and tabulates each child's insertions against its parents
  * Chains the cohort's Alu, L1 and SVA insertions into loci with their carrier frequency, and ranks
- * every PASS insertion against the cohort, gnomAD-SV, the genes and the NDD gene set
+ * every PASS insertion against the cohort, gnomAD-SV and the genes (what a gene is worth is
+ * left to genetics-viz)
  * Joint-calls a family again when its inputs snapshot - who its members' parents are - is not
  * the one beside its transmission table
  *
@@ -143,8 +144,6 @@ workflow MEI {
                 tuple(params.cohort_name,
                       rows.collect { _barcode, files -> files[0] },
                       file(params.mei_gnomad_sv),
-                      file(params.mei_ndd_genes),
-                      params.mei_ndd_columns,
                       file(genes_bed),
                       file(exons_bed),
                       label, cohort_score)

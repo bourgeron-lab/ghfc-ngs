@@ -24,10 +24,6 @@ process MEI_COHORT {
     Every sample's MEGAnE insertion VCF
   gnomad_sv : path
     gnomAD-SV sites VCF
-  ndd_genes : path
-    NDD gene table, with a Symbol column
-  ndd_columns : val
-    '|'-separated columns of that table which mark a gene as NDD
   genes_bed : path
     Gencode gene BED (chrom start end symbol)
   exons_bed : path
@@ -52,7 +48,7 @@ process MEI_COHORT {
 
   input:
   // In their own directory, so that a sample named after the cohort cannot collide with an output
-  tuple val(cohort_name), path(vcfs, stageAs: 'input_vcfs/*'), path(gnomad_sv), path(ndd_genes), val(ndd_columns), path(genes_bed), path(exons_bed), val(label), path(cohort_score)
+  tuple val(cohort_name), path(vcfs, stageAs: 'input_vcfs/*'), path(gnomad_sv), path(genes_bed), path(exons_bed), val(label), path(cohort_score)
 
   output:
   tuple val(cohort_name), path("${prefix}.internal_af.bed"), path("${prefix}.candidates.tsv.gz"), emit: tables
@@ -77,8 +73,6 @@ process MEI_COHORT {
       --label ${label} \\
       --genes ${genes_bed} \\
       --exons ${exons_bed} \\
-      --ndd ${ndd_genes} \\
-      --ndd-columns '${ndd_columns}' \\
       --gnomad gnomad_mei.tsv
   """
 
