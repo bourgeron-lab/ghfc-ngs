@@ -62,6 +62,17 @@ LTRs) are left out, as gnomAD-SV has none of them.
     5' end near 0 is a full-length element ('.' otherwise). The subfamily is the first
     candidate's, or a one-sided call's element junction's.
 
+    `subfamily_age` places the subfamily among the elements still active in humans, after
+    MEGAnE's fragment suffixes (_3end, _5end, _orf2, _4d...) are set aside:
+      human_specific  L1HS, AluYa5, AluYa8, AluYb8, AluYb9, SVA_E, SVA_F, SVA_F1
+      young           the other AluY subfamilies, SVA_D: older, still active
+      old             AluS, AluJ, the Alu monomers (FRAM, FLAM, FAM, BC200), L1PA2 and older
+                      L1, SVA_A to SVA_C: no longer active
+                      in humans, so a de novo candidate of one is suspect
+      .               no subfamily, or another element (LTR, ERV...)
+    Validated de novo insertions come from AluY, L1HS and SVA_D to SVA_F1 subfamilies
+    (Feusier et al. 2019, Genome Res 29:1567).
+
     `transmission` is the child's row of its family's transmission table (--transmission),
     joined on sample, chrom, pos and class: inherited_both, inherited_father,
     inherited_mother, absent_in_parents (a de novo candidate), parent_uncertain or
@@ -93,7 +104,7 @@ from pathlib import Path
 CLASSES = ("ALU", "LINE1", "SVA")
 SVTYPE_CLASS = {"SINE/Alu": "ALU", "LINE/L1": "LINE1", "Retroposon/SVA": "SVA"}
 WEIGHTS = {"gnomad": 2.0, "internal": 2.0, "genic": 1.0, "cn_conf": 0.5}
-COLUMNS = ["sample", "chrom", "pos", "mei_class", "subfamily", "gene", "transcript", "consequence",
+COLUMNS = ["sample", "chrom", "pos", "mei_class", "subfamily", "subfamily_age", "gene", "transcript", "consequence",
            "location", "splice_distance", "me_strand", "orientation", "element_span", "element_length", "impact", "gnomad_af", "internal_af", "filter", "cn_conf",
            "rescue", "gt", "transmission", "masked", "composite_score"]
 # Most severe first
@@ -321,6 +332,21 @@ def element(info):
     return subfamily, strand, ".", "."
 
 
+HUMAN_SPECIFIC = {"L1HS", "AluYa5", "AluYa8", "AluYb8", "AluYb9", "SVA_E", "SVA_F", "SVA_F1"}
+
+
+def subfamily_age(subfamily):
+    """human_specific, young, old or '.' for a subfamily name as MEGAnE writes it."""
+    name = re.sub(r"_(3end|5end|orf\d|\d+[a-z]*)$", "", subfamily)
+    if name in HUMAN_SPECIFIC or name.startswith("L1HS"):
+        return "human_specific"
+    if name.startswith("AluY") or name == "SVA_D":
+        return "young"
+    if re.match(r"(AluS|AluJ|FRAM|FLAM|FAM$|BC200|L1P|L1M|L1PREC|SVA_[ABC]$)", name):
+        return "old"
+    return "."
+
+
 def read_mask(path):
     """chrom -> [(start, end)] of a BED of a few intervals per chromosome."""
     mask = {}
@@ -475,7 +501,7 @@ def main():
             orientation = "sense" if me_strand == tx_strand else "antisense"
         rescue = info.get("RESCUE")
         is_masked = 1 if any(s < pos <= e for s, e in mask.get(chrom, ())) else 0
-        row = [barcode, chrom, pos, cls, subfamily, gene, tid, cons, location, distance,
+        row = [barcode, chrom, pos, cls, subfamily, subfamily_age(subfamily), gene, tid, cons, location, distance,
                me_strand, orientation, span, length, impact,
                round(g_af, 6), round(i_af, 6), flt, cn_conf,
                rescue if isinstance(rescue, str) else ".", CN_GT.get(cn, "./."),
