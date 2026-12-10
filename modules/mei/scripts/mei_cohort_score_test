@@ -7,8 +7,11 @@
 # chaining of sites into cohort loci at the window's edge (a gap of exactly 50 bp joins, 51
 # does not), that carriers are counted once per sample and only from PASS sites, that classes
 # other than Alu, L1 and SVA are left out, the frequency format, every term of the score on a
-# worked insertion (gnomAD GRPMAX_AF with the fallback to AF, the cohort frequency,
-# exonic/genic/intergenic, the CN confidence), the genotype from CN, the rescue rule, the
+# worked insertion (gnomAD GRPMAX_AF with the fallback to AF, the cohort frequency, the
+# impact, the CN confidence), the consequence read from a GTF (coding, splice_region at the
+# window's edge, intron, upstream on the minus strand, the MANE tie-break, exon and intron
+# numbers, UTRs on both strands, the splice distance at an exon's edge), the transmission
+# joined from the family tables, the mask, the genotype from CN, the rescue rule, the
 # ranking, that no gene-set argument is taken, and that a VCF naming another sample is refused. When bedtools is on
 # PATH, the loci are also compared with `bedtools merge -d 50`. Needs only python3.
 #
@@ -57,14 +60,54 @@ vcf S3 "chr1 1081    PASS   SINE/Alu         1  L    -" \
 # A stranger in the directory, of another label, is ignored
 cp "vcfs/S1.${L}.mei.vcf.gz" vcfs/S1.other.mei.vcf.gz
 
-printf 'chr1\t900\t2000\tGENEA\nchr2\t100\t400\tGENEB\nchr3\t60000\t80000\tGENEC\n' | gzip > genes.bed.gz
-printf 'chr1\t950\t1100\tGENEA\n' | gzip > exons.bed.gz
+# gtf <chrom> <feature> <start> <end> <strand> <transcript> <gene> [tags...]
+gtf() {
+    local attrs="gene_id \"${7}.1\"; transcript_id \"$6\"; gene_name \"$7\";"
+    local t
+    for t in "${@:8}"; do attrs="${attrs} tag \"${t}\";"; done
+    printf '%s\tHAVANA\t%s\t%s\t%s\t.\t%s\t.\t%s\n' "$1" "$2" "$3" "$4" "$5" "${attrs}"
+}
+{
+    printf '##description: stub\n'
+    # GENEA: TA1 (MANE) and TA2 both coding at 1000; 1133 is 33 bp into TA1's second intron
+    gtf chr1 gene 901 2000 + . GENEA
+    gtf chr1 transcript 901 2000 + TA1 GENEA basic MANE_Select Ensembl_canonical
+    gtf chr1 exon 901 920 + TA1 GENEA
+    gtf chr1 exon 951 1100 + TA1 GENEA
+    gtf chr1 CDS 960 1100 + TA1 GENEA
+    gtf chr1 exon 1500 2000 + TA1 GENEA
+    gtf chr1 CDS 1500 1600 + TA1 GENEA
+    gtf chr1 transcript 951 1100 + TA2 GENEA basic
+    gtf chr1 exon 951 1100 + TA2 GENEA
+    gtf chr1 CDS 951 1100 + TA2 GENEA
+    # GENED on the minus strand ends 10 bp before 5000: 5000 is upstream of it
+    gtf chr1 transcript 4001 4990 - TD1 GENED basic
+    gtf chr1 exon 4001 4990 - TD1 GENED
+    # GENEB, non-coding on the minus strand: 300 is exactly 50 bp from its second exon
+    gtf chr2 transcript 101 400 - TB1 GENEB basic
+    gtf chr2 exon 101 150 - TB1 GENEB
+    gtf chr2 exon 351 400 - TB1 GENEB
+    # GENEC: 70000 is deep in its intron
+    gtf chr3 transcript 60001 80000 + TC1 GENEC basic
+    gtf chr3 exon 60001 60100 + TC1 GENEC
+    gtf chr3 CDS 60050 60100 + TC1 GENEC
+    gtf chr3 exon 79901 80000 + TC1 GENEC
+    gtf chr3 CDS 79901 79950 + TC1 GENEC
+} | gzip > genes.gtf.gz
+printf 'chr1\t1120\t1140\n' > mask.bed
+mkdir trans
+printf 'family_id\tchild\tfather\tmother\tmei_class\tchrom\tpos\tmasked\ttransmission\n' > trans/F1.${L}.transmission.tsv
+printf 'F1\tS1\tP1\tP2\tSVA\tchr3\t70000\t0\tabsent_in_parents\n' >> trans/F1.${L}.transmission.tsv
+printf 'family_id\tchild\tfather\tmother\tmei_class\tchrom\tpos\tmasked\ttransmission\n' > trans/F2.${L}.transmission.tsv
+printf 'F2\tS3\tP3\tP4\tALU\tchr1\t1133\t1\tinherited_mother\n' >> trans/F2.${L}.transmission.tsv
+# A table of another label is not read
+printf 'family_id\tchild\tfather\tmother\tmei_class\tchrom\tpos\tmasked\ttransmission\nF1\tS1\tP1\tP2\tALU\tchr1\t1000\t0\tinherited_both\n' > trans/F1.other.transmission.tsv
 # chrom pos alt af grpmax: GRPMAX_AF where there is one, else AF; another class is not matched
 printf 'chr1\t1010\t<INS:ME:ALU>\t0.01\t0.05\nchr1\t5000\t<INS:ME:ALU>\t0.2\t.\nchr1\t1000\t<INS:ME:SVA>\t0.9\t0.9\nchr1\t1000\t<DEL>\t0.9\t0.9\n' > gnomad.tsv
 
 run() {
-    python3 "${script}" --input-dir vcfs --cohort C --label "${L}" --genes genes.bed.gz --exons exons.bed.gz \
-        --gnomad gnomad.tsv
+    python3 "${script}" --input-dir vcfs --cohort C --label "${L}" --gtf genes.gtf.gz --mask mask.bed \
+        --transmission-dir trans --gnomad gnomad.tsv
 }
 
 fail=0
@@ -75,8 +118,8 @@ check() {
 run > run.log 2>&1 || { cat run.log; exit 1; }
 bed=C.${L}.internal_af.bed
 gunzip -c "C.${L}.candidates.tsv.gz" > cand.tsv
-# row <sample> <pos>: the candidate's columns from gene on
-row() { awk -F'\t' -v s="$1" -v p="$2" '$1 == s && $3 == p { print $6, $7, $8, $9, $10, $11, $12, $13, $14; exit }' cand.tsv; }
+# row <sample> <pos>: the candidate's columns from gene on, joined by |
+row() { awk -F'\t' -v OFS='|' -v s="$1" -v p="$2" '$1 == s && $3 == p { $1 = $2 = $3 = $4 = $5 = ""; sub(/^\|+/, ""); print; exit }' cand.tsv; }
 
 check "sites 29 and exactly 50 bp apart chain into one locus, counted once per sample" \
     'grep -q "^chr1	999	1081	ALU	1	3	3$" "${bed}"'
@@ -89,25 +132,28 @@ check "a class with no PASS site has no locus, and n_total counts every sample" 
 check "a DNA transposon is neither a locus nor a candidate" '! grep -q "chr4" "${bed}" && ! grep -q "	chr4	" cand.tsv'
 check "a VCF of another label is ignored" '[ "$(wc -l < "${bed}")" -eq 6 ]'
 
-# S1 chr1:1000 ALU, exonic, CN_conf H: 2*(1-0.05) + 2*(1-1) + 1 + 0.5 = 3.4
-check "every term of the score of an exonic insertion" \
-    '[ "$(row S1 1000)" = "GENEA exonic 0.05 1.0 PASS H . 0/1 3.4" ]'
+# S1 chr1:1000 ALU, coding, CN_conf H: 2*(1-0.05) + 2*(1-1) + 1 + 0.5 = 3.4
+check "every term of the score of a coding insertion, on the MANE transcript" \
+    '[ "$(row S1 1000)" = "GENEA|TA1|coding|exon 2/3|.|exonic|0.05|1.0|PASS|H|.|0/1|.|0|3.4" ]'
 # chr1:5000: AF 0.2 with no GRPMAX_AF; intergenic; CN_conf L: 2*0.8 + 2*(1-0.333333) = 2.933334
-check "AF stands in for a missing GRPMAX_AF; intergenic and CN_conf L score nothing" \
-    '[ "$(row S1 5000)" = ". intergenic 0.2 0.333333 PASS L . 0/1 2.9333" ]'
-check "gnomAD sites of another class are not matched" '[ "$(row S1 1000 | cut -d" " -f3)" = "0.05" ]'
-check "a genic insertion outside an exon scores 0.5" \
-    '[ "$(row S3 300)" = "GENEB genic 0.0 0.333333 PASS H . 0/1 4.3333" ]'
-check "the rescue rule is kept" \
-    '[ "$(row S1 70000)" = "GENEC genic 0.0 0.333333 PASS H R3 0/1 4.3333" ]'
-check "CN 2 is 1/1" '[ "$(row S2 1030 | cut -d" " -f8)" = "1/1" ]'
+check "AF stands in for a missing GRPMAX_AF; upstream of a minus-strand gene and CN_conf L score nothing" \
+    '[ "$(row S1 5000)" = "GENED|TD1|upstream|.|.|intergenic|0.2|0.333333|PASS|L|.|0/1|.|0|2.9333" ]'
+check "gnomAD sites of another class are not matched" '[ "$(row S1 1000 | cut -d"|" -f7)" = "0.05" ]'
+check "an intronic insertion exactly --splice-window bp from an exon is splice_region, numbered along the minus strand, and scores 0.5" \
+    '[ "$(row S3 300)" = "GENEB|TB1|splice_region|intron 1/1|50|genic|0.0|0.333333|PASS|H|.|0/1|.|0|4.3333" ]'
+check "33 bp into an intron is splice_region; the transmission is joined and the mask flags it" \
+    '[ "$(row S3 1133)" = "GENEA|TA1|splice_region|intron 2/2|33|genic|0.0|0.333333|PASS|L|.|0/1|inherited_mother|1|3.8333" ]'
+check "a transmission table of another label is not read" '[ "$(row S1 1000 | cut -d"|" -f13)" = "." ]'
+check "deep in an intron is intron; the rescue rule and a de novo candidate's transmission are kept" \
+    '[ "$(row S1 70000)" = "GENEC|TC1|intron|intron 1/1|9900|genic|0.0|0.333333|PASS|H|R3|0/1|absent_in_parents|0|4.3333" ]'
+check "CN 2 is 1/1" '[ "$(row S2 1030 | cut -d"|" -f12)" = "1/1" ]'
 check "the subfamily is MEGAnE's first MEI name" '[ "$(awk -F"\t" "NR == 2 { print \$5 }" cand.tsv)" = "AluYa5" ]'
-check "non-PASS insertions are not candidates" '! awk -F"\t" "\$10 != \"PASS\" && NR > 1" cand.tsv | grep -q .'
+check "non-PASS insertions are not candidates" '! awk -F"\t" "\$14 != \"PASS\" && NR > 1" cand.tsv | grep -q .'
 check "every PASS insertion is a candidate, a duplicated one twice" '[ "$(($(wc -l < cand.tsv) - 1))" -eq 9 ]'
 check "candidates are ranked by score, highest first, a tie by sample" \
-    '[ "$(tail -n +2 cand.tsv | cut -f14)" = "$(tail -n +2 cand.tsv | cut -f14 | sort -gr)" ] && [ "$(sed -n 2p cand.tsv | cut -f1,3)" = "S1	70000" ] && [ "$(sed -n 3p cand.tsv | cut -f1,3)" = "S3	300" ]'
+    '[ "$(tail -n +2 cand.tsv | cut -f20)" = "$(tail -n +2 cand.tsv | cut -f20 | sort -gr)" ] && [ "$(sed -n 2p cand.tsv | cut -f1,3)" = "S1	70000" ] && [ "$(sed -n 3p cand.tsv | cut -f1,3)" = "S3	300" ]'
 check "the header" \
-    '[ "$(head -1 cand.tsv)" = "sample	chrom	pos	mei_class	subfamily	gene	impact	gnomad_af	internal_af	filter	cn_conf	rescue	gt	composite_score" ]'
+    '[ "$(head -1 cand.tsv)" = "sample	chrom	pos	mei_class	subfamily	gene	transcript	consequence	location	splice_distance	impact	gnomad_af	internal_af	filter	cn_conf	rescue	gt	transmission	masked	composite_score" ]'
 
 if command -v bedtools > /dev/null 2>&1; then
     for f in vcfs/*."${L}".mei.vcf.gz; do
@@ -122,6 +168,36 @@ fi
 
 check "the gene-set arguments are gone" \
     '! python3 "${script}" --help | grep -q -- "--ndd"'
+
+# The consequence logic on its own, on transcripts the cohort run does not exercise
+cat > direct.py <<'EOF'
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("mcs", sys.argv[1])
+spec = importlib.util.spec_from_loader("mcs", loader)
+m = importlib.util.module_from_spec(spec)
+loader.exec_module(m)
+def tx(strand, exons, cds):
+    t = m.Transcript("T", "G", "c", strand, exons[0][0], exons[-1][1], set())
+    t.exons, t.cds = exons, cds
+    return t
+exons = [(100, 200), (300, 400), (500, 600)]
+plus, minus = tx("+", exons, [(350, 400), (500, 550)]), tx("-", exons, [(350, 400), (500, 550)])
+cases = [
+    (plus, 120, ("utr5", "exon 1/3", ".")), (plus, 580, ("utr3", "exon 3/3", ".")),
+    (minus, 120, ("utr3", "exon 3/3", ".")), (minus, 580, ("utr5", "exon 1/3", ".")),
+    (plus, 360, ("coding", "exon 2/3", ".")), (minus, 360, ("coding", "exon 2/3", ".")),
+    (plus, 200, ("intron", "intron 1/2", 0)), (plus, 299, ("intron", "intron 1/2", 0)),
+    (minus, 450, ("intron", "intron 1/2", 49)), (minus, 250, ("intron", "intron 2/2", 49)),
+    (plus, 99, ("upstream", ".", ".")), (plus, 600, None), (plus, 600 + 5000, None),
+    (minus, 600, ("upstream", ".", ".")), (minus, 1599, ("upstream", ".", ".")), (minus, 1600, None),
+    (plus, 100 - 1000, ("upstream", ".", ".")), (plus, 100 - 1001, None),
+]
+bad = [(t.strand, p, m.consequence_in(t, p), want) for t, p, want in cases if m.consequence_in(t, p) != want]
+for b in bad:
+    print("  %s strand, pos %d: got %s, want %s" % b)
+sys.exit(1 if bad else 0)
+EOF
+check "UTRs, exon and intron numbers, splice distances and upstream on both strands" 'python3 direct.py "${script}"'
 
 printf '##fileformat=VCFv4.1\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS9.GRCh38\n' | gzip > "vcfs/S9.${L}.mei.vcf.gz"
 check "a VCF naming another sample is refused" '! run > bad.log 2>&1 && grep -q "names its sample" bad.log'

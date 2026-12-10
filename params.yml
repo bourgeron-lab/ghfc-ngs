@@ -162,7 +162,8 @@ expansionhunter_reviewer: true
 # MEGAnE v1.1.1 (the fcliquet/MEGAnE fork, which calls SVAs), against ref. Each family is
 # joint-called, with a table of each child's insertions against its parents; the cohort gets
 # the frequency of every insertion locus and every PASS insertion ranked against gnomAD-SV, the
-# cohort and the genes (the gencode BEDs of annotation_annotation_path/annotation_gencode). Gene
+# cohort and the gencode transcripts (the GTF of annotation_annotation_path/annotation_gencode), with
+# each child's transmission. Gene
 # sets (NDD and others) are genetics-viz's, from GeneTrek, not the pipeline's.
 #
 # mei_kmer is ref's MEGAnE k-mer set, built once with the image's build_kmerset (its .mi

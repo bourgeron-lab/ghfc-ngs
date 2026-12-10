@@ -12,9 +12,11 @@ process MEI_COHORT {
   Score every sample's PASS insertions against the cohort and gnomAD-SV
 
   The gnomAD-SV mobile element sites are read with bcftools, then mei_cohort_score
-  chains every sample's PASS sites into cohort loci with their carrier frequency, and
-  ranks every PASS insertion by its composite score; see the script's docstring. Both
-  depend on the whole cohort, so the table is rebuilt whenever a sample is (re)called.
+  chains every sample's PASS sites into cohort loci with their carrier frequency, gives
+  every PASS insertion its consequence on the gencode transcripts and its child's
+  transmission, and ranks them by its composite score; see the script's docstring. Both
+  depend on the whole cohort, so the table is rebuilt whenever a sample is (re)called, and
+  when a family is joint-called again, which can change its transmission.
 
   Parameters
   ----------
@@ -24,10 +26,12 @@ process MEI_COHORT {
     Every sample's MEGAnE insertion VCF
   gnomad_sv : path
     gnomAD-SV sites VCF
-  genes_bed : path
-    Gencode gene BED (chrom start end symbol)
-  exons_bed : path
-    Gencode exon BED (chrom start end symbol)
+  transmissions : path
+    The families' transmission tables, none in a cohort without families
+  gtf : path
+    The gencode GTF
+  mask : path
+    BED of the regions where calls are unreliable
   label : val
     mei_label, identifying the calls in input and output file names
   cohort_score : path
@@ -48,7 +52,7 @@ process MEI_COHORT {
 
   input:
   // In their own directory, so that a sample named after the cohort cannot collide with an output
-  tuple val(cohort_name), path(vcfs, stageAs: 'input_vcfs/*'), path(gnomad_sv), path(genes_bed), path(exons_bed), val(label), path(cohort_score)
+  tuple val(cohort_name), path(vcfs, stageAs: 'input_vcfs/*'), path(transmissions, stageAs: 'transmission/*'), path(gnomad_sv), path(gtf), path(mask), val(label), path(cohort_score)
 
   output:
   tuple val(cohort_name), path("${prefix}.internal_af.bed"), path("${prefix}.candidates.tsv.gz"), emit: tables
@@ -67,12 +71,14 @@ process MEI_COHORT {
     exit 1
   fi
 
+  mkdir -p transmission
   python3 ${cohort_score} \\
       --input-dir input_vcfs \\
       --cohort ${cohort_name} \\
       --label ${label} \\
-      --genes ${genes_bed} \\
-      --exons ${exons_bed} \\
+      --gtf ${gtf} \\
+      --mask ${mask} \\
+      --transmission-dir transmission \\
       --gnomad gnomad_mei.tsv
   """
 

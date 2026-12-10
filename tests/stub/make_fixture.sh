@@ -46,7 +46,7 @@ touch "${data}/old_cram_37/BC004.cram" "${data}/old_cram_37/BC004.cram.crai"
 for f in ref.fa ref.fa.fai old37.fa old38.fa vep.ini gnomad.vcf.gz gnomad.vcf.gz.tbi \
          wisecondorx.100000.npz eh_thresholds.tsv \
          ancestry_catalog.tsv bundle/roh/sites.tsv.gz extract_me.tsv hg19ToHg38.over.chain.gz \
-         annotation/gencode/gencode.stub.symbol.genes.bed.gz annotation/gencode/gencode.stub.symbol.exons.bed.gz \
+         annotation/gencode/gencode.stub.symbol.genes.bed.gz annotation/gencode/gencode.stub.symbol.exons.bed.gz annotation/gencode/gencode.stub.annotation.gtf.gz \
          gnomad_sv.vcf.gz megane/ref.mk megane/ref.mi somalier_sites.vcf.gz; do
     touch "${refs}/${f}"
 done

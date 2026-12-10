@@ -583,7 +583,7 @@ def validateParams() {
     }
 
     // MEGAnE calls with the alignment reference and its k-mer set, and labels its calls; the
-    // cohort scoring reads gnomAD-SV and the annotation's gencode gene and exon BEDs.
+    // cohort scoring reads gnomAD-SV and the annotation's gencode GTF.
     if ('mei' in RunContext.steps) {
         def missing_mei_params = ['mei_kmer', 'mei_label', 'mei_gnomad_sv', 'ref']
             .findAll { key -> !params[key] }
@@ -605,8 +605,7 @@ def validateParams() {
         }
         def mei_files = [mei_kmer: params.mei_kmer, 'mei_kmer index': Mei.kmerIndex(params.mei_kmer.toString()),
                          mei_gnomad_sv: params.mei_gnomad_sv,
-                         'ref index': "${params.ref}.fai", 'gencode gene BED': rohGeneBeds()[0],
-                         'gencode exon BED': meiExonBed()]
+                         'ref index': "${params.ref}.fai", 'gencode GTF': meiGtf()]
         def absent = mei_files.findAll { _key, path -> !new File(path.toString()).exists() }
         if (absent) {
             recordFailedRun("mei inputs not found: ${absent.keySet().join(', ')}")
@@ -1393,10 +1392,10 @@ workflow {
             analysis_plan.mei.needed,
             analysis_plan.mei.existing,
             analysis_plan.mei.need_family,
+            analysis_plan.mei.family_existing,
             analysis_plan.mei.snapshots,
             analysis_plan.mei.need_cohort_merge,
-            rohGeneBeds()[0],
-            meiExonBed()
+            meiGtf()
         )
     }
 
@@ -1886,11 +1885,11 @@ def rohGeneBeds() {
             "${path}/gencode/${gencode}.ensg.genes.bed.gz".toString()]
 }
 
-// The gencode exon BED (chrom start end symbol) beside the gene BEDs, which the mei step's cohort
-// scoring reads; empty when gencode is not configured
-def meiExonBed() {
+// The gencode GTF beside the gene BEDs, which the mei step's cohort scoring reads its
+// transcripts from; empty when gencode is not configured
+def meiGtf() {
     def genes = rohGeneBeds()[0]
-    return genes ? genes.replaceAll(/\.genes\.bed\.gz$/, '.exons.bed.gz') : ''
+    return genes ? genes.replaceAll(/\.symbol\.genes\.bed\.gz$/, '.annotation.gtf.gz') : ''
 }
 
 // The tag of every CNV coverage file, which genetics-viz matches a sample to a panel by
@@ -2820,14 +2819,15 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             }
         }
 
-        // The cohort files are built from every sample's calls, not from the family files: a
-        // new call anywhere changes every insertion's cohort frequency, and so its score
+        // The cohort files are built from every sample's calls: a new call anywhere changes
+        // every insertion's cohort frequency, and so its score. They also carry each child's
+        // transmission, so a family joint-called again rebuilds them too.
         def cohort_prefix = "${params.data}/cohorts/${params.cohort_name}/mei/megane/${params.cohort_name}.${label}"
         def cohort_exist = ['internal_af.bed', 'candidates.tsv.gz'].every { ext ->
             new File("${cohort_prefix}.${ext}").exists()
         }
         def any_call = plan.mei.existing || plan.mei.needed
-        plan.mei.need_cohort_merge = any_call && (!cohort_exist || plan.mei.needed.size() > 0)
+        plan.mei.need_cohort_merge = any_call && (!cohort_exist || plan.mei.needed.size() > 0 || plan.mei.need_family.size() > 0)
     }
 
     // Check existing CNV coverage, when either step is requested: the panel is built from it. The

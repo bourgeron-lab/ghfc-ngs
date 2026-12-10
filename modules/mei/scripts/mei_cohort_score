@@ -23,13 +23,40 @@ LTRs) are left out, as gnomAD-SV has none of them.
       + 1   * impact                1 exonic, 0.5 genic, 0 intergenic
       + 0.5 * high-confidence CN    1 when MEGAnE's CN_conf is H
 
-    The gene is the gene of --genes overlapping the insertion with the greatest start; the
-    insertion is exonic when it lies in an exon of --exons.
+    The gene, transcript and consequence are read from the gencode GTF (--gtf): of every
+    transcript the insertion falls in, or within 1 kb upstream of, the one with the most
+    severe consequence, ties going to the MANE Select transcript, then the Ensembl canonical
+    one, then the transcript ID. From most to least severe:
+
+      coding          in a CDS
+      splice_region   in an intron, at most --splice-window bp (50) from an exon: the donor,
+                      the acceptor, the polypyrimidine tract and most branch points, which a
+                      few hundred inserted bases disrupt
+      utr5, utr3      in an exon of a coding transcript, outside its CDS
+      noncoding_exon  in an exon of a non-coding transcript
+      intron          further into an intron
+      upstream        within 1 kb upstream of the transcript's start
+      intergenic      none of these ('.' for gene and transcript)
+
+    `impact`, the score's term, is exonic for the four exon consequences, genic for
+    splice_region and intron, intergenic for the others. `location` is the exon or intron
+    and how many the transcript has ("exon 3/12", "intron 2/11"), counted along the
+    transcript; `splice_distance` the bases between an intronic insertion and the nearer
+    exon, 0 when it is right against it ('.' outside introns). MEGAnE's POS is the base
+    before the insertion, so the insertion lies between POS and POS+1: inside a feature
+    [start, end] when start <= POS < end.
+
+    `transmission` is the child's row of its family's transmission table (--transmission),
+    joined on sample, chrom, pos and class: inherited_both, inherited_father,
+    inherited_mother, absent_in_parents (a de novo candidate), parent_uncertain or
+    parent_ungenotyped; '.' for a sample that is no child with a genotyped parent. `masked`
+    is 1 in a region of --mask (centromeres, the acrocentric short arms), where calls are
+    unreliable, for every sample.
 
 The windows, weights and columns are those of the MELT scoring this replaces, the cohort's
 first MEI analysis, except for two terms MEGAnE has no equivalent of: MELT's breakpoint
 evidence (ASSESS) became the confidence of MEGAnE's copy number, and its gene annotation
-(INTERNAL) became the gencode exons. Its NDD gene term is gone: what a gene is worth is a
+(INTERNAL) became the gencode transcripts. Its NDD gene term is gone: what a gene is worth is a
 question of the study, not of the call, and genetics-viz answers it from each user's GeneTrek
 gene sets, which change without the calls changing.
 
@@ -50,8 +77,17 @@ from pathlib import Path
 CLASSES = ("ALU", "LINE1", "SVA")
 SVTYPE_CLASS = {"SINE/Alu": "ALU", "LINE/L1": "LINE1", "Retroposon/SVA": "SVA"}
 WEIGHTS = {"gnomad": 2.0, "internal": 2.0, "genic": 1.0, "cn_conf": 0.5}
-COLUMNS = ["sample", "chrom", "pos", "mei_class", "subfamily", "gene", "impact",
-           "gnomad_af", "internal_af", "filter", "cn_conf", "rescue", "gt", "composite_score"]
+COLUMNS = ["sample", "chrom", "pos", "mei_class", "subfamily", "gene", "transcript", "consequence",
+           "location", "splice_distance", "impact", "gnomad_af", "internal_af", "filter", "cn_conf",
+           "rescue", "gt", "transmission", "masked", "composite_score"]
+# Most severe first
+CONSEQUENCES = ("coding", "splice_region", "utr5", "utr3", "noncoding_exon", "intron", "upstream",
+                "intergenic")
+IMPACT = {"coding": "exonic", "splice_region": "genic", "utr5": "exonic", "utr3": "exonic",
+          "noncoding_exon": "exonic", "intron": "genic", "upstream": "intergenic",
+          "intergenic": "intergenic"}
+UPSTREAM = 1000
+BIN = 100000
 CN_GT = {"0": "0/0", "1": "0/1", "2": "1/1"}
 
 
@@ -129,37 +165,144 @@ def internal_loci(sites, window):
     return [(chrom, start, end, len(carriers)) for chrom, start, end, carriers in loci]
 
 
-def read_intervals(path):
-    """chrom -> (starts, ends, names) sorted by start, and chrom -> longest interval."""
-    rows = {}
+def gtf_attributes(text):
+    """The attributes of a GTF line; tag, which repeats, as a set."""
+    attrs, tags = {}, set()
+    for part in text.strip().rstrip(";").split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        key, _, value = part.partition(" ")
+        value = value.strip().strip('"')
+        if key == "tag":
+            tags.add(value)
+        else:
+            attrs[key] = value
+    attrs["tags"] = tags
+    return attrs
+
+
+class Transcript(object):
+    __slots__ = ("tid", "gene", "chrom", "strand", "start", "end", "exons", "cds", "rank")
+
+    def __init__(self, tid, gene, chrom, strand, start, end, tags):
+        self.tid, self.gene, self.chrom, self.strand = tid, gene, chrom, strand
+        self.start, self.end = start, end
+        self.exons, self.cds = [], []
+        # The tie-break between transcripts of one consequence: MANE, canonical, then ID
+        self.rank = (0 if "MANE_Select" in tags else 1, 0 if "Ensembl_canonical" in tags else 1, tid)
+
+
+def read_gtf(path):
+    """chrom -> {bin: [Transcript]}, a transcript in every BIN-bp bin its span plus 1 kb upstream touches."""
+    txs = {}
+    with opener(path) as fh:
+        for line in fh:
+            if line.startswith("#"):
+                continue
+            f = line.rstrip("\n").split("\t")
+            if len(f) < 9 or f[2] not in ("transcript", "exon", "CDS"):
+                continue
+            a = gtf_attributes(f[8])
+            tid = a.get("transcript_id")
+            if not tid:
+                continue
+            start, end = int(f[3]), int(f[4])
+            if f[2] == "transcript":
+                txs[tid] = Transcript(tid, a.get("gene_name") or a.get("gene_id", "."), f[0], f[6],
+                                      start, end, a["tags"])
+            else:
+                t = txs.get(tid)
+                if t is None:
+                    die("%s: %s line of %s before its transcript line" % (path, f[2], tid))
+                (t.exons if f[2] == "exon" else t.cds).append((start, end))
+    if not txs:
+        die("%s has no transcript" % path)
+    index = {}
+    for t in txs.values():
+        t.exons.sort()
+        t.cds.sort()
+        lo = t.start - UPSTREAM if t.strand == "+" else t.start
+        hi = t.end + UPSTREAM if t.strand == "-" else t.end
+        bins = index.setdefault(t.chrom, {})
+        for b in range(max(lo, 0) // BIN, hi // BIN + 1):
+            bins.setdefault(b, []).append(t)
+    return index
+
+
+def consequence_in(t, pos):
+    """(consequence, location, splice_distance) of an insertion after 1-based pos in transcript t, or None."""
+    n = len(t.exons)
+    if t.start <= pos < t.end:
+        for i, (s, e) in enumerate(t.exons):
+            if s <= pos < e:
+                number = i + 1 if t.strand == "+" else n - i
+                if not t.cds:
+                    cons = "noncoding_exon"
+                elif any(cs <= pos < ce for cs, ce in t.cds):
+                    cons = "coding"
+                else:
+                    # Upstream of the CDS along the transcript is the 5' UTR
+                    before = pos < t.cds[0][0]
+                    cons = "utr5" if before == (t.strand == "+") else "utr3"
+                return cons, "exon %d/%d" % (number, n), "."
+        for i in range(n - 1):
+            left_end, right_start = t.exons[i][1], t.exons[i + 1][0]
+            if left_end <= pos < right_start:
+                number = i + 1 if t.strand == "+" else n - 1 - i
+                distance = min(pos - left_end, right_start - pos - 1)
+                return "intron", "intron %d/%d" % (number, n - 1), distance
+        return None
+    if (t.strand == "+" and t.start - UPSTREAM <= pos < t.start) or \
+       (t.strand == "-" and t.end <= pos < t.end + UPSTREAM):
+        return "upstream", ".", "."
+    return None
+
+
+def annotate(index, chrom, pos, splice_window):
+    """(gene, transcript, consequence, location, splice_distance) of the most severe transcript."""
+    best = None
+    for t in index.get(chrom, {}).get(pos // BIN, ()):
+        found = consequence_in(t, pos)
+        if found is None:
+            continue
+        cons, location, distance = found
+        if cons == "intron" and distance <= splice_window:
+            cons = "splice_region"
+        key = (CONSEQUENCES.index(cons), t.rank, t.gene)
+        if best is None or key < best[0]:
+            best = (key, (t.gene, t.tid, cons, location, distance))
+    return best[1] if best else (".", ".", "intergenic", ".", ".")
+
+
+def read_mask(path):
+    """chrom -> [(start, end)] of a BED of a few intervals per chromosome."""
+    mask = {}
     with opener(path) as fh:
         for line in fh:
             if not line.strip() or line.startswith("#"):
                 continue
             f = line.rstrip("\n").split("\t")
-            rows.setdefault(f[0], []).append((int(f[1]), int(f[2]), f[3] if len(f) > 3 else "."))
-    ivs, longest = {}, {}
-    for c, rs in rows.items():
-        rs.sort()
-        ivs[c] = ([r[0] for r in rs], [r[1] for r in rs], [r[2] for r in rs])
-        longest[c] = max(e - s for s, e, _ in rs)
-    return ivs, longest
+            mask.setdefault(f[0], []).append((int(f[1]), int(f[2])))
+    return mask
 
 
-def interval_at(ivs, longest, chrom, pos):
-    """Name of the interval overlapping 1-based pos with the greatest start, or None."""
-    g = ivs.get(chrom)
-    if not g:
-        return None
-    starts, ends, names = g
-    p0 = pos - 1
-    j = bisect.bisect_right(starts, p0) - 1
-    lo = p0 - longest.get(chrom, 0)
-    while j >= 0 and starts[j] >= lo:
-        if starts[j] <= p0 < ends[j]:
-            return names[j]
-        j -= 1
-    return None
+def read_transmission(paths):
+    """(child, chrom, pos, class) -> transmission, from the families' transmission tables."""
+    out = {}
+    for path in paths:
+        with open(str(path)) as fh:
+            header = fh.readline().rstrip("\n").split("\t")
+            try:
+                ix = [header.index(c) for c in ("child", "chrom", "pos", "mei_class", "transmission")]
+            except ValueError:
+                die("%s is not a transmission table: no child, chrom, pos, mei_class or transmission column" % path)
+            for line in fh:
+                f = line.rstrip("\n").split("\t")
+                if len(f) < len(header):
+                    continue
+                out[(f[ix[0]], f[ix[1]], int(f[ix[2]]), f[ix[3]])] = f[ix[4]]
+    return out
 
 
 def read_gnomad(path):
@@ -215,8 +358,12 @@ def main():
     ap.add_argument("--input-dir", required=True, help="the per-sample MEGAnE insertion VCFs")
     ap.add_argument("--cohort", required=True)
     ap.add_argument("--label", required=True, help="mei_label, in the input and output names")
-    ap.add_argument("--genes", required=True, help="gene BED (chrom start end symbol), may be gzipped")
-    ap.add_argument("--exons", required=True, help="exon BED (chrom start end symbol), may be gzipped")
+    ap.add_argument("--gtf", required=True, help="gencode GTF, may be gzipped")
+    ap.add_argument("--mask", required=True, help="BED of the regions where calls are unreliable")
+    ap.add_argument("--transmission-dir",
+                    help="the families' transmission tables, <FID>.<label>.transmission.tsv; none when unset")
+    ap.add_argument("--splice-window", type=int, default=50,
+                    help="intronic bases from an exon that are splice_region")
     ap.add_argument("--gnomad", required=True, help="gnomAD-SV sites as bcftools query writes them")
     ap.add_argument("--window", type=int, default=50)
     a = ap.parse_args()
@@ -251,16 +398,22 @@ def main():
         for row in bed_rows:
             out.write("\t".join(str(x) for x in row) + "\n")
 
-    genes, g_longest = read_intervals(a.genes)
-    exons, e_longest = read_intervals(a.exons)
+    index = read_gtf(a.gtf)
+    mask = read_mask(a.mask)
+    tables = sorted(Path(a.transmission_dir).glob("*.%s.transmission.tsv" % a.label)) if a.transmission_dir else []
+    transmission = read_transmission(tables)
+    annotated = {}
     gnomad = read_gnomad(a.gnomad)
 
     # Kept as (score, line) rather than as rows of fields: a 4,000-sample cohort has ~6M
     candidates = []
     for barcode, cls, chrom, pos, flt, info, cn in calls:
-        gene = interval_at(genes, g_longest, chrom, pos)
-        exonic = interval_at(exons, e_longest, chrom, pos) is not None
-        impact = "exonic" if exonic else ("genic" if gene else "intergenic")
+        # Many samples share a site: annotate each once
+        ann = annotated.get((chrom, pos))
+        if ann is None:
+            ann = annotated[(chrom, pos)] = annotate(index, chrom, pos, a.splice_window)
+        gene, tid, cons, location, distance = ann
+        impact = IMPACT[cons]
         g_af = max_near(gnomad.get((chrom, cls)), pos, a.window)
         i_af = locus_af(internal.get((chrom, cls)), pos, a.window)
         cn_conf = info.get("CN_conf", ".")
@@ -272,9 +425,11 @@ def main():
         mei = info.get("MEI")
         subfamily = mei.split(",")[0] if isinstance(mei, str) and mei else "."
         rescue = info.get("RESCUE")
-        row = [barcode, chrom, pos, cls, subfamily, gene or ".", impact,
+        is_masked = 1 if any(s < pos <= e for s, e in mask.get(chrom, ())) else 0
+        row = [barcode, chrom, pos, cls, subfamily, gene, tid, cons, location, distance, impact,
                round(g_af, 6), round(i_af, 6), flt, cn_conf,
-               rescue if isinstance(rescue, str) else ".", CN_GT.get(cn, "./."), score]
+               rescue if isinstance(rescue, str) else ".", CN_GT.get(cn, "./."),
+               transmission.get((barcode, chrom, pos, cls), "."), is_masked, score]
         candidates.append((-score, barcode, chrom, pos, "\t".join(str(x) for x in row)))
     candidates.sort()
     with gzip.open(prefix + ".candidates.tsv.gz", "wt") as out:
@@ -282,9 +437,9 @@ def main():
         for c in candidates:
             out.write(c[-1] + "\n")
 
-    print("%s: %d samples, %d cohort loci, %d PASS candidates; %d gnomAD-SV MEI sites"
-          % (a.cohort, n_total, len(bed_rows), len(candidates),
-             sum(len(v[0]) for v in gnomad.values())))
+    print("%s: %d samples, %d cohort loci, %d PASS candidates; %d gnomAD-SV MEI sites; %d rows of %d transmission tables"
+          % (a.cohort, n_total, len(bed_rows), len(candidates), sum(len(v[0]) for v in gnomad.values()),
+             len(transmission), len(tables)))
 
 
 if __name__ == "__main__":
