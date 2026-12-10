@@ -10,7 +10,7 @@ nextflow.enable.dsl=2
 
 process MEI_CALL {
   /*
-  Call one sample's mobile element insertions with MEGAnE (fcliquet/MEGAnE, v1.1.1)
+  Call one sample's mobile element insertions with MEGAnE (fcliquet/MEGAnE, v1.1.2)
 
   MEGAnE's call_genotype_38 calls and genotypes the insertions of Alu, L1, SVA and the
   other mobile elements of Dfam, and the reference elements the sample lacks (absent MEs).
