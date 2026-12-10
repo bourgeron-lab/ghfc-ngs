@@ -41,9 +41,11 @@ class ResourceOverrides {
                 }
             }
         }
+        // An alias of a workflow (CNV_PANEL as CNV_PANEL_CORRECTED) runs no task of its own name
+        aliases = aliases.findAll { _alias, process -> process in declared }
         def names = [:]
         declared.each { names[it] = it }
-        aliases.each { alias, process -> if (process in declared) names[alias] = process }
+        aliases.each { alias, process -> names[alias] = process }
         return [names: names, aliases: aliases]
     }
 

@@ -101,7 +101,7 @@ The example files are full of `""`, and it means three different things:
 
 ## Every key, A to Z
 
-107 keys are read by the code; 20 more are in circulation and do nothing. Everything either
+109 keys are read by the code; 20 more are in circulation and do nothing. Everything either
 program can see is in this table. A key that is not here is not read by anything.
 
 **Scope** says whose decision a key is. The cohorts of a data directory share one `samples/` and
@@ -140,6 +140,8 @@ The run warns when it finds otherwise ([Parameters two cohorts disagree on](#par
 | `clean_ploidy_stale_families` | optional — a repair flag, not a run setting | [DeepVariant and GLnexus](#deepvariant-and-glnexus) | run |
 | `clean_stale_families` | optional — a repair flag, not a run setting | [Core paths and identity](#core-paths-and-identity) | run |
 | `cnv_cov_bin` 📄 | `cnv_coverage`, `cnv_panel`; `sampleqc`, `upd`, to find the coverage JSONs | [CNV coverage and control panel](#cnv-coverage-and-control-panel) | project |
+| `cnv_cov_correct` | `cnv_coverage`, `cnv_panel` | [CNV coverage and control panel](#cnv-coverage-and-control-panel) | project |
+| `cnv_cov_gc_window` | `cnv_coverage` | [CNV coverage and control panel](#cnv-coverage-and-control-panel) | project |
 | `cnv_cov_mapq` 📄 | `cnv_coverage`, `cnv_panel`; `sampleqc`, `upd`, to find the coverage JSONs | [CNV coverage and control panel](#cnv-coverage-and-control-panel) | project |
 | `cnv_cov_round` | `cnv_coverage`, `cnv_panel` | [CNV coverage and control panel](#cnv-coverage-and-control-panel) | project |
 | `cnv_panel_dir` | `cnv_coverage` | [CNV coverage and control panel](#cnv-coverage-and-control-panel) | project |
@@ -228,7 +230,7 @@ The run warns when it finds otherwise ([Parameters two cohorts disagree on](#par
 | `somalier_sites` | `sampleqc` — **required** | [Sample QC](#sample-qc) | project |
 | `steps` | always — **required** | [`steps`](#steps-the-key-that-decides-everything-else) | cohort |
 | `svengers_config` | `svengers` — **required** | [SVengers](#svengers) | project |
-| `svengers_label` 📄 | `svengers` — **required** | [SVengers](#svengers) | project |
+| `svengers_label` 📄 | `svengers` — **required**; `cnv_coverage`, to find the coverage waves | [SVengers](#svengers) | project |
 | `svengers_pon` | `svengers` — **required** | [SVengers](#svengers) | project |
 | `svengers_resources` | `svengers` — **required** | [SVengers](#svengers) | project |
 | `upd_af_field` | `upd` | [UPD](#upd) | project |
@@ -1049,6 +1051,8 @@ The `mei` step calls mobile element insertions with [MEGAnE](https://github.com/
 | `cnv_cov_bin` 📄 | integer | `250` | Bin size in bp. Part of the tag `cov_b<bin>q<mapq>` in every file name. |
 | `cnv_cov_mapq` 📄 | integer | `1` | Minimum mapping quality of the reads counted (mosdepth `-Q`). Part of the tag. |
 | `cnv_cov_round` | number | `0.01` | Precision the normalised values are stored at. Coarser makes smaller bigWigs. Not in the tag. |
+| `cnv_cov_correct` | boolean | `true` | Also write each sample's corrected coverage, tag `cov_b<bin>q<mapq>c`: GC and, when `svengers_label` names a call with a coverage wave, that wave divided out. With `cnv_panel`, also build the corrected panel `v<version>c/` from it. |
+| `cnv_cov_gc_window` | integer | `1000` | bp of sequence, centred on a bin, its GC fraction is taken over for the corrected coverage. 1,000 left less 100 kb noise than 500 in GHFC genomes with a GC wave. |
 | `cnv_panel_dir` | directory | `""` | A panel version directory, `.../cnv_panel/v<version>`, to fit the cohort against. Empty: no fit. |
 | `cnv_panel_version` 📄 | string | `""` | The version `cnv_panel` builds, as `cohorts/<cohort_name>/cnv_panel/v<version>/`. **Required** by `cnv_panel`. Letters, digits, `.`, `_` and `-`, without a leading `v`. |
 | `cnv_panel_max_fit_mad` | number | `0.3` | Controls whose fit MAD is above this are left out of the panel, which is then computed again. |
@@ -1059,6 +1063,8 @@ genetics-viz reads these files directly, so their names, keys and values are a c
 - **The panel** (`cnv_panel`, only in the controls cohort's file): `cohorts/<cohort_name>/cnv_panel/v<version>/` holds `panel.cov_b<bin>q<mapq>.<group>.<stat>.bw` for the groups `autosomes`, `XX` and `XY` and the stats `median` and `mad` (unscaled), with `panel.json` and `controls.tsv`. Each control is fitted against the median of the others (the MAD of the log2 ratio over the autosomes). Controls above `cnv_panel_max_fit_mad` are excluded, and the panel is computed once more without them. A control enters `XX` or `XY` only when its pedigree sex and its coverage sex agree; a mismatch, an aneuploidy or an unknown sex keeps it in `autosomes` only. `controls.tsv` says what happened to each one, and why.
 - **A panel version is built once.** A complete `v<version>/` counts as done and is never rebuilt or overwritten, even if the cohort has gained samples since (the run warns about them): set a new `cnv_panel_version` for that. A partial one stops the run. The directory is self-contained, to be referenced as it is by other cohorts and genetics-viz.
 - **The fit** (`cnv_coverage` with `cnv_panel_dir`): `cohorts/<cohort_name>/coverage/<cohort_name>.cov_b<bin>q<mapq>.panel_v<version>.fit.tsv`, one row per family and sample, with its fit MAD against the panel, sex and ratios. It is rebuilt whenever a sample's coverage is, and when its `fit.inputs.tsv`, the snapshot of the family and pedigree sex of every sample with coverage, differs from the one the run builds or is missing. A panel of another tag is skipped, with a warning.
+- **Corrected coverage** (`cnv_cov_correct`, `cnv_coverage`): `<ID>.cov_b<bin>q<mapq>c.bw` and `.json` beside the raw files, made from them (`cnv_coverage correct`). Regional GC is divided out: each bin's GC fraction over `cnv_cov_gc_window` bp, the median value per 1 % GC stratum of the autosomal bins with coverage, interpolated, over the overall median. Then, when `svengers_label` names a call whose `svengers wave-qc` fitted a coverage wave (`svs/svengers/<ID>.<label>.wave.bedgraph.gz`, made by the `svengers` step when `svengers_pon` carries a wave basis), that wave is divided out too, interpolated between its 100 kb bins as SVengers applies it. The result is scaled back to an autosomal median of 2. The JSON says which wave was used (`wave_source`, null for GC alone) and gives the GC and wave amplitudes and the 100 kb noise raw, after GC and after both. A sample is corrected again when its raw coverage is, when the `svengers` step makes its wave in the same run, and when the wave its JSON names is not the one there is now; one waiting for a wave the run then does not make is left for the next run. The tag ends in `c` so that genetics-viz divides it only by the corrected panel: the raw panel's median carries the cohort's average GC bias.
+- **Corrected panel** (`cnv_cov_correct`, `cnv_panel`): `cohorts/<cohort_name>/cnv_panel/v<version>c/`, the same panel built from the corrected coverage, with the tag `cov_b<bin>q<mapq>c`. Built once, like the raw one, and independently of it: a complete raw `v<version>/` does not stop the corrected one from being built. With `cnv_cov_correct`, `cnv_panel_version` may not end in `c`.
 - **The tag is the cache.** Changing `cnv_cov_bin` or `cnv_cov_mapq` makes new files beside the old ones. `cnv_cov_round` is not in the tag, so changing it leaves the existing samples as they are: delete their `coverage/` files to have them written again.
 - **Reference.** The coverage is measured against `ref`, which must be the reference the CRAMs were aligned to and have a `.fai`. The PAR coordinates are those of GRCh38.
 
@@ -1077,6 +1083,7 @@ What runs, for each sample with a CRAM and no complete call under the label (`wo
 - **B-allele fraction** from `sequences/<ID>.vaf.bedgraph.gz`, the VAF bedgraph `deepvariant_sample` writes from the DeepVariant VCF with vcf2bedgraph: PASS sites with QUAL ≥ 30 and DP ≥ 10, SNVs, indels and multiallelic sites alike. A sample without one, and none made in this run, is not called (a warning lists them): without BAF the store would have to be redone.
 - **`svengers call`** on SVengers' fast path: the CRAM is scanned for junction evidence only, depth comes from the tracks, the panel normalises it. Outputs in `samples/{S1}/{S2}/<ID>/svs/svengers/`: `<ID>.<svengers_label>.evidence.zarr/` (the evidence store), `<ID>.<svengers_label>.svengers.vcf.gz` and `.tbi` (the raw calls), `<ID>.<svengers_label>.call.log`.
 - **Done** means the VCF and its index are non-empty and the store's root attribute `complete` is true, which SVengers sets only once `call` has finished.
+- **Wave QC** (`svengers wave-qc`, SVengers 3.0.0.dev2 on), on every new call and on every call on disk without one: `<ID>.<svengers_label>.wave_qc.tsv`, one row of coverage-wave scores before and after the wave correction, 100 kb noise before and after, the wave's amplitude, its fit on regional GC and replication timing (the config's `reference.replication_timing`) and a `cause` (`none`, `gc`, `replication_timing`, `replication_timing_reversed`, `unexplained`), for genetics-viz's sample QC. When `svengers_pon` carries a wave basis (`svengers pon wave`), also `<ID>.<svengers_label>.wave.bedgraph.gz`, the fitted wave per 100 kb (log2 of the factor), which the corrected coverage of `cnv_coverage` divides out. A store called with that basis keeps the coefficients its call fitted; any other is fitted on `svengers_pon`'s basis.
 - **Samples without a CRAM** are left out, with a warning, as for `mei`. Whole-genome cohorts only: `bin` other than `1000`, `vaf_bedgraph: false` or `glnexus_bed` set stop the run.
 - **Failures.** A task killed for memory or time is retried with 24 GB more (12, 36, 60 GB); any other failure is left as it is, so one genome does not stop a backfill, and the next run plans the sample again.
 

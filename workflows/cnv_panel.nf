@@ -16,10 +16,15 @@ workflow CNV_PANEL {
     pedigree_file     // string: path to the cohort pedigree
     need_sample       // collection: samples whose coverage this run computes
     existing_samples  // collection: samples whose coverage is already on disk
+    corrected         // boolean: the corrected panel, v<version>c, from the corrected coverage
 
     main:
 
-    def tag = "cov_b${params.cnv_cov_bin}q${params.cnv_cov_mapq}"
+    // The corrected coverage's tag and panel version end in c: its own directory beside the raw
+    // panel's, built once like it
+    def suffix = corrected ? 'c' : ''
+    def tag = "cov_b${params.cnv_cov_bin}q${params.cnv_cov_mapq}${suffix}"
+    def version = "${params.cnv_panel_version}${suffix}"
     def script = file("${projectDir}/modules/cnv/scripts/cnv_coverage", checkIfExists: true)
 
     def expected_samples = [] as Set
@@ -41,7 +46,7 @@ workflow CNV_PANEL {
         .filter { rows ->
             def missing = expected_samples - (rows.collect { barcode, _bw, _json -> barcode } as Set)
             if (missing) {
-                log.warn "Skipping the CNV panel build: no coverage for ${missing.sort().take(20).join(', ')}${missing.size() > 20 ? ' and others' : ''}"
+                log.warn "Skipping the CNV panel v${version} build: no coverage for ${missing.sort().take(20).join(', ')}${missing.size() > 20 ? ' and others' : ''}"
                 return false
             }
             return !rows.isEmpty()
@@ -50,7 +55,7 @@ workflow CNV_PANEL {
             tuple(params.cohort_name,
                   rows.collectMany { _barcode, bw, json -> [bw, json] },
                   file(pedigree_file),
-                  tag, params.cnv_panel_version.toString(), params.cnv_panel_max_fit_mad, script)
+                  tag, version.toString(), params.cnv_panel_max_fit_mad, script)
         }
 
     CNV_PANEL_BUILD(panel_input)

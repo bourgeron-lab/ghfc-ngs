@@ -8,6 +8,8 @@ import groovy.json.JsonSlurper
  *   <ID>.<label>.evidence.zarr/         the evidence store (a zarr 3 directory)
  *   <ID>.<label>.svengers.vcf.gz(.tbi)  the raw calls
  *   <ID>.<label>.call.log               what svengers call wrote
+ *   <ID>.<label>.wave_qc.tsv            svengers wave-qc: wave scores before and after, causes
+ *   <ID>.<label>.wave.bedgraph.gz       the fitted 100 kb coverage wave (a panel with a wave basis)
  * and, beside its CRAM, the every-MAPQ depth track <ID>.by1000.q0.bedgraph.gz(.tbi).
  *
  * The plan is in documentation/svengers_step_plan.md.
@@ -28,6 +30,9 @@ class Svengers {
             tbi  : "${prefix}.svengers.vcf.gz.tbi".toString(),
             store: "${prefix}.evidence.zarr".toString(),
             log  : "${prefix}.call.log".toString(),
+            // svengers wave-qc: the QC row, and the fitted wave when svengers_pon has a basis
+            wave_qc: "${prefix}.wave_qc.tsv".toString(),
+            wave   : "${prefix}.wave.bedgraph.gz".toString(),
         ]
     }
 

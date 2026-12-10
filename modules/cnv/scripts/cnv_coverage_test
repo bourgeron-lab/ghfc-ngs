@@ -14,6 +14,10 @@
 #   from them, controls.tsv, panel.json, and the refusals: an existing version directory, mixed
 #   references.
 # fit: a row per (family_id, sample), its columns, fit_mad against brute force, a tag refusal.
+# correct: a sample with a known GC bias and a known wave multiplied in comes back as it was;
+#   the wave interpolated between bin centres, a contig the track lacks corrected for GC only,
+#   zeros kept, the autosomal median 2, the rounding, the c tag and the JSON keys; GC only
+#   without a track; a corrected file refused as input.
 #
 # Needs python3 with numpy, pandas and pyBigWig (PYTHON to use another interpreter).
 #
@@ -379,6 +383,114 @@ if "${python}" "${script}" fit --pedigree ped.tsv --input-dir inputs --tag cov_b
 fi
 grep -q "the panel is cov_b100q1, the cohort cov_b250q1" tag.log || { echo "  FAIL  fit: tag message"; cat tag.log; exit 1; }
 echo "  ok    fit refusal"
+
+# --- correct -----------------------------------------------------------------------------------
+"${python}" - <<'PY'
+import gzip
+import json
+import numpy as np
+import pyBigWig
+
+BIN, SPAN, WINDOW = 100, 1000, 500
+seqs, fai = {}, {}
+for line in open("ref.fa.fai"):
+    name, length, offset, lb, lw = line.split()[:5]
+    fai[name] = (int(length), int(offset), int(lb), int(lw))
+raw_fa = open("ref.fa", "rb").read()
+def seq_of(c):
+    length, offset, lb, lw = fai[c]
+    n = (length // lb) * lw + length % lb
+    return raw_fa[offset:offset + n].replace(b"\n", b"").upper()
+bw = pyBigWig.open("inputs/F1.cov_b100q1.bw")
+chroms = dict(bw.chroms())
+raw = {c: np.array([iv[2] for iv in bw.intervals(c)]) for c in chroms}
+bw.close()
+rng = np.random.default_rng(5)
+track, biased = {}, {}
+for c, length in chroms.items():
+    b = np.frombuffer(seq_of(c), dtype=np.uint8)
+    nb = -(-length // BIN)
+    centre = np.minimum(np.arange(nb) * BIN + BIN // 2, length)
+    gc = np.array([np.isin(b[max(0, m - WINDOW // 2):m + WINDOW - WINDOW // 2], [67, 71]).sum()
+                   / max(1, np.isin(b[max(0, m - WINDOW // 2):m + WINDOW - WINDOW // 2], [65, 67, 71, 84]).sum())
+                   for m in centre])
+    bias = 1 + 6 * (np.nan_to_num(gc, nan=0.5) - 0.5)      # 30 % per 5 % GC
+    centres = (np.arange(nb) + 0.5) * BIN
+    w = np.zeros(nb)
+    if c != "chrY":
+        starts = np.arange(0, length, SPAN)
+        tw = 0.25 * np.sin(starts / 2500.0 + rng.uniform(0, 6)) + 0.1
+        track[c] = (starts, tw)
+        w = np.interp(centres, starts + SPAN / 2, tw)
+    biased[c] = raw[c] * bias * np.exp2(w)
+with gzip.open("F1.wave.bedgraph.gz", "wt") as out:
+    out.write("# sample=F1 wave basis k=10: log2 of the factor\n")
+    for c, (starts, tw) in track.items():
+        for s, v in zip(starts, tw):
+            out.write("{}\t{}\t{}\t{:.5f}\n".format(c, s, s + SPAN, v))
+out = pyBigWig.open("B.cov_b100q1.bw", "w")
+out.addHeader(list(chroms.items()))
+for c, v in biased.items():
+    out.addEntries([c] * len(v), [i * BIN for i in range(len(v))],
+                   ends=[min((i + 1) * BIN, chroms[c]) for i in range(len(v))], values=[float(x) for x in v])
+out.close()
+summary = json.load(open("inputs/F1.cov_b100q1.json"))
+json.dump(dict(summary, sample="B"), open("B.cov_b100q1.json", "w"))
+PY
+mkdir corrected gconly
+( cd corrected && "${python}" "${script}" correct --bigwig ../B.cov_b100q1.bw --fasta ../ref.fa --fai ../ref.fa.fai \
+    --wave ../F1.wave.bedgraph.gz --gc-window 500 --noise-span 1000 --gc-min-bins 30 2> ../correct.log ) || { cat correct.log; exit 1; }
+( cd gconly && "${python}" "${script}" correct --bigwig ../B.cov_b100q1.bw --fasta ../ref.fa --fai ../ref.fa.fai \
+    --gc-window 500 --noise-span 1000 --gc-min-bins 30 2> ../gconly.log ) || { cat gconly.log; exit 1; }
+if ( cd corrected && "${python}" "${script}" correct --bigwig B.cov_b100q1c.bw --fasta ../ref.fa --fai ../ref.fa.fai \
+    2> ../again.log ); then
+    echo "  FAIL  correct: a corrected file was corrected again"; exit 1
+fi
+
+"${python}" - <<'PY'
+import json
+import numpy as np
+import pyBigWig
+
+AUTOSOMES = ["chr{}".format(i) for i in range(1, 23)]
+fail = []
+def check(cond, what):
+    if not cond:
+        fail.append(what)
+def values(path, chrom):
+    bw = pyBigWig.open(path)
+    v = np.array([iv[2] for iv in bw.intervals(chrom)], dtype=np.float64)
+    bw.close()
+    return v
+
+s = json.load(open("corrected/B.cov_b100q1c.json"))
+check(list(s) == ["sample", "tag", "raw_tag", "bin", "mapq", "round", "reference", "gc_window", "gc_strata",
+                  "gc_range", "gc_amplitude", "wave_source", "wave_header", "wave_span", "wave_amplitude", "scale",
+                  "noise100_raw", "noise100_gc", "noise100_corrected"], "keys {}".format(list(s)))
+check(s["sample"] == "B" and s["tag"] == "cov_b100q1c" and s["raw_tag"] == "cov_b100q1" and s["wave_span"] == 1000,
+      "sample, tags, span")
+check(s["wave_source"] == "F1.wave.bedgraph.gz" and s["gc_window"] == 500 and s["gc_strata"] >= 3, "wave source, GC")
+check(s["noise100_corrected"] < 0.5 * s["noise100_raw"], "noise {} -> {}".format(s["noise100_raw"], s["noise100_corrected"]))
+g = json.load(open("gconly/B.cov_b100q1c.json"))
+check(g["wave_source"] is None and g["wave_amplitude"] is None and g["noise100_corrected"] > s["noise100_corrected"],
+      "GC only: {}".format(g))
+auto = np.concatenate([values("corrected/B.cov_b100q1c.bw", c) for c in AUTOSOMES])
+check(abs(np.median(auto[auto > 0]) - 2) < 0.011, "autosomal median {}".format(np.median(auto[auto > 0])))
+errors = []
+for c in AUTOSOMES + ["chrX", "chrY"]:
+    got, raw = values("corrected/B.cov_b100q1c.bw", c), values("inputs/F1.cov_b100q1.bw", c)
+    check(np.array_equal(got == 0, raw == 0), "{}: zeros moved".format(c))
+    check(np.allclose(got * 100, np.round(got * 100), atol=1e-3), "{}: not rounded to 0.01".format(c))
+    ok = raw > 0.5
+    errors.append(np.log2(got[ok] / raw[ok]))
+e = np.concatenate(errors)
+# the sample as it was, up to one scale: what is left is the GC model's stratum error
+check(np.std(e) < 0.05, "not the sample without its GC bias and wave: SD of log2 error {:.3f}".format(np.std(e)))
+if fail:
+    print("\n".join("  FAIL  correct: " + f for f in fail))
+    raise SystemExit(1)
+print("  ok    correct")
+PY
 
 # --- coverage_sex against the cases lib/Karyotype.groovy is held to ----------------------------
 # The planner reads the same ratios to choose the contigs DeepVariant calls haploid

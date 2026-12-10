@@ -16,6 +16,8 @@ Check.that('output and track paths follow the sample directory, the label and th
     assert out.vcf == '/d/samples/1/0/S01/svs/svengers/S01.lab.svengers.vcf.gz'
     assert out.tbi == '/d/samples/1/0/S01/svs/svengers/S01.lab.svengers.vcf.gz.tbi'
     assert out.store == '/d/samples/1/0/S01/svs/svengers/S01.lab.evidence.zarr'
+    assert out.wave_qc == '/d/samples/1/0/S01/svs/svengers/S01.lab.wave_qc.tsv'
+    assert out.wave == '/d/samples/1/0/S01/svs/svengers/S01.lab.wave.bedgraph.gz'
     def tracks = Svengers.depthTracks('/d/samples/1/0/S01', 'S01', 1000)
     assert tracks.q40 == '/d/samples/1/0/S01/sequences/S01.by1000.bedgraph.gz'
     assert tracks.q0 == '/d/samples/1/0/S01/sequences/S01.by1000.q0.bedgraph.gz'
