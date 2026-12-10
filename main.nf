@@ -3137,7 +3137,7 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
                 }
             }
             if (expected) {
-                plan.cnv_coverage.with_wave++
+                plan.cnv_coverage.with_wave += 1
             }
         }
         if ('cnv_panel' in RunContext.steps) {
