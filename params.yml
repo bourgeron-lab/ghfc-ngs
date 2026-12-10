@@ -14,6 +14,7 @@ steps: [
     # "ancestry",
     # "expansionhunter",
     # "mei",
+    # "svengers",
     # "cnv_coverage",
     # "cnv_panel", # only in the controls cohort's file
     # "sampleqc",
@@ -21,7 +22,7 @@ steps: [
     # "mito",
     # "upd",
     # "denovo",
-  ] # Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, mei, cnv_coverage, cnv_panel, sampleqc, genomeqc, mito, upd, denovo
+  ] # Available steps: alignment, deepvariant_sample, deepvariant_family, annotation, wombat, wombat_cohort, snvs_cohort, wisecondorx, extractor, ancestry, roh, expansionhunter, mei, svengers, cnv_coverage, cnv_panel, sampleqc, genomeqc, mito, upd, denovo
 
 # Input/Output paths
 data: "/pasteur/helix/projects/ghfc_wgs/WGS/test-GRCh38/"
@@ -172,6 +173,16 @@ mei_gnomad_sv: "/pasteur/helix/projects/ghfc_wgs/references/GRCh38/gnomAD/gnomad
 mei_ndd_genes: "/pasteur/helix/projects/ghfc_wgs/references/genesets/NCBI_data_HomoSapiens9606_NDD_DD_gene_lists_v5_20240308.txt"
 mei_ndd_columns: "High Confidence NDD genes v3" # '|'-separated columns of mei_ndd_genes that mark a gene NDD
 
+# Structural variants and CNVs (step "svengers")
+# svengers call per sample from the CRAM's junctions, the 1 kb depth tracks and the VAF bedgraph,
+# normalised by the panel of normals; then svengers wave-qc, the sample's coverage-wave QC row and,
+# with a wave basis in the panel, the fitted wave the corrected coverage divides out.
+# svengers_label is part of every output file name: a new label calls every sample again.
+svengers_label: "sv3dev2_s08p03w" # SVengers 3.0.0.dev2, store schema 0.8, PoN 0.3 with a wave basis
+svengers_config: "/pasteur/helix/projects/ghfc_wgs/references/GRCh38/svengers/config/ghfc.3.0.0.dev2.toml" # site TOML (SVengers configs/ghfc.toml)
+svengers_pon: "/pasteur/helix/projects/ghfc_wgs/references/GRCh38/svengers/pon/dp_founders299.wave371.pon03.zarr" # panel of normals with its wave basis
+svengers_resources: "/pasteur/helix/projects/ghfc_wgs/SVengers/resources" # reference track cache, built beforehand
+
 # CNV coverage (step "cnv_coverage")
 # Normalised coverage of every sample for genetics-viz: samples/.../coverage/<ID>.cov_b250q1.{bw,json},
 # each bin 2 x depth / autosomal median (about 2 on a normal autosome, 1 for a heterozygous
@@ -180,6 +191,11 @@ mei_ndd_columns: "High Confidence NDD genes v3" # '|'-separated columns of mei_n
 cnv_cov_bin: 250 # Bin size in bp (default: 250)
 cnv_cov_mapq: 1 # Minimum mapping quality (default: 1)
 cnv_cov_round: 0.01 # Precision of the stored values; not in the tag (default: 0.01)
+# Corrected coverage beside it, <ID>.cov_b250q1c.{bw,json}: regional GC divided out, then the coverage
+# wave the svengers step fitted (svs/svengers/<ID>.<svengers_label>.wave.bedgraph.gz, made when
+# svengers_pon carries a wave basis). genetics-viz divides it by the corrected panel (v<version>c).
+cnv_cov_correct: true # Make the corrected coverage (default: true)
+cnv_cov_gc_window: 1000 # GC of each bin over this many bp around it (default: 1000)
 # A control panel to fit the cohort against, a version directory built by the cnv_panel step of the
 # controls cohort. Writes cohorts/<cohort>/coverage/<cohort>.cov_b250q1.panel_v<version>.fit.tsv.
 cnv_panel_dir: "" # e.g. /pasteur/helix/projects/ghfc_wgs/WGS/GHFC-GRCh38/cohorts/CNV_CONTROLS/cnv_panel/v1
