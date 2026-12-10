@@ -1020,7 +1020,7 @@ These three are the only keys in the whole file with a **hard requirement check*
 
 ### Mobile element insertions
 
-The `mei` step calls mobile element insertions with [MEGAnE](https://github.com/fcliquet/MEGAnE), the fork that calls SVAs (v1.1.1, image `fcliquet/megane:1.1.1-2`). It replaced the `melt` step: listing `melt` stops the run.
+The `mei` step calls mobile element insertions with [MEGAnE](https://github.com/fcliquet/MEGAnE), the fork that calls SVAs (v1.1.2, image `fcliquet/megane:1.1.2`). It replaced the `melt` step: listing `melt` stops the run.
 
 | Key | Type | Default | Effect |
 |---|---|---|---|
@@ -1032,7 +1032,7 @@ The `mei` step calls mobile element insertions with [MEGAnE](https://github.com/
 
 - **The k-mer set** is built once per reference, from the reference itself (which needs its `.fai`), with the image's `build_kmerset` (about 15 minutes):
   ```bash
-  apptainer exec docker://fcliquet/megane:1.1.1-2 build_kmerset -fa GRCh38.fasta -prefix GRCh38 -outdir megane_kmer
+  apptainer exec docker://fcliquet/megane:1.1.2 build_kmerset -fa GRCh38.fasta -prefix GRCh38 -outdir megane_kmer
   ```
   It writes `GRCh38.mk` and `GRCh38.mi`; give `mei_kmer` the `.mk`. MEGAnE's BLAST database and RepeatMasker annotation are those of the 1000 Genomes GRCh38 reference, built into the image; their main chromosomes are those of any GRCh38.
 - **The label is the cache**, as for ExpansionHunter. Give a new label to a new MEGAnE version or new settings: nothing on disk records which version made a call.
