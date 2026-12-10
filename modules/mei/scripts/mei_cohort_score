@@ -80,6 +80,14 @@ LTRs) are left out, as gnomAD-SV has none of them.
     is 1 in a region of --mask (centromeres, the acrocentric short arms), where calls are
     unreliable, for every sample.
 
+    `longread_af` is the highest frequency, within --window bp and of the same class, of the
+    long-read catalogs' insertions of --longread (modules/mei/resources/GRCh38.longread_mei.tsv,
+    built by scripts/mei/build_longread_mei_sites: HGSVC3's 65 assembled genomes and the
+    1000 Genomes ONT panel's 967 genomes, lifted from T2T-CHM13); 0 when
+    none. Long reads resolve many polymorphic insertions short-read catalogs miss, so an
+    insertion absent from gnomAD-SV but present here is a known polymorphism. It is not in
+    the score.
+
     `known_pathogenic` is the ClinVar ID of each pathogenic or likely pathogenic mobile
     element insertion of --known (modules/mei/resources/GRCh38.clinvar_pathogenic_mei.bed,
     built by scripts/mei/build_clinvar_mei_bed) within --window bp of the insertion, of the
@@ -112,7 +120,7 @@ CLASSES = ("ALU", "LINE1", "SVA")
 SVTYPE_CLASS = {"SINE/Alu": "ALU", "LINE/L1": "LINE1", "Retroposon/SVA": "SVA"}
 WEIGHTS = {"gnomad": 2.0, "internal": 2.0, "genic": 1.0, "cn_conf": 0.5}
 COLUMNS = ["sample", "chrom", "pos", "mei_class", "subfamily", "subfamily_age", "gene", "transcript", "consequence",
-           "location", "splice_distance", "me_strand", "orientation", "element_span", "element_length", "impact", "gnomad_af", "internal_af", "filter", "cn_conf",
+           "location", "splice_distance", "me_strand", "orientation", "element_span", "element_length", "impact", "gnomad_af", "longread_af", "internal_af", "filter", "cn_conf",
            "rescue", "gt", "transmission", "masked", "known_pathogenic", "composite_score"]
 # Most severe first
 CONSEQUENCES = ("coding", "splice_region", "utr5", "utr3", "noncoding_exon", "intron", "upstream",
@@ -428,6 +436,22 @@ def read_gnomad(path):
     return out
 
 
+def read_longread(path):
+    """(chrom, class) -> (positions, frequencies) of the long-read catalogs' insertions."""
+    rows = {}
+    with opener(path) as fh:
+        for line in fh:
+            if not line.strip() or line.startswith("#"):
+                continue
+            f = line.rstrip("\n").split("\t")
+            rows.setdefault((f[0], f[2]), []).append((int(f[1]), float(f[4])))
+    out = {}
+    for k, rs in rows.items():
+        rs.sort()
+        out[k] = ([r[0] for r in rs], [r[1] for r in rs])
+    return out
+
+
 def max_near(sites, pos, window):
     if not sites:
         return 0.0
@@ -462,6 +486,8 @@ def main():
     ap.add_argument("--label", required=True, help="mei_label, in the input and output names")
     ap.add_argument("--gtf", required=True, help="gencode GTF, may be gzipped")
     ap.add_argument("--mask", required=True, help="BED of the regions where calls are unreliable")
+    ap.add_argument("--longread", required=True,
+                    help="long-read catalogs' insertions: chrom pos mei_class subfamily af ...")
     ap.add_argument("--known", required=True,
                     help="BED of known pathogenic insertions: chrom start end mei_class clinvar_id ...")
     ap.add_argument("--transmission-dir",
@@ -505,6 +531,7 @@ def main():
     index = read_gtf(a.gtf)
     mask = read_mask(a.mask)
     known = read_known(a.known)
+    longread = read_longread(a.longread)
     tables = sorted(Path(a.transmission_dir).glob("*.%s.transmission.tsv" % a.label)) if a.transmission_dir else []
     transmission = read_transmission(tables)
     annotated = {}
@@ -520,6 +547,7 @@ def main():
         gene, tid, cons, location, distance, tx_strand = ann
         impact = IMPACT[cons]
         g_af = max_near(gnomad.get((chrom, cls)), pos, a.window)
+        lr_af = max_near(longread.get((chrom, cls)), pos, a.window)
         i_af = locus_af(internal.get((chrom, cls)), pos, a.window)
         cn_conf = info.get("CN_conf", ".")
         cn_conf = cn_conf if isinstance(cn_conf, str) else "."
@@ -536,7 +564,7 @@ def main():
         is_masked = 1 if any(s < pos <= e for s, e in mask.get(chrom, ())) else 0
         row = [barcode, chrom, pos, cls, subfamily, subfamily_age(subfamily), gene, tid, cons, location, distance,
                me_strand, orientation, span, length, impact,
-               round(g_af, 6), round(i_af, 6), flt, cn_conf,
+               round(g_af, 6), round(lr_af, 6), round(i_af, 6), flt, cn_conf,
                rescue if isinstance(rescue, str) else ".", CN_GT.get(cn, "./."),
                transmission.get((barcode, chrom, pos, cls), "."), is_masked,
                known_near(known.get(chrom), cls, pos, a.window), score]

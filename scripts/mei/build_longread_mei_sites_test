@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+
+# Tests build_longread_mei_sites on a made-up HGSVC3 MEI callset (classes, haplotype
+# counting, contigs and calls left out, sorting) and a made-up 1000 Genomes ONT panel
+# (SVAN families and types, the join to the genotypes, the liftover on both strands).
+
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+script="${here}/build_longread_mei_sites"
+work=$(mktemp -d)
+trap 'rm -rf "${work}"' EXIT
+cd "${work}"
+
+{
+    echo 'ID,CHROM,POS,REF,ALT,QUAL,FILTER,INFO,FORMAT,S1,S2,S3,Caller_Count,TE_Designation,L1ME-AID,PALMER,L1ME-AID_INFO,PALMER_INFO,PAVMergedCalls'
+    # 1|1|. + 0|1|. + 0|0|. = 3 of 6 haplotypes, 2 carriers of 3 samples
+    echo 'a,chr2,500,T,TA,.,.,x,GT,1|1|.,0|1|.,0|0|.,2,SINE/Alu,1,1,SV_Length:300;RM_Annotation:AluYa5;Orientation:+,"CALLERS=PALMER2;SUBFAM=AluYa5",'
+    # a missing haplotype is not counted: 1 of 3; a two-field genotype
+    echo 'b,chr1,900,T,TA,.,.,x,GT,.|1|.,0|0,.|.|.,1,LINE/L1,1,0,RM_Annotation:L1HS,.,'
+    echo 'c,chr1,100,T,TA,.,.,x,GT,0|0|.,0|0|1,0|0|.,1,Retroposon/SVA,1,0,Tail_Type:A,.,'
+    echo 'd,chr1,200,T,TA,.,.,x,GT,1|1|.,1|1|.,1|1|.,1,HERVK,1,0,RM_Annotation:HERVK,.,'
+    echo 'e,chr14_GL000225v1_random,10,T,TA,.,.,x,GT,1|1|.,1|1|.,1|1|.,1,SINE/Alu,1,0,RM_Annotation:AluY,.,'
+    echo 'f,chrX,50,T,TA,.,.,x,GT,.|.|.,.|.|.,.|.|.,1,SINE/Alu,1,0,RM_Annotation:AluY,.,'
+} | gzip > MEI_Callset_GRCh38.test.csv.gz
+
+fail=0
+check() {
+    if eval "$2"; then printf '  ok    %s\n' "$1"; else printf '  FAIL  %s\n' "$1"; fail=1; fi
+}
+
+"${script}" --hgsvc3 MEI_Callset_GRCh38.test.csv.gz --out sites.tsv > run.log 2>&1 || { cat run.log; exit 1; }
+body() { grep -v '^#' sites.tsv; }
+
+check "the frequency counts called haplotypes; carriers and samples with a call" \
+    'body | grep -q "^chr2	500	ALU	AluYa5	0.5	2	3	HGSVC3$"'
+check "a missing haplotype is not called; a two-field genotype is read; L1 is LINE1" \
+    'body | grep -q "^chr1	900	LINE1	L1HS	0.3333	1	2	HGSVC3$"'
+check "a third haplotype field counts; no RM_Annotation is ." 'body | grep -q "^chr1	100	SVA	.	0.1429	1	3	HGSVC3$"'
+check "another element, an unplaced contig and a site with no call are left out" \
+    '[ "$(body | wc -l)" -eq 3 ] && ! grep -q "HERVK\|random\|^chrX" sites.tsv'
+check "sorted by chromosome, then position" '[ "$(body | cut -f1,2 | tr "\t\n" ": ")" = "chr1:100 chr1:900 chr2:500 " ]'
+check "the summary counts each class" 'grep -q "^3 insertions: HGSVC3 ALU 1, HGSVC3 LINE1 1, HGSVC3 SVA 1$" run.log'
+check "a file of another layout is refused" \
+    'echo "a,b" | gzip > bad.csv.gz; ! "${script}" --hgsvc3 bad.csv.gz --out x.tsv 2> err.log && grep -q "not HGSVC3" err.log'
+
+# CHM13 -> GRCh38 chain: chrA 0-100 -> chr3 100-200, a 50 bp gap, chrA 150-300 -> chr3 260-410;
+# chrB 0-100 -> chr4 on the minus strand; chrC -> an unplaced contig
+{
+    echo 'chain 1000 chrA 1000 + 0 300 chr3 5000 + 100 410 1'
+    printf '100\t50\t60\n150\n\n'
+    echo 'chain 900 chrB 1000 + 0 100 chr4 1000 - 0 100 2'
+    printf '100\n\n'
+    echo 'chain 800 chrC 500 + 0 100 chrUn_x 100 + 0 100 3'
+    printf '100\n\n'
+} | gzip > chain.gz
+svan() { printf 'chr%s\t%s\t%s\tT\tTA\t.\tPASS\t%s\n' "$@"; }
+{
+    echo '##fileformat=VCFv4.2'
+    printf '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n'
+    svan A 50 s1 'ITYPE_N=solo;STRAND=+;FAM_N=Alu;REPEAT_BKP=SINE/Alu,AluYb8,1-293,+,18.5'
+    svan A 200 s2 'ITYPE_N=partnered;FAM_N=L1'
+    svan A 120 s3 'ITYPE_N=orphan;FAM_N=SVA'
+    svan B 10 s4 'ITYPE_N=solo;FAM_N=SVA;REPEAT_BKP=Retroposon/SVA,SVA_F,1-900,-,2'
+    svan C 10 s5 'ITYPE_N=solo;FAM_N=Alu'
+    svan A 60 s6 'ITYPE_N=chimera;FAM_N=Alu'
+    svan A 70 s7 'ITYPE_N=solo;FAM_N=Alu,L1;NOT_CANONICAL'
+    svan A 80 s8 'FAM_N=Alu;NOT_CANONICAL'
+    svan A 90 s9 'SVTYPE=INS'
+} | gzip > svan.vcf.gz
+geno() { printf 'chrA\t1\t%s\tT\tTA\t.\tPASS\t%s\tGT\t0/1\n' "$@"; }
+{
+    echo '##fileformat=VCFv4.2'
+    printf '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG1\n'
+    geno s1 'NS=900;AN=1800;AF=0.25;AC=450;AC_Het=200;AC_Hom=25;AC_Hemi=0'
+    geno s2 'NS=950;AN=1900;AF=0.0005263;AC=1;AC_Het=1;AC_Hom=0;AC_Hemi=0'
+    geno s3 'NS=950;AN=1900;AF=0.1;AC=190;AC_Het=190;AC_Hom=0'
+    geno s4 'NS=960;AN=1915;AF=0.01;AC=19;AC_Het=15;AC_Hom=1;AC_Hemi=2'
+    geno s5 'NS=960;AN=1920;AF=0.5;AC=960;AC_Het=960'
+    geno s6 'NS=960;AN=1920;AF=0.5;AC=960;AC_Het=960'
+    geno other 'NS=960;AN=1920;AF=0.5;AC=960;AC_Het=960'
+} | gzip > geno.vcf.gz
+
+"${script}" --hgsvc3 MEI_Callset_GRCh38.test.csv.gz --ont-svan svan.vcf.gz --ont-genotypes geno.vcf.gz \
+    --chain chain.gz --out both.tsv > both.log 2>&1 || { cat both.log; exit 1; }
+ont() { grep -v '^#' both.tsv | grep '1KG-ONT$'; }
+
+check "ONT: lifted through the first block; subfamily from REPEAT_BKP; carriers = het + hom + hemi" \
+    'ont | grep -q "^chr3	150	ALU	AluYb8	0.25	225	900	1KG-ONT$"'
+check "ONT: lifted through the block after a gap; partnered L1 kept; no REPEAT_BKP is ." \
+    'ont | grep -q "^chr3	310	LINE1	.	0.0005263	1	950	1KG-ONT$"'
+check "ONT: a minus-strand chain block" 'ont | grep -q "^chr4	991	SVA	SVA_F	0.01	18	960	1KG-ONT$"'
+check "ONT: a site in a chain gap, one lifted off the primary chromosomes, chimeras, families and untyped sites left out" \
+    '[ "$(ont | wc -l)" -eq 3 ]'
+check "ONT: the log counts what was left out" \
+    'grep -q "^1KG-ONT: 3 insertions (5 SVAN MEIs; 0 absent from the genotypes, 0 without AF, 2 not lifted)$" both.log'
+check "both catalogs in one sorted table" \
+    '[ "$(grep -v "^#" both.tsv | cut -f1,2 | tr "\t\n" ": ")" = "chr1:100 chr1:900 chr2:500 chr3:150 chr3:310 chr4:991 " ]'
+check "the ONT files go together" \
+    '! "${script}" --hgsvc3 MEI_Callset_GRCh38.test.csv.gz --ont-svan svan.vcf.gz --out x.tsv 2> err.log && grep -q "go together" err.log'
+
+if [ "${fail}" -ne 0 ]; then
+    echo "build_longread_mei_sites: FAILURES"
+    exit 1
+fi
+echo "build_longread_mei_sites: all checks passed"

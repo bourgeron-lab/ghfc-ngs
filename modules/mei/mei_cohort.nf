@@ -34,6 +34,8 @@ process MEI_COHORT {
     BED of the regions where calls are unreliable
   known : path
     BED of ClinVar's pathogenic mobile element insertions
+  longread : path
+    The long-read MEI catalogs' insertions and their frequencies
   label : val
     mei_label, identifying the calls in input and output file names
   cohort_score : path
@@ -54,7 +56,7 @@ process MEI_COHORT {
 
   input:
   // In their own directory, so that a sample named after the cohort cannot collide with an output
-  tuple val(cohort_name), path(vcfs, stageAs: 'input_vcfs/*'), path(transmissions, stageAs: 'transmission/*'), path(gnomad_sv), path(gtf), path(mask), path(known), val(label), path(cohort_score)
+  tuple val(cohort_name), path(vcfs, stageAs: 'input_vcfs/*'), path(transmissions, stageAs: 'transmission/*'), path(gnomad_sv), path(gtf), path(mask), path(known), path(longread), val(label), path(cohort_score)
 
   output:
   tuple val(cohort_name), path("${prefix}.internal_af.bed"), path("${prefix}.candidates.tsv.gz"), emit: tables
@@ -81,6 +83,7 @@ process MEI_COHORT {
       --gtf ${gtf} \\
       --mask ${mask} \\
       --known ${known} \\
+      --longread ${longread} \\
       --transmission-dir transmission \\
       --gnomad gnomad_mei.tsv
   """
