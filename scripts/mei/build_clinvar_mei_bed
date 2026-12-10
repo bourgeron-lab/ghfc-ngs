@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+
+"""Builds the BED of ClinVar's pathogenic mobile element insertions, for the mei step.
+
+Asks ClinVar (NCBI E-utilities) for its pathogenic and likely pathogenic insertions, keeps
+those that are an Alu, L1 or SVA insertion, and writes one BED line per record with a GRCh38
+location:
+
+    chrom start end mei_class clinvar_id clinical_significance gene
+
+ClinVar has no field for "this is a mobile element insertion", so a record is one when its
+name says so, in one of the three ways submitters write it:
+
+  - a token: c.58_59insALU, insAlu, insL1, insLINE1, insLINE, insSVA;
+  - an accession of the inserted sequence, ins[PX241358.1:g.1_282], whose GenBank title
+    names the element (SINE AluYa5, LINE L1, retrotransposon SVA...);
+  - the inserted sequence itself, usually as its two ends around a run of N
+    (insTTTT...TNNNNNNNNNNCCTCGTGATCC...): SVA when it holds three CCCTCT hexamers in a row
+    (SVA's hexamer repeat), else L1 or Alu when it shares an 18-mer, on either strand, with
+    the L1 3' end or the Alu consensus below, else an unnamed element (ME) when it has a
+    poly(A) or poly(T) end next to the N run.
+
+mei_class is the step's own (ALU, LINE1, SVA), or ME for an element of unknown class, which
+mei_cohort_score matches to any class. Records with conflicting classifications, without a
+GRCh38 location, or whose location spans more than --max-span bp (an imprecise one such as
+g.(42917352_42925352)insLINE) are left out.
+
+    scripts/mei/build_clinvar_mei_bed --out modules/mei/resources/GRCh38.clinvar_pathogenic_mei.bed
+
+--save-summaries writes ClinVar's answers to a JSON file and --summaries reads them back
+instead of asking again, to rebuild the same BED offline.
+"""
+
+import argparse
+import datetime
+import json
+import re
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"
+PLP = "(clinsig_pathogenic[Properties] OR clinsig_likely_pathogenic[Properties])"
+QUERIES = (
+    # Every pathogenic insertion-like record: the inserted sequence decides
+    "(insertion[Type of variation] OR microsatellite[Type of variation] OR indel[Type of variation]) AND " + PLP,
+    # Records named after the element, whatever their type
+    '(Alu OR SVA OR LINE1 OR L1 OR retrotransposon OR "transposable element" OR "mobile element") AND ' + PLP,
+)
+
+TOKEN = re.compile(r"ins(ALU|LINE1|LINE|L1|SVA)(?![A-Za-z0-9])", re.IGNORECASE)
+TOKEN_CLASS = {"ALU": "ALU", "LINE1": "LINE1", "LINE": "LINE1", "L1": "LINE1", "SVA": "SVA"}
+ACCESSION = re.compile(r"ins\[([A-Z]{1,2}\d+\.\d+)")
+SEQUENCE = re.compile(r"ins([ACGTN]{60,})")
+
+# AluY consensus, and the 3' end of L1HS (ORF2 end and 3' UTR): only their 18-mers are used
+ALU = ("GGCCGGGCGCGGTGGCTCACGCCTGTAATCCCAGCACTTTGGGAGGCCGAGGCGGGCGGATCACGAGGTCAGGAGATCGAGACC"
+       "ATCCCGGCTAAAACGGTGAAACCCCGTCTCTACTAAAAATACAAAAAATTAGCCGGGCGTGGTGGCGGGCGCCTGTAGTCCCAG"
+       "CTACTCGGGAGGCTGAGGCAGGAGAATGGCGTGAACCCGGGAGGCGGAGCTTGCAGTGAGCCGAGATCGCGCCACTGCACTCC"
+       "AGCCTGGGCGACAGAGCGAGACTCCGTCTCAAAAAAA")
+L1 = ("GGAACAGAACAGAGCCCTCAGAAATAATGCCGCATATCTACAACTATCTGATCTTTGACAAACCTGAGAAAAACAAGCAATGGG"
+      "GAAAGGATTCCCTATTTAATAAATGGTGCTGGGAAAACTGGCTAGCCATATGTAGAAAGCTGAAACTGGATCCCTTCCTTACACC"
+      "TTATACAAAAATCAATTCAAGATGGATTAAAGACTTAAACGTTAGACCTAAAACCATAAAAACCCTAGAAGAAAACCTAGGCATT"
+      "ACCATTCAGGACATAGGCGTGGGCAAGGACTTCATGTCCAAAACACCAAAAGCAATGGCAACAAAAGACAAAATTGACAAATGGG"
+      "ATCTAATTAAACTAAAGAGCTTCTGCACAGCAAAAGAAACTACCATCAGAGTGAACAGGCAACCTACAAAATGGGAGAAAATTTT"
+      "CGCAACCTACTCATCTGACAAAGGGCTAATATCCAGAATCTACAATGAACTCAAACAAATTTACAAGAAAAAAACAAACAACCCC"
+      "ATCAAAAAGTGGGCGAAGGACATGAACAGACACTTCTCAAAAGAAGACATTTATGCAGCCAAAAAACACATGAAGAAATGCTCAT"
+      "CATCACTGGCCATCAGAGAAATGCAAATCAAAACCACTATGAGATATCATCTCACACCAGTTAGAATGGCAATCATTAAAAAGTC"
+      "AGGAAACAACAGGTGCTGGAGAGGATGCGGAGAAATAGGAACACTTTTACACTGTTGGTGGGACTGTAAACTAGTTCAACCATTG"
+      "TGGAAGTCAGTGTGGCGATTCCTCAGGGATCTAGAACTAGAAATACCATTTGACCCAGCCATCCCATTACTGGGTATATACCCAA"
+      "ATGAGTATAAATCATGCTGCTATAAAGACACATGCACACGTATGTTTATTGCGGCACTATTCACAATAGCAAAGACTTGGAACCA"
+      "ACCCAAATGTCCAACAATGATAGACTGGATTAAGAAAATGTGGCACATATACACCATGGAATACTATGCAGCCATAAAAAATGAT"
+      "GAGTTCATATCCTTTGTAGGGACATGGATGAAATTGGAAACCATCATTCTCAGTAAACTATCGCAAGAACAAAAAACCAAACACC"
+      "GCATATTCTCACTCATAGGTGGGAATTGAACAATGAGATCACATGGACACAGGAAGGGGAATATCACACTCTGGGGACTGTGGTG"
+      "GGGTCGGGGGAGGGGGGAGGGATAGCATTGGGAGATATACCTAATGCTAGATGACACATTAGTGGGTGCAGCGCACCAGCATGGC"
+      "ACATGTATACATATGTAACTAACCTGCACAATGTGCACATGTACCCTAAAACTTAGAGTATAATAAAAAAAAAAAAA")
+K = 18
+SVA_HEXAMERS = re.compile(r"(CCCTCT){3}|(AGAGGG){3}")
+POLY_END = re.compile(r"^T{12,}|A{12,}$|A{12,}N|NT{12,}")
+
+
+def kmers(seq):
+    return {seq[i:i + K] for i in range(len(seq) - K + 1)}
+
+
+ALU_KMERS = kmers(ALU)
+L1_KMERS = kmers(L1)
+
+
+def revcomp(seq):
+    return seq[::-1].translate(str.maketrans("ACGTN", "TGCAN"))
+
+
+def sequence_class(seq):
+    """ALU, LINE1, SVA, ME or None for an inserted sequence as ClinVar writes it."""
+    if SVA_HEXAMERS.search(seq):
+        return "SVA"
+    both = kmers(seq) | kmers(revcomp(seq))
+    if both & L1_KMERS:
+        return "LINE1"
+    if both & ALU_KMERS:
+        return "ALU"
+    if "N" * 10 in seq and POLY_END.search(seq):
+        return "ME"
+    return None
+
+
+def accession_class(title):
+    """The element a GenBank title names, ME for a retrotransposon of no named class."""
+    if re.search(r"\bSVA\b", title):
+        return "SVA"
+    if re.search(r"\b(LINE|L1\w*)\b", title):
+        return "LINE1"
+    if re.search(r"\bAlu\w*", title):
+        return "ALU"
+    if re.search(r"retrotranspos", title, re.IGNORECASE):
+        return "ME"
+    return None
+
+
+def record_class(title, accession_titles):
+    m = TOKEN.search(title)
+    if m:
+        return TOKEN_CLASS[m.group(1).upper()]
+    m = ACCESSION.search(title)
+    if m:
+        return accession_class(accession_titles.get(m.group(1), ""))
+    m = SEQUENCE.search(title)
+    if m:
+        return sequence_class(m.group(1))
+    return None
+
+
+def is_pathogenic(significance):
+    s = significance.lower()
+    return "pathogenic" in s and "conflicting" not in s and "benign" not in s
+
+
+def grch38(record):
+    for loc in record.get("variation_set", [{}])[0].get("variation_loc", []):
+        if loc.get("assembly_name") == "GRCh38" and loc.get("status") == "current" and loc.get("start"):
+            return loc["chr"], int(loc["start"]), int(loc["stop"] or loc["start"])
+    return None
+
+
+def bed_rows(records, accession_titles, max_span):
+    """The BED rows, and the counts of what was kept and why the rest was left out."""
+    rows, counts, seen = [], {}, set()
+    for r in records:
+        if r["uid"] in seen:
+            continue
+        seen.add(r["uid"])
+        significance = r.get("germline_classification", {}).get("description", "")
+        if not is_pathogenic(significance):
+            continue
+        cls = record_class(r.get("title", ""), accession_titles)
+        if cls is None:
+            continue
+        loc = grch38(r)
+        if loc is None:
+            counts["no GRCh38 location"] = counts.get("no GRCh38 location", 0) + 1
+            continue
+        chrom, start, stop = loc
+        if stop - start + 1 > max_span:
+            counts["imprecise location"] = counts.get("imprecise location", 0) + 1
+            continue
+        genes = r.get("genes") or [{}]
+        rows.append(("chr" + chrom, start - 1, stop, cls, r.get("accession") or r["uid"],
+                     significance.replace(" ", "_"), genes[0].get("symbol") or "."))
+        counts[cls] = counts.get(cls, 0) + 1
+    order = {str(i): i for i in range(1, 23)}
+    order.update({"X": 23, "Y": 24, "MT": 25})
+    rows.sort(key=lambda x: (order.get(x[0][3:], 99), x[0], x[1], x[4]))
+    return rows, counts
+
+
+def eutils(path, need, **params):
+    """E-utilities' JSON answer, asked again while it lacks `need` (NCBI answers an overload with an error).
+
+    Sent as a POST, which NCBI asks for when a request lists many IDs."""
+    params.update(retmode="json", tool="ghfc-ngs")
+    data = urllib.parse.urlencode(params).encode()
+    for attempt in range(8):
+        try:
+            with urllib.request.urlopen(EUTILS + path, data=data, timeout=180) as fh:
+                answer = json.load(fh)
+            if need not in answer:
+                raise ValueError("no %s in the answer: %s" % (need, str(answer)[:200]))
+            return answer[need]
+        except Exception as e:  # network hiccups, 429s, error answers
+            if attempt == 7:
+                sys.exit("ERROR: %s (%s, %s): %s" % (path, params.get("db"), str(params.get("id", params.get("term")))[:80], e))
+            time.sleep(5 * (attempt + 1))
+    return None
+
+
+def fetch():
+    ids = []
+    for term in QUERIES:
+        n = None
+        start = len(ids)
+        while n is None or len(ids) - start < n:
+            r = eutils("esearch.fcgi", "esearchresult", db="clinvar", term=term, retmax=5000,
+                       retstart=len(ids) - start)
+            n = int(r["count"])
+            if not r["idlist"]:
+                break
+            ids += r["idlist"]
+            time.sleep(0.4)
+    ids = sorted(set(ids), key=int)
+    records = []
+    for i in range(0, len(ids), 100):
+        r = eutils("esummary.fcgi", "result", db="clinvar", id=",".join(ids[i:i + 100]))
+        records += [r[u] for u in r["uids"]]
+        time.sleep(0.4)
+    accessions = sorted({m.group(1) for r in records for m in [ACCESSION.search(r.get("title", ""))] if m})
+    titles = {}
+    for i in range(0, len(accessions), 200):
+        r = eutils("esummary.fcgi", "result", db="nuccore", id=",".join(accessions[i:i + 200]))
+        titles.update({r[u]["accessionversion"]: r[u]["title"] for u in r["uids"]})
+        time.sleep(0.4)
+    return {"date": datetime.date.today().isoformat(), "records": records, "accession_titles": titles}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--summaries", help="ClinVar answers saved by --save-summaries, instead of asking again")
+    ap.add_argument("--save-summaries", help="write ClinVar's answers here")
+    ap.add_argument("--max-span", type=int, default=1000,
+                    help="longest GRCh38 location kept, in bp (default 1000)")
+    a = ap.parse_args()
+
+    if a.summaries:
+        with open(a.summaries) as fh:
+            data = json.load(fh)
+    else:
+        data = fetch()
+        if a.save_summaries:
+            with open(a.save_summaries, "w") as fh:
+                json.dump(data, fh)
+    rows, counts = bed_rows(data["records"], data["accession_titles"], a.max_span)
+    with open(a.out, "w") as out:
+        out.write("# ClinVar pathogenic and likely pathogenic mobile element insertions, GRCh38, as of %s\n" % data["date"])
+        out.write("# built by scripts/mei/build_clinvar_mei_bed from %d ClinVar records\n" % len(data["records"]))
+        out.write("# chrom\tstart\tend\tmei_class\tclinvar_id\tclinical_significance\tgene\n")
+        for row in rows:
+            out.write("\t".join(str(x) for x in row) + "\n")
+    print("%d insertions: %s" % (len(rows), ", ".join("%s %d" % kv for kv in sorted(counts.items()))))
+
+
+if __name__ == "__main__":
+    main()
