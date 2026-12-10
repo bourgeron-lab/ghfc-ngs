@@ -101,7 +101,7 @@ The example files are full of `""`, and it means three different things:
 
 ## Every key, A to Z
 
-109 keys are read by the code; 20 more are in circulation and do nothing. Everything either
+107 keys are read by the code; 22 more are in circulation and do nothing. Everything either
 program can see is in this table. A key that is not here is not read by anything.
 
 **Scope** says whose decision a key is. The cohorts of a data directory share one `samples/` and
@@ -194,8 +194,8 @@ The run warns when it finds otherwise ([Parameters two cohorts disagree on](#par
 | `mei_gnomad_sv` | `mei` — **required** | [Mobile element insertions](#mobile-element-insertions) | project |
 | `mei_kmer` | `mei` — **required** | [Mobile element insertions](#mobile-element-insertions) | project |
 | `mei_label` 📄 | `mei` — **required** | [Mobile element insertions](#mobile-element-insertions) | project |
-| `mei_ndd_columns` | `mei` | [Mobile element insertions](#mobile-element-insertions) | project |
-| `mei_ndd_genes` | `mei` — **required** | [Mobile element insertions](#mobile-element-insertions) | project |
+| `mei_ndd_columns` ✗ | never — gene sets are genetics-viz's | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
+| `mei_ndd_genes` ✗ | never — gene sets are genetics-viz's | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
 | `minibwa` | `alignment`, with `aligner: minibwa` | [Alignment tools and coverage](#alignment-tools-and-coverage) | project |
 | `minibwa_index` | `alignment`, with `aligner: minibwa` | [Alignment tools and coverage](#alignment-tools-and-coverage) | project |
 | `old_cram_37` | `alignment`, realignment only | [Reference genomes](#reference-genomes) | project |
@@ -459,8 +459,8 @@ holds for `steps: ["ancestry", "roh"]`, since `roh` reads only what `ancestry` w
 | `ERROR: the 'expansionhunter' step requires ...` | `expansionhunter` listed without `expansionhunter_catalog`, `expansionhunter_catalog_name` or `ref` |
 | `ERROR: the 'expansionhunter' step cannot find ...` | the catalog, the thresholds table or the reference's `.fai` does not exist |
 | `ERROR: expansionhunter_catalog_name '...' may only hold ...` | a label with a character that cannot go in a file name |
-| `ERROR: the 'mei' step requires ...` | `mei` listed without `mei_kmer`, `mei_label`, `mei_gnomad_sv`, `mei_ndd_genes`, `mei_ndd_columns`, `ref`, or the gencode settings `annotation_annotation_path` and `annotation_gencode` |
-| `ERROR: the 'mei' step cannot find ...` | the k-mer set or its `.mi`, gnomAD-SV, the NDD table, the gencode gene or exon BED, or the reference's `.fai` does not exist |
+| `ERROR: the 'mei' step requires ...` | `mei` listed without `mei_kmer`, `mei_label`, `mei_gnomad_sv`, `ref`, or the gencode settings `annotation_annotation_path` and `annotation_gencode` |
+| `ERROR: the 'mei' step cannot find ...` | the k-mer set or its `.mi`, gnomAD-SV, the gencode gene or exon BED, or the reference's `.fai` does not exist |
 | `ERROR: mei_label '...' may only hold ...` | as for `expansionhunter_catalog_name` |
 | `ERROR: mei_kmer '...' is not a MEGAnE k-mer set (.mk)` | `mei_kmer` does not end in `.mk` |
 | `ERROR: the 'melt' step was replaced by the 'mei' step ...` | `melt` listed: MELT is no longer run; see [Mobile element insertions](#mobile-element-insertions) |
@@ -1027,8 +1027,6 @@ The `mei` step calls mobile element insertions with [MEGAnE](https://github.com/
 | `mei_kmer` | file | `""` | The reference's MEGAnE k-mer set (`.mk`), with its index (`.mi`) beside it. **Required** by `mei`. |
 | `mei_label` 📄 | string | `""` | Label for the calls in every output file name. **Required** by `mei`. Letters, digits, `.`, `_` and `-` only. |
 | `mei_gnomad_sv` | file | `""` | gnomAD-SV sites VCF, for the population frequency of each insertion (`GRPMAX_AF`, else `AF`, within 50 bp). **Required** by `mei`. |
-| `mei_ndd_genes` | file | `""` | NDD gene table: a TSV with a `Symbol` column and columns marking genes `True`. **Required** by `mei`. |
-| `mei_ndd_columns` | string | `"High Confidence NDD genes v3"` | The columns of `mei_ndd_genes` that mark a gene NDD, `\|`-separated; a gene marked in any of them is. |
 
 - **The k-mer set** is built once per reference, from the reference itself (which needs its `.fai`), with the image's `build_kmerset` (about 15 minutes):
   ```bash
@@ -1040,7 +1038,7 @@ The `mei` step calls mobile element insertions with [MEGAnE](https://github.com/
 - **Resources.** A 30-40x genome takes 1 to 4 hours on 4 CPUs and up to 8 GB of memory; it asks for 12 GB, with 12 GB more on each of two retries after running out of memory. Each sample publishes, beside its two VCFs, about 60 MB of the intermediate files the family joint calling reads.
 - **Family joint calling.** MEGAnE's `joint_calling_hs` merges the members' insertions and genotypes every member at every site from those files, without reading the CRAMs again: a member is `0/0` at a site it was looked at and lacks, rather than simply missing. The transmission table checks each child's PASS Alu, L1 and SVA insertions against the parents' joint genotypes and their own calls of any class within 100 bp (an SVA is often called Alu or L1 in a parent), and flags those in centromeres and the acrocentric short arms (`modules/mei/resources/GRCh38.mei_mask.bed`, the UCSC acen, gvar and stalk bands with 50 kb on each side), where calls found in a child alone are artefacts.
 - **Genes.** The cohort scoring places insertions in genes and exons with `<annotation_annotation_path>/gencode/<annotation_gencode>.symbol.{genes,exons}.bed.gz`, the BEDs the `roh` and `wisecondorx` steps use, so `mei` needs those two keys set too.
-- **Scoring.** The cohort's candidates table ranks every PASS Alu, L1 and SVA insertion by `2(1 - gnomAD AF) + 2(1 - cohort AF) + impact (1 exonic, 0.5 genic) + 2 NDD + 0.5 (high-confidence genotype)`, the weights of the cohort's first MEI analysis, with MEGAnE's `CN_conf` in place of MELT's ASSESS. None of these settings is in a file name: the cohort files are rebuilt whenever a sample is called, or after you delete them.
+- **Scoring.** The cohort's candidates table ranks every PASS Alu, L1 and SVA insertion by `2(1 - gnomAD AF) + 2(1 - cohort AF) + impact (1 exonic, 0.5 genic) + 0.5 (high-confidence genotype)`, the weights of the cohort's first MEI analysis, with MEGAnE's `CN_conf` in place of MELT's ASSESS and without its NDD gene term: gene sets are genetics-viz's, from GeneTrek, and change without the calls changing. `mei_ndd_genes` and `mei_ndd_columns` are no longer read ([inert](#keys-that-look-live-but-are-inert)). None of these settings is in a file name: the cohort files are rebuilt whenever a sample is called, or after you delete them.
 - **What reruns.** A family is also joint-called again when its `inputs.tsv`, the snapshot of who its members' parents are, differs from the one the run builds or is missing: the transmission table reads each child against its parents. An edited sex or phenotype redoes nothing.
 - **MELT's calls** stay where they are (`mei/melt/`), untouched; the `mei` step writes under `mei/megane/`.
 
@@ -1729,6 +1727,7 @@ them.
 | `oldref`, `cram4realignment_pattern` | Superseded by `old_ref_37` / `old_ref_38`. `cram4realignment_pattern` is still defined in `nextflow.config`. |
 | `enable_conda`, `singularity_pull_docker_container`, `skip_alignment`, `skip_deepvariant` | Defined in `nextflow.config` and never read. |
 | `scratch` | Held each unit's CRAM and the sort temporaries of alignment, which now stay in the task's work directory. |
+| `mei_ndd_genes`, `mei_ndd_columns` | Fed the NDD gene term of the MEI cohort scoring, which is gone: gene sets are genetics-viz's, from GeneTrek. The production project file still sets both. |
 | `bazam`, `sambamba` | Realignment re-extracts read pairs with `samtools collate` and `samtools fastq` instead of bazam, and samtools sorts instead of sambamba. Every cohort file still sets both. |
 
 ## Examples

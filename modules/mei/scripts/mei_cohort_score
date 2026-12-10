@@ -21,7 +21,6 @@ LTRs) are left out, as gnomAD-SV has none of them.
                                     same class; 0 when none
       + 2   * (1 - internal AF)     the highest cohort locus frequency within --window bp
       + 1   * impact                1 exonic, 0.5 genic, 0 intergenic
-      + 2   * NDD                   1 when the gene is in the NDD gene set
       + 0.5 * high-confidence CN    1 when MEGAnE's CN_conf is H
 
     The gene is the gene of --genes overlapping the insertion with the greatest start; the
@@ -30,7 +29,9 @@ LTRs) are left out, as gnomAD-SV has none of them.
 The windows, weights and columns are those of the MELT scoring this replaces, the cohort's
 first MEI analysis, except for two terms MEGAnE has no equivalent of: MELT's breakpoint
 evidence (ASSESS) became the confidence of MEGAnE's copy number, and its gene annotation
-(INTERNAL) became the gencode exons.
+(INTERNAL) became the gencode exons. Its NDD gene term is gone: what a gene is worth is a
+question of the study, not of the call, and genetics-viz answers it from each user's GeneTrek
+gene sets, which change without the calls changing.
 
 `gt` is MEGAnE's copy number as a genotype: CN 1 is 0/1, CN 2 is 1/1. `rescue` is the SVA
 rescue rule that added or changed the record (INFO/RESCUE, R1 to R5), '.' for none.
@@ -41,7 +42,6 @@ writes them, so that this script needs nothing but python3 (3.7, the MEGAnE imag
 
 import argparse
 import bisect
-import csv
 import gzip
 import re
 import sys
@@ -49,8 +49,8 @@ from pathlib import Path
 
 CLASSES = ("ALU", "LINE1", "SVA")
 SVTYPE_CLASS = {"SINE/Alu": "ALU", "LINE/L1": "LINE1", "Retroposon/SVA": "SVA"}
-WEIGHTS = {"gnomad": 2.0, "internal": 2.0, "genic": 1.0, "ndd": 2.0, "cn_conf": 0.5}
-COLUMNS = ["sample", "chrom", "pos", "mei_class", "subfamily", "gene", "ndd", "impact",
+WEIGHTS = {"gnomad": 2.0, "internal": 2.0, "genic": 1.0, "cn_conf": 0.5}
+COLUMNS = ["sample", "chrom", "pos", "mei_class", "subfamily", "gene", "impact",
            "gnomad_af", "internal_af", "filter", "cn_conf", "rescue", "gt", "composite_score"]
 CN_GT = {"0": "0/0", "1": "0/1", "2": "1/1"}
 
@@ -162,27 +162,6 @@ def interval_at(ivs, longest, chrom, pos):
     return None
 
 
-def read_ndd(path, columns):
-    """Symbols marked true, 1 or yes in any of the named columns of the NDD gene table."""
-    genes = set()
-    with open(path, newline="") as fh:
-        r = csv.reader(fh, delimiter="\t")
-        header = next(r)
-        idx = {h: i for i, h in enumerate(header)}
-        if "Symbol" not in idx:
-            die("%s has no 'Symbol' column" % path)
-        sel = [idx[c] for c in columns if c in idx]
-        if not sel:
-            die("%s has none of the columns %s" % (path, columns))
-        sym_i = idx["Symbol"]
-        for row in r:
-            if len(row) <= sym_i or not row[sym_i].strip():
-                continue
-            if any(j < len(row) and row[j].strip().lower() in ("true", "1", "yes") for j in sel):
-                genes.add(row[sym_i].strip())
-    return genes
-
-
 def read_gnomad(path):
     """(chrom, class) -> (positions, frequencies): GRPMAX_AF, else AF, of gnomAD's MEI sites."""
     rows = {}
@@ -238,9 +217,6 @@ def main():
     ap.add_argument("--label", required=True, help="mei_label, in the input and output names")
     ap.add_argument("--genes", required=True, help="gene BED (chrom start end symbol), may be gzipped")
     ap.add_argument("--exons", required=True, help="exon BED (chrom start end symbol), may be gzipped")
-    ap.add_argument("--ndd", required=True, help="NDD gene table, with a Symbol column")
-    ap.add_argument("--ndd-columns", required=True,
-                    help="'|'-separated columns of the NDD table that mark a gene as NDD")
     ap.add_argument("--gnomad", required=True, help="gnomAD-SV sites as bcftools query writes them")
     ap.add_argument("--window", type=int, default=50)
     a = ap.parse_args()
@@ -277,7 +253,6 @@ def main():
 
     genes, g_longest = read_intervals(a.genes)
     exons, e_longest = read_intervals(a.exons)
-    ndd = read_ndd(a.ndd, a.ndd_columns.split("|"))
     gnomad = read_gnomad(a.gnomad)
 
     # Kept as (score, line) rather than as rows of fields: a 4,000-sample cohort has ~6M
@@ -288,18 +263,16 @@ def main():
         impact = "exonic" if exonic else ("genic" if gene else "intergenic")
         g_af = max_near(gnomad.get((chrom, cls)), pos, a.window)
         i_af = locus_af(internal.get((chrom, cls)), pos, a.window)
-        is_ndd = 1 if gene in ndd else 0
         cn_conf = info.get("CN_conf", ".")
         cn_conf = cn_conf if isinstance(cn_conf, str) else "."
         score = round(WEIGHTS["gnomad"] * (1.0 - g_af)
                       + WEIGHTS["internal"] * (1.0 - i_af)
                       + WEIGHTS["genic"] * {"exonic": 1.0, "genic": 0.5, "intergenic": 0.0}[impact]
-                      + WEIGHTS["ndd"] * is_ndd
                       + WEIGHTS["cn_conf"] * (1.0 if cn_conf == "H" else 0.0), 4)
         mei = info.get("MEI")
         subfamily = mei.split(",")[0] if isinstance(mei, str) and mei else "."
         rescue = info.get("RESCUE")
-        row = [barcode, chrom, pos, cls, subfamily, gene or ".", is_ndd, impact,
+        row = [barcode, chrom, pos, cls, subfamily, gene or ".", impact,
                round(g_af, 6), round(i_af, 6), flt, cn_conf,
                rescue if isinstance(rescue, str) else ".", CN_GT.get(cn, "./."), score]
         candidates.append((-score, barcode, chrom, pos, "\t".join(str(x) for x in row)))
@@ -309,8 +282,8 @@ def main():
         for c in candidates:
             out.write(c[-1] + "\n")
 
-    print("%s: %d samples, %d cohort loci, %d PASS candidates; %d NDD genes, %d gnomAD-SV MEI sites"
-          % (a.cohort, n_total, len(bed_rows), len(candidates), len(ndd),
+    print("%s: %d samples, %d cohort loci, %d PASS candidates; %d gnomAD-SV MEI sites"
+          % (a.cohort, n_total, len(bed_rows), len(candidates),
              sum(len(v[0]) for v in gnomad.values())))
 
 

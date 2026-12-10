@@ -131,7 +131,7 @@ flowchart TB
         mei_family["families/**{FID}**/mei/megane/**{FID}**.**{label}**.{mei,absent}.vcf.gz"]:::of
         mei_trans["children's insertions vs parents' joint genotypes and calls (±100 bp, any class)"]
         mei_trans_out["families/**{FID}**/mei/megane/**{FID}**.**{label}**.transmission.tsv"]:::of
-        mei_score["cohort loci (±50 bp) + score (gnomAD-SV, genes, NDD)"]
+        mei_score["cohort loci (±50 bp) + score (gnomAD-SV, genes)"]
         mei_cohort["cohorts/**{cohort}**/mei/megane/**{cohort}**.**{label}**.{internal_af.bed,candidates.tsv.gz}"]:::oc
         mei_call --> mei_sample --> mei_joint --> mei_family --> mei_trans --> mei_trans_out
         mei_sample --> mei_trans
