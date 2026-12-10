@@ -80,6 +80,13 @@ LTRs) are left out, as gnomAD-SV has none of them.
     is 1 in a region of --mask (centromeres, the acrocentric short arms), where calls are
     unreliable, for every sample.
 
+    `known_pathogenic` is the ClinVar ID of each pathogenic or likely pathogenic mobile
+    element insertion of --known (modules/mei/resources/GRCh38.clinvar_pathogenic_mei.bed,
+    built by scripts/mei/build_clinvar_mei_bed) within --window bp of the insertion, of the
+    same class or of an element ClinVar names no class for, comma-separated; '.' for none.
+    It flags a known disease insertion at its exact locus, not a gene: what a gene is worth
+    is genetics-viz's question.
+
 The windows, weights and columns are those of the MELT scoring this replaces, the cohort's
 first MEI analysis, except for two terms MEGAnE has no equivalent of: MELT's breakpoint
 evidence (ASSESS) became the confidence of MEGAnE's copy number, and its gene annotation
@@ -106,7 +113,7 @@ SVTYPE_CLASS = {"SINE/Alu": "ALU", "LINE/L1": "LINE1", "Retroposon/SVA": "SVA"}
 WEIGHTS = {"gnomad": 2.0, "internal": 2.0, "genic": 1.0, "cn_conf": 0.5}
 COLUMNS = ["sample", "chrom", "pos", "mei_class", "subfamily", "subfamily_age", "gene", "transcript", "consequence",
            "location", "splice_distance", "me_strand", "orientation", "element_span", "element_length", "impact", "gnomad_af", "internal_af", "filter", "cn_conf",
-           "rescue", "gt", "transmission", "masked", "composite_score"]
+           "rescue", "gt", "transmission", "masked", "known_pathogenic", "composite_score"]
 # Most severe first
 CONSEQUENCES = ("coding", "splice_region", "utr5", "utr3", "noncoding_exon", "intron", "upstream",
                 "intergenic")
@@ -359,6 +366,29 @@ def read_mask(path):
     return mask
 
 
+def read_known(path):
+    """chrom -> sorted [(start, end, mei_class, clinvar_id)] of the known pathogenic insertions."""
+    known = {}
+    with opener(path) as fh:
+        for line in fh:
+            if not line.strip() or line.startswith("#"):
+                continue
+            f = line.rstrip("\n").split("\t")
+            known.setdefault(f[0], []).append((int(f[1]), int(f[2]), f[3], f[4]))
+    for rows in known.values():
+        rows.sort()
+    return known
+
+
+def known_near(rows, cls, pos, window):
+    """The IDs of the known insertions of class cls (or ME) within window bp of pos."""
+    ids = []
+    for start, end, k_cls, cid in rows or ():
+        if start + 1 - window <= pos <= end + window and k_cls in (cls, "ME") and cid not in ids:
+            ids.append(cid)
+    return ",".join(ids) if ids else "."
+
+
 def read_transmission(paths):
     """(child, chrom, pos, class) -> transmission, from the families' transmission tables."""
     out = {}
@@ -432,6 +462,8 @@ def main():
     ap.add_argument("--label", required=True, help="mei_label, in the input and output names")
     ap.add_argument("--gtf", required=True, help="gencode GTF, may be gzipped")
     ap.add_argument("--mask", required=True, help="BED of the regions where calls are unreliable")
+    ap.add_argument("--known", required=True,
+                    help="BED of known pathogenic insertions: chrom start end mei_class clinvar_id ...")
     ap.add_argument("--transmission-dir",
                     help="the families' transmission tables, <FID>.<label>.transmission.tsv; none when unset")
     ap.add_argument("--splice-window", type=int, default=50,
@@ -472,6 +504,7 @@ def main():
 
     index = read_gtf(a.gtf)
     mask = read_mask(a.mask)
+    known = read_known(a.known)
     tables = sorted(Path(a.transmission_dir).glob("*.%s.transmission.tsv" % a.label)) if a.transmission_dir else []
     transmission = read_transmission(tables)
     annotated = {}
@@ -505,7 +538,8 @@ def main():
                me_strand, orientation, span, length, impact,
                round(g_af, 6), round(i_af, 6), flt, cn_conf,
                rescue if isinstance(rescue, str) else ".", CN_GT.get(cn, "./."),
-               transmission.get((barcode, chrom, pos, cls), "."), is_masked, score]
+               transmission.get((barcode, chrom, pos, cls), "."), is_masked,
+               known_near(known.get(chrom), cls, pos, a.window), score]
         candidates.append((-score, barcode, chrom, pos, "\t".join(str(x) for x in row)))
     candidates.sort()
     with gzip.open(prefix + ".candidates.tsv.gz", "wt") as out:

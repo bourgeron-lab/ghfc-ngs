@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+
+# Tests build_clinvar_mei_bed offline, on made-up ClinVar answers read with --summaries:
+# each way a record is recognised as an Alu, L1 or SVA insertion, and each reason one is left out.
+
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+script="${here}/build_clinvar_mei_bed"
+work=$(mktemp -d)
+trap 'rm -rf "${work}"' EXIT
+cd "${work}"
+
+cat > make.py <<'EOF'
+import json
+N = "N" * 10
+def rec(uid, title, sig="Pathogenic", chrom="1", start=1000, stop=1001, assembly="GRCh38", gene="GENEA"):
+    return {"uid": str(uid), "accession": "VCV%09d" % uid, "title": title,
+            "germline_classification": {"description": sig}, "genes": [{"symbol": gene}],
+            "variation_set": [{"variation_loc": [
+                {"status": "current", "assembly_name": assembly, "chr": chrom, "start": str(start), "stop": str(stop)}]}]}
+alu_5 = "GGCCGGGCGCGGTGGCTCACGCCTGTAATCCCAGCACTTTGGGAGG"
+alu_rc = "CCTCGTGATCCGCCCGCCTCGGCCTCCCAAAGTGCTGGGATTACAGGCGTGAGCCACCGCGCCCGGCC"
+l1 = "TATAAATCATGCTGCTATAAAGACACATGCACACGTATGTTTATTGCGGCACTATTCACAATAGCAAAGACT"
+sva = "GCTCCCTCTCCCTCTCCCTCTCCCTCTCCCTCTCCCTCTCCCT"
+other = "ACGTTGCAAGCTTGACCTAGGATCCGATCGTACGATCGGATCCATGCATGCAGTCAGTCGATGCATCGATCG"
+records = [
+    rec(1, "NM_1.1(GENEA):c.58_59insALU", chrom="2", start=500, stop=501),
+    rec(2, "NM_1.1(GENEA):c.10_11insL1 (p.X)", sig="Likely pathogenic"),
+    rec(3, "NM_1.1(GENEA):c.10_11insLINE1", chrom="X", start=20, stop=21),
+    rec(4, "NC_000001.11:g.30_31insSVA", start=30, stop=31),
+    rec(5, "NM_1.1(GENEA):c.5_6ins[PX000001.1:g.1_282]", start=50, stop=51),
+    rec(6, "NM_1.1(GENEA):c.5_6ins[QB000002.1:g.1_3072]", start=60, stop=61),
+    rec(7, "NM_1.1(GENEA):c.5_6ins[U000003.1:g.1_900]", start=70, stop=71),
+    rec(8, "NM_1.1(GENEA):c.7_8ins" + "T" * 20 + N + alu_rc, start=80, stop=81),
+    rec(9, "NM_1.1(GENEA):c.7_8ins" + alu_5 + N + "A" * 22, start=90, stop=91),
+    rec(10, "NM_1.1(GENEA):c.7_8ins" + l1 + N + "A" * 20, chrom="10", start=100, stop=101),
+    rec(11, "NM_1.1(GENEA):c.7_8ins" + sva + N + "A" * 21, start=110, stop=111),
+    rec(12, "NM_1.1(GENEA):c.7_8ins" + "T" * 20 + N + other, start=120, stop=121),
+    rec(13, "NM_1.1(GENEA):c.7_8ins" + other, start=130, stop=131),
+    rec(14, "NM_1.1(GENEA):c.7_8insALU", sig="Conflicting classifications of pathogenicity", start=140, stop=141),
+    rec(15, "NM_1.1(GENEA):c.7_8insALU", sig="Uncertain significance", start=150, stop=151),
+    rec(16, "NM_1.1(GENEA):c.7_8insALU", assembly="GRCh37", start=160, stop=161),
+    rec(17, "NG_1.1:g.(1000_9000)insLINE", start=1000, stop=9000),
+    rec(18, "NM_1.1(L1CAM):c.2475_2479del (p.Asn825fs)", start=180, stop=184, gene="L1CAM"),
+    rec(19, "NM_1.1(GENEA):c.7_8insAlu", sig="Pathogenic/Likely pathogenic", start=190, stop=191),
+    rec(20, "NM_1.1(GENEA):c.7_8insALU", sig="Pathogenic/Likely benign", start=200, stop=201),
+]
+records.append(dict(records[0]))  # the same record from both queries, kept once
+titles = {"PX000001.1": "Homo sapiens isolate X SINE AluYa5, complete sequence",
+          "QB000002.1": "Homo sapiens isolate Y retrotransposon SVA, complete sequence",
+          "U000003.1": "Human BRCA1 pseudogene, exons 1a, 1b, and 2"}
+json.dump({"date": "2026-01-01", "records": records, "accession_titles": titles}, open("summaries.json", "w"))
+EOF
+python3 make.py
+
+fail=0
+check() {
+    if eval "$2"; then printf '  ok    %s\n' "$1"; else printf '  FAIL  %s\n' "$1"; fail=1; fi
+}
+
+"${script}" --summaries summaries.json --out known.bed > run.log 2>&1 || { cat run.log; exit 1; }
+# line <clinvar uid>: the BED line of that record, tab-joined
+line() { awk -F'\t' -v id="$(printf 'VCV%09d' "$1")" '$5 == id' known.bed; }
+
+check "a token names the class, whatever its case" \
+    '[ "$(line 1)" = "chr2	499	501	ALU	VCV000000001	Pathogenic	GENEA" ] && [ "$(line 19 | cut -f4)" = "ALU" ]'
+check "L1 and LINE1 tokens are LINE1; likely pathogenic is kept" \
+    '[ "$(line 2 | cut -f4,6)" = "LINE1	Likely_pathogenic" ] && [ "$(line 3 | cut -f1,4)" = "chrX	LINE1" ]'
+check "an SVA token" '[ "$(line 4 | cut -f4)" = "SVA" ]'
+check "an accession's GenBank title names the class" '[ "$(line 5 | cut -f4)" = "ALU" ] && [ "$(line 6 | cut -f4)" = "SVA" ]'
+check "an accession of no element is left out" '[ -z "$(line 7)" ]'
+check "an Alu sequence on either strand" '[ "$(line 8 | cut -f4)" = "ALU" ] && [ "$(line 9 | cut -f4)" = "ALU" ]'
+check "an L1 3-prime end" '[ "$(line 10 | cut -f4)" = "LINE1" ]'
+check "SVA hexamers" '[ "$(line 11 | cut -f4)" = "SVA" ]'
+check "a poly(T) end next to an N run is an element of no named class" '[ "$(line 12 | cut -f4)" = "ME" ]'
+check "a long insertion of no element is left out" '[ -z "$(line 13)" ]'
+check "conflicting, uncertain and benign-mixed classifications are left out" \
+    '[ -z "$(line 14)" ] && [ -z "$(line 15)" ] && [ -z "$(line 20)" ]'
+check "no GRCh38 location, or one wider than --max-span, is left out" '[ -z "$(line 16)" ] && [ -z "$(line 17)" ]'
+check "a gene named L1CAM is no L1 insertion" '[ -z "$(line 18)" ]'
+check "a record from both queries is written once" '[ "$(grep -c VCV000000001 known.bed)" -eq 1 ]'
+check "sorted by chromosome in karyotype order, then position" \
+    '[ "$(grep -v "^#" known.bed | cut -f1 | uniq | tr "\n" " ")" = "chr1 chr2 chr10 chrX " ] && [ "$(grep "^chr1	" known.bed | cut -f2 | sort -n -c && echo sorted)" = "sorted" ]'
+check "the header carries the date of the ClinVar answers" 'head -1 known.bed | grep -q "as of 2026-01-01"'
+check "the summary counts each class" 'grep -q "^12 insertions: ALU 5, LINE1 3, ME 1, SVA 3, imprecise location 1, no GRCh38 location 1$" run.log'
+
+if [ "${fail}" -ne 0 ]; then
+    echo "build_clinvar_mei_bed: FAILURES"
+    exit 1
+fi
+echo "build_clinvar_mei_bed: all checks passed"

@@ -14,7 +14,7 @@ process MEI_COHORT {
   The gnomAD-SV mobile element sites are read with bcftools, then mei_cohort_score
   chains every sample's PASS sites into cohort loci with their carrier frequency, gives
   every PASS insertion its consequence on the gencode transcripts and its child's
-  transmission, and ranks them by its composite score; see the script's docstring. Both
+  transmission and any known pathogenic insertion at its locus, and ranks them by its composite score; see the script's docstring. Both
   depend on the whole cohort, so the table is rebuilt whenever a sample is (re)called, and
   when a family is joint-called again, which can change its transmission.
 
@@ -32,6 +32,8 @@ process MEI_COHORT {
     The gencode GTF
   mask : path
     BED of the regions where calls are unreliable
+  known : path
+    BED of ClinVar's pathogenic mobile element insertions
   label : val
     mei_label, identifying the calls in input and output file names
   cohort_score : path
@@ -52,7 +54,7 @@ process MEI_COHORT {
 
   input:
   // In their own directory, so that a sample named after the cohort cannot collide with an output
-  tuple val(cohort_name), path(vcfs, stageAs: 'input_vcfs/*'), path(transmissions, stageAs: 'transmission/*'), path(gnomad_sv), path(gtf), path(mask), val(label), path(cohort_score)
+  tuple val(cohort_name), path(vcfs, stageAs: 'input_vcfs/*'), path(transmissions, stageAs: 'transmission/*'), path(gnomad_sv), path(gtf), path(mask), path(known), val(label), path(cohort_score)
 
   output:
   tuple val(cohort_name), path("${prefix}.internal_af.bed"), path("${prefix}.candidates.tsv.gz"), emit: tables
@@ -78,6 +80,7 @@ process MEI_COHORT {
       --label ${label} \\
       --gtf ${gtf} \\
       --mask ${mask} \\
+      --known ${known} \\
       --transmission-dir transmission \\
       --gnomad gnomad_mei.tsv
   """
