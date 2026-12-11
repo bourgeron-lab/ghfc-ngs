@@ -384,7 +384,7 @@ the command line. Every entry must be one of these twenty:
 | `cnv_panel` | A versioned control panel, per-bin median and MAD of the controls' normalised coverage, built once from a dedicated controls cohort |
 | `svengers` | SVengers' evidence store and raw CNV/SV calls per sample, from the CRAM, the 1 kb depth bedgraphs and the VAF bedgraph, plus each sample's every-MAPQ depth bedgraph |
 | `sampleqc` | Relatedness (IBS0, IBS2, KING kinship) against the pedigree within each family and between families, sex and sex-chromosome karyotype, and Mendelian errors, as per-family and cohort tables of flags |
-| `genomeqc` | What kind of DNA and library each sample is: EBV genomes per cell (cell lines), read length and PCR (`seq_class`), the sequencing platform, runs and flowcells (from the read names), duplicates, mismatches, insert size and indels in the alignments, from each CRAM's chr20; each member's SNV and indel profile from the family BCF; per sample, per family and per cohort with flags against each `seq_class` |
+| `genomeqc` | What kind of DNA and library each sample is: EBV genomes per cell (cell lines), read length and PCR (`seq_class`), the sequencing platform, runs and flowcells (from the read names), duplicates, mismatches, insert size and indels in the alignments, from each CRAM's chr20; the share of the CRAM in unplaced reads (non-human DNA), from its index; each member's SNV and indel profile from the family BCF; per sample, per family and per cohort with flags against each `seq_class` |
 | `mito` | Mitochondrial DNA: each sample's chrM variants with their heteroplasmy level, haplogroup, mtDNA mixture and copy number from its CRAM (gnomAD's Mutect2 recipe), each family's maternal lineage and transmission of every variant from mother to child, and the cohort's samples, sites and artefacts |
 | `denovo` | Evidence on every de novo candidate of the Wombat de novo table: region masks, clusters, a pileup of every family member (parental and sibling reads, mosaic child, strand, read quality), parent of origin with Unfazed, and a per-child count against the callable genome, per family and per cohort with recurrence |
 | `freq` | Cohort allele frequencies with denominators: each sample's callable mask from its gVCF, each family's counts at its rare variants, and the cohort's accumulators (counts, a per-base AN array, a sites table), updated by what changed rather than rebuilt |
@@ -1178,6 +1178,15 @@ hundreds of extra de novo calls, and culture can make CNVs and isodisomies of it
   read names keep the unit in every CRAM of the pipeline, realigned ones included, whose `@RG`
   carries only the barcode. Read once, apart from the metrics, so a sample measured before the
   units existed gets them alone.
+- **Per sample, its unplaced reads:** `samples/{S1}/{S2}/<ID>/qc/genomeqc/<ID>.<label>.unmapped.tsv`.
+  From the CRAM index alone, not the CRAM: the `.crai` lists every slice with its reference,
+  `-1` for the reads placed nowhere (both mates unmapped), and its size in bytes. One row:
+  `slices`, `unplaced_slices`, `bytes`, `unplaced_bytes` and `unplaced_byte_share`, which
+  non-human DNA raises (the oral bacteria of a saliva sample). It is a share of bytes, not of
+  reads: unplaced reads compress worse than aligned ones, so a genome with 12.9% of its reads
+  unmapped had 31.8% of its bytes unplaced, and one with 0.17% had 0.29% (`samtools idxstats`,
+  which reads the whole CRAM, 17 GB per 30x genome). It ranks genomes as the read share does,
+  in milliseconds. Read once, like the units.
 - **Per family:** `families/{S1}/{S2}/<FID>/qc/<FID>.<label>.{variants,inputs}.tsv`, for a
   family with a BCF. One row per member, from its autosomal non-reference genotypes of GQ ≥ 20
   and DP ≥ 10: heterozygous and homozygous SNVs and their ratio, Ti/Tv, the SNVs private to the
@@ -1188,7 +1197,7 @@ hundreds of extra de novo calls, and culture can make CNVs and isodisomies of it
   the whole family only, hence a pass of the step's own.
 - **Per cohort:** `cohorts/<cohort_name>/qc/<cohort_name>.<label>.{samples,flags,inputs}.tsv`:
   every sample's metrics and its members' row, its `family_id`, `library`, `dna_source`,
-  `seq_class`, its platform columns (below), `read_indels_per_kb_adj` (see `READ_INDEL_EXCESS`),
+  `seq_class`, its platform columns (below), `unplaced_bytes` and `unplaced_byte_share`, `read_indels_per_kb_adj` (see `READ_INDEL_EXCESS`),
   `het_low_gq_share_adj` and `het_low_gq_share_expected` (see `LOW_GQ_HET_EXCESS`) and `flags`,
   and one row per flag (`sample, family_id, seq_class, flag, severity, evidence`).
 - **Platform.** From the units: `platform`, the platform holding most reads, or `mixed` when a
@@ -1231,6 +1240,7 @@ hundreds of extra de novo calls, and culture can make CNVs and isodisomies of it
   | `TITV_OUTLIER` | medium | Ti/Tv 5 scaled MADs under the class |
   | `LOW_VAF_HET_EXCESS` | medium | the share of heterozygotes under 0.3 of the reads, less the share a true heterozygote gives at the same depths (binomial at each call's depth), 5 scaled MADs over the class: heavy contamination, mosaicism. The share alone follows depth, so it flagged the lowest-depth genomes, whose low-fraction heterozygotes were inherited. Contamination of a few percent is `sampleqc`'s CHARR: its alleles are too rare in the reads to be called heterozygous |
   | `LOW_GQ_HET_EXCESS` | medium | the share of heterozygous SNVs with GQ under 20 at least 1.25 times what the genome's heterozygotes, depth and platform give, and 5 scaled MADs over the class: heterozygous calls lost to the GQ filter, as in three 100 bp genomes of one family (het/hom 0.6-0.9 against about 1.5, their hets of mean GQ about 20 at 65x), or a contaminated genome. Three things move the share with sound calls (3,310 rl150 genomes of GHFC-GRCh38): the heterozygotes, since every genome has about as many low-GQ calls from paralogous and mismapped reads, so the share rises as the real heterozygotes get fewer (runs of homozygosity, ancestry); depth, in a U, lowest at 35-45x and up to 0.060-0.076 at 60-70x against about 0.050; and the platform, NovaSeq 6000 0.003 under HiSeq X and NovaSeq X. A robust (Huber) regression within the class fits the share on 1 / the heterozygotes of DP >= 10 whatever their GQ, depth over the class's median and its square, and one indicator per platform of 20 genomes or more, as many terms as the class has samples for (10 per term); a term of the wrong sign is dropped. `het_low_gq_share_expected` is the fit, and `het_low_gq_share_adj`, the tested value, the share times the class's median fit over the genome's. The class's spread is narrow (a scaled MAD of 0.0016 on 0.050), so 5 MADs alone is a 16% excess, which a 67x genome or a HiSeq X sub-batch reaches with sound calls; hence the 1.25. On a cohort of 2,672 genomes the flags came from 58 to 18, all flagged before, no other flag moving; over the six cohorts of GHFC-GRCh38, from 93 to 22; and the genome with 944 Mb in runs of homozygosity (issue #69) is no longer flagged. A sample without a family table is not tested |
+  | `UNMAPPED_EXCESS` | medium | the share of the CRAM's bytes in unplaced reads 5 scaled MADs over the genomes of its class and platform, and at least 2 times their median: non-human DNA, such as the oral bacteria of a saliva sample. The share differs by sequencing batch with no contamination at all (CANDY_mpx medians: 0.0021 NovaSeq X, 0.0098 HiSeq X, 0.046 HiSeq 2000/2500; the CRAM's compression differs too), so a platform with 20 genomes or more in the class is its own reference, and a smaller one is compared with the whole class. On the 522 genomes of CANDY_mpx (2026-12-11): 32 NovaSeq X genomes at 2.6 to 285 times their median, 26 of them over 20 times, and 9 HiSeq X genomes at 4.3 to 8 times; no other flag moved. A sample without the table is not tested |
   | `MIXED_PLATFORM` | low | reads from two platforms, the second holding 10% of them or more. None of 4,167 GHFC-GRCh38 genomes, 2026-12-02 |
   | `MIXED_READ_LENGTH` | low | 10% to 90% of the reads in units whose longest read is under 125 bp: a 100 bp genome topped up with 150 bp units, or the reverse, which `seq_class` (from the longest read) puts in `rl150` |
   | `INDEL_PROFILE_OUTLIER` | medium | the share of 1 bp indels, the share in tandem repeats and homopolymers, or the insertion/deletion ratio 5 scaled MADs away from the class, either side: a library or calling problem changes what the indels are, where ancestry mostly changes how many there are |
@@ -1238,9 +1248,9 @@ hundreds of extra de novo calls, and culture can make CNVs and isodisomies of it
 - **What reruns.** The label is the cache for the sample tables. A family is redone when its
   `inputs.tsv` (its pedigree rows, the TR BED's name and the version of the table's columns) changes, or when its BCF is called in
   the run or is newer than its table. The cohort is redone when any sample or family is, when
-  one is added or removed, when a sample's units are read, or when `genomeqc_sample_info` or the
+  one is added or removed, when a sample's units or unplaced reads are read, or when `genomeqc_sample_info` or the
   flag rules (the checksum of `genomeqc_tables`, which holds the platform rules) change. A member
-  with no CRAM has no sample table and no units.
+  with no CRAM has no sample table, no units and no unplaced reads table.
 
 ### Mitochondrial DNA
 

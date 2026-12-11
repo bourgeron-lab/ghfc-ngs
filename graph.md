@@ -178,12 +178,15 @@ flowchart TB
         gqc_sample["samples/**{barcode}**/qc/genomeqc/**{barcode}**.**{label}**.{tsv,stats.txt}"]:::os
         gqc_units_call["samtools view chr20:30-31Mb read names + genomeqc_tables units"]
         gqc_units["samples/**{barcode}**/qc/genomeqc/**{barcode}**.**{label}**.units.tsv"]:::os
+        gqc_unmapped_call["genomeqc_tables unmapped (CRAM index: unplaced bytes)"]
+        gqc_unmapped["samples/**{barcode}**/qc/genomeqc/**{barcode}**.**{label}**.unmapped.tsv"]:::os
         gqc_family_call["genomeqc_tables family (SNV and indel profile per member)"]
         gqc_family["families/**{FID}**/qc/**{FID}**.**{label}**.{variants,inputs}.tsv"]:::of
         gqc_cohort_call["genomeqc_tables cohort (seq_class, platform, CELL_LINE, outliers of the class)"]
         gqc_cohort["cohorts/**{cohort}**/qc/**{cohort}**.**{label}**.{samples,flags,inputs}.tsv"]:::oc
         gqc_sample_call --> gqc_sample --> gqc_cohort_call --> gqc_cohort
         gqc_units_call --> gqc_units --> gqc_cohort_call
+        gqc_unmapped_call --> gqc_unmapped --> gqc_cohort_call
         gqc_family_call --> gqc_family --> gqc_cohort_call
     end
 

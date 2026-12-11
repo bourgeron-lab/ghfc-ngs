@@ -2,7 +2,7 @@
 
 """Genome QC: what kind of DNA and library each sample is, beside sampleqc's relatedness and sex.
 
-Four subcommands, one for each process of the genomeqc step. Python 3.8 or newer, standard
+Five subcommands, one for each process of the genomeqc step. Python 3.8 or newer, standard
 library only; bcftools on the PATH for family.
 
 sample
@@ -31,6 +31,18 @@ units
     - sra: names rewritten by SRA (SRR...), nothing to read;
     - none: anything else.
     One row of name_format none and 0 reads when the window has no reads.
+
+unmapped
+    One sample's unplaced reads (both mates unmapped, sorted after every contig), from its CRAM
+    index alone (GENOMEQC_UNMAPPED): the .crai lists every slice with its reference (-1 for the
+    unplaced reads) and its size in bytes. Writes <out>: one row, with the slices and bytes, those
+    of the unplaced reads and their share of the bytes. Non-human DNA raises it: the oral bacteria
+    of a saliva sample, other contamination. It is a share of bytes, not reads: unplaced reads
+    compress worse than reads aligned to the reference, so 12.9% of a genome's reads held 31.8% of
+    its bytes, and 0.17% held 0.29% (idxstats, which reads the whole CRAM, 2026-12-11). It ranks
+    genomes as the read share does, and the CRAM's compression (version, quality binning) differs
+    by batch, so it is tested within a platform. Reading the index takes milliseconds;
+    samtools idxstats read 17 GB per 30x genome on Maestro.
 
 family
     One family, from its norm.bcf. Writes <out>: one row per member, on the autosomes, counting
@@ -96,6 +108,15 @@ Flags (column flags of samples.tsv; '.' when none). Report only: nothing is filt
     EBV_TRACE (low)
         EBV_TRACE or more, under EBV_CELL_LINE: EBV DNA in blood or saliva, or a trace of
         cell-line DNA
+    UNMAPPED_EXCESS (medium)
+        share of the CRAM's bytes in unplaced reads MAD_K scaled MADs above the genomes of its
+        class and platform, and at least UNMAPPED_MIN_EXCESS times their median: non-human DNA,
+        such as the oral bacteria of a saliva sample. The share differs between sequencing
+        batches with no contamination at all (on CANDY_mpx, medians of 0.0021 on NovaSeq X, 0.0098
+        on HiSeq X, 0.046 on HiSeq 2000/2500), so a platform of MIN_CLASS genomes or more in the
+        class is its own reference; a smaller one is compared with the whole class. On the 522
+        genomes of CANDY_mpx (2026-12-11) it flagged 32 NovaSeq X genomes at 2.6 to 285 times
+        their median, 26 of them over 20 times, and 9 HiSeq X genomes at 4.3 to 8 times
     LOW_DEPTH (medium)
         chr20 depth below MIN_DEPTH, or MAD_K scaled MADs below its class
     HIGH_DUPLICATES (medium)
@@ -161,6 +182,7 @@ Flags (column flags of samples.tsv; '.' when none). Report only: nothing is filt
 
 import argparse
 import csv
+import gzip
 import math
 import os
 import re
@@ -190,6 +212,8 @@ HUBER_K = 1.345
 HUBER_ROUNDS = 50
 # Read length classes: rl100 below, rl150 at or above
 SHORT_READS = 125
+# UNMAPPED_EXCESS also needs the share of bytes this many times the median of its class and platform
+UNMAPPED_MIN_EXCESS = 2.0
 # LOW_GQ_HET_EXCESS also needs the share this far above its fit (0.25: 1.25 times it)
 LOW_GQ_MIN_EXCESS = 0.25
 # Samples per term of the low-GQ fit
@@ -231,19 +255,23 @@ FAMILY_COLUMNS = [
     "low_vaf_het_expected", "low_vaf_het_excess", "het_low_gq_share",
     "n_indel", "ins_del_ratio", "indel_1bp_share", "ins_over_10bp_share", "indel_tr_share",
 ]
+UNMAPPED_COLUMNS = ["sample", "slices", "unplaced_slices", "bytes", "unplaced_bytes", "unplaced_byte_share"]
 UNIT_COLUMNS = ["sample", "name_format", "instrument", "run", "flowcell", "lane", "reads", "share", "read_length"]
 PLATFORM_COLUMNS = ["platform", "platforms", "centre", "batch", "name_format", "n_runs", "n_flowcells",
                     "instruments", "short_read_share"]
 COHORT_COLUMNS = (["sample", "family_id", "seq_class", "library", "dna_source"] + PLATFORM_COLUMNS +
-                  SAMPLE_COLUMNS[1:] + FAMILY_COLUMNS[2:] +
+                  SAMPLE_COLUMNS[1:] + UNMAPPED_COLUMNS[4:] + FAMILY_COLUMNS[2:] +
                   ["read_indels_per_kb_adj", "het_low_gq_share_adj", "het_low_gq_share_expected", "flags"])
 # The columns a test's evidence gives beside an adjusted value
 EVIDENCE_COLUMNS = {
     "read_indels_per_kb_adj": ["read_indels_per_kb", "n_indel"],
     "het_low_gq_share_adj": ["het_low_gq_share", "het_low_gq_share_expected", "n_snv_het", "chr20_depth", "platform"],
+    "unplaced_byte_share": ["unplaced_bytes"],
 }
 # A test's own minimum distance from the class median, as a share of it (MIN_RELATIVE otherwise)
-TEST_MIN_RELATIVE = {"het_low_gq_share_adj": LOW_GQ_MIN_EXCESS}
+TEST_MIN_RELATIVE = {"het_low_gq_share_adj": LOW_GQ_MIN_EXCESS, "unplaced_byte_share": UNMAPPED_MIN_EXCESS - 1.0}
+# Tests made within the class's genomes of one platform, where it has MIN_CLASS of them
+TEST_BY_PLATFORM = {"unplaced_byte_share"}
 FLAG_COLUMNS = ["sample", "family_id", "seq_class", "flag", "severity", "evidence"]
 
 # (column, side, flag): the tests made within a seq_class. side is 'high', 'low' or 'both'.
@@ -259,6 +287,7 @@ CLASS_TESTS = [
     ("insert_median", "low", "SHORT_INSERT"),
     ("ti_tv", "low", "TITV_OUTLIER"),
     ("low_vaf_het_excess", "high", "LOW_VAF_HET_EXCESS"),
+    ("unplaced_byte_share", "high", "UNMAPPED_EXCESS"),
     ("het_low_gq_share_adj", "high", "LOW_GQ_HET_EXCESS"),
     ("indel_1bp_share", "both", "INDEL_PROFILE_OUTLIER"),
     ("indel_tr_share", "both", "INDEL_PROFILE_OUTLIER"),
@@ -403,6 +432,34 @@ def cmd_sample(args):
     if row["chr20_reads"] is None:
         die(f"{args.barcode}: no chr20 read count in {args.counts}")
     write_tsv(args.out, SAMPLE_COLUMNS, [row])
+
+
+# ---------------------------------------------------------------------------------------------
+# unmapped
+# ---------------------------------------------------------------------------------------------
+
+def unmapped_row(barcode, path):
+    """Slices and bytes of a CRAM index, all and those of the unplaced reads (reference -1)."""
+    slices = unplaced_slices = size = unplaced = 0
+    opener = gzip.open if open(path, "rb").read(2) == b"\x1f\x8b" else open
+    with opener(path, "rt") as fh:
+        for line in fh:
+            fields = line.split()
+            if len(fields) < 6:
+                continue
+            slices += 1
+            size += int(fields[5])
+            if fields[0] == "-1":
+                unplaced_slices += 1
+                unplaced += int(fields[5])
+    if not slices or not size:
+        die(f"{barcode}: no slices in {path}")
+    return {"sample": barcode, "slices": slices, "unplaced_slices": unplaced_slices, "bytes": size,
+            "unplaced_bytes": unplaced, "unplaced_byte_share": f"{unplaced / size:.6f}"}
+
+
+def cmd_unmapped(args):
+    write_tsv(args.out, UNMAPPED_COLUMNS, [unmapped_row(args.barcode, args.crai)])
 
 
 # ---------------------------------------------------------------------------------------------
@@ -868,23 +925,53 @@ def class_flags(rows):
             values = [(r, v) for r, v in values if v is not None]
             if len(values) < MIN_CLASS:
                 continue
-            med = statistics.median(v for _, v in values)
-            mad = 1.4826 * statistics.median(abs(v - med) for _, v in values)
-            if mad <= 0:
-                continue
-            min_relative = TEST_MIN_RELATIVE.get(column, MIN_RELATIVE)
-            for r, v in values:
-                z = (v - med) / mad
-                if abs(v - med) < min_relative * abs(med):
-                    continue
-                if (side == "high" and z >= MAD_K) or (side == "low" and z <= -MAD_K) or \
-                        (side == "both" and abs(z) >= MAD_K):
-                    extra = EVIDENCE_COLUMNS.get(column, [])
-                    raw = (" (" + ", ".join(f"{c} {fmt(r.get(c)) if r.get(c) not in (None, '') else '.'}"
-                                            for c in extra) + ")") if extra else ""
-                    out.append((r["sample"], flag,
-                                f"{column} {fmt(v)}{raw} against a {cls} median of {fmt(med)} ({z:+.1f} scaled "
-                                f"MADs, {len(values)} samples)"))
+            for group, tested, reference in test_groups(cls, column, values):
+                out.extend(outliers(column, side, flag, group, tested, reference))
+    return out
+
+
+def test_groups(cls, column, values):
+    """(name, tested, reference) groups of (row, value) pairs for one test within a class.
+
+    The class as a whole, or for a test of TEST_BY_PLATFORM, each platform of MIN_CLASS genomes or
+    more against itself and the other genomes against the whole class.
+    """
+    if column not in TEST_BY_PLATFORM:
+        return [(cls, values, values)]
+    by_platform = {}
+    for r, v in values:
+        by_platform.setdefault(r.get("platform") or ".", []).append((r, v))
+    groups, rest = [], []
+    for platform, pairs in sorted(by_platform.items()):
+        if platform not in (".", "mixed", "unknown") and len(pairs) >= MIN_CLASS:
+            groups.append((f"{cls} {platform}", pairs, pairs))
+        else:
+            rest.extend(pairs)
+    if rest:
+        groups.append((cls, rest, values))
+    return groups
+
+
+def outliers(column, side, flag, group, tested, reference):
+    """(sample, flag, evidence) for the tested pairs MAD_K scaled MADs from the reference's median."""
+    out = []
+    med = statistics.median(v for _, v in reference)
+    mad = 1.4826 * statistics.median(abs(v - med) for _, v in reference)
+    if mad <= 0:
+        return out
+    min_relative = TEST_MIN_RELATIVE.get(column, MIN_RELATIVE)
+    for r, v in tested:
+        z = (v - med) / mad
+        if abs(v - med) < min_relative * abs(med):
+            continue
+        if (side == "high" and z >= MAD_K) or (side == "low" and z <= -MAD_K) or \
+                (side == "both" and abs(z) >= MAD_K):
+            extra = EVIDENCE_COLUMNS.get(column, [])
+            raw = (" (" + ", ".join(f"{c} {fmt(r.get(c)) if r.get(c) not in (None, '') else '.'}"
+                                    for c in extra) + ")") if extra else ""
+            out.append((r["sample"], flag,
+                        f"{column} {fmt(v)}{raw} against a {group} median of {fmt(med)} ({z:+.1f} scaled "
+                        f"MADs, {len(reference)} samples)"))
     return out
 
 
@@ -920,10 +1007,15 @@ def cmd_cohort(args):
     for path in tables(args.units):
         for row in read_tsv(path)[1]:
             units.setdefault(row["sample"], []).append(row)
+    unmapped = {}
+    for path in tables(args.unmapped):
+        for row in read_tsv(path)[1]:
+            unmapped[row["sample"]] = {k: row.get(k) for k in UNMAPPED_COLUMNS[4:]}
     rows = []
     for sample in sorted(set(samples) | set(members)):
         row = {"sample": sample}
         row.update(samples.get(sample, {}))
+        row.update(unmapped.get(sample, {}))
         row.update(info.get(sample, {}))
         fam = members.get(sample)
         if fam:
@@ -1002,6 +1094,12 @@ def main():
     p.add_argument("--out", required=True)
     p.set_defaults(func=cmd_units)
 
+    p = sub.add_parser("unmapped")
+    p.add_argument("--barcode", required=True)
+    p.add_argument("--crai", required=True, help="the sample's CRAM index, gzipped or not")
+    p.add_argument("--out", required=True)
+    p.set_defaults(func=cmd_unmapped)
+
     p = sub.add_parser("family")
     p.add_argument("--family", required=True)
     p.add_argument("--bcf", required=True, help="the family's norm.bcf, indexed")
@@ -1014,6 +1112,7 @@ def main():
     p.add_argument("--families", nargs="*", default=[], help="the family tables, or directories of them")
     p.add_argument("--pedigree", default=None, help="the cohort's pedigree, for the family of each sample")
     p.add_argument("--units", nargs="*", default=[], help="the units tables, or directories of them")
+    p.add_argument("--unmapped", nargs="*", default=[], help="the unmapped tables, or directories of them")
     p.add_argument("--sample-info", default=None,
                    help="sample information table: sample, and any of library, dna_source, platform, centre, batch")
     p.add_argument("--out-prefix", required=True)

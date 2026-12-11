@@ -3,12 +3,14 @@
  * Measures what kind of DNA and library each sample is, from its CRAM: EBV and mtDNA copies per
  * cell, read length, duplicates, mismatches, insert size and indels in the alignments
  * Reads which sequencing units (instrument, run, flowcell, lane) its reads come from
+ * Measures the share of its CRAM in unplaced reads, which non-human DNA raises
  * Profiles each family member's SNVs and indels from the family BCF
  * Gathers them for the cohort, gives each sample its seq_class (read length, PCR) and platform,
  * and flags the cell lines and the outliers of their class
  *
  * A sample is measured once, when its table is missing, and its units read once, when their
- * table is missing, so the samples measured before the units existed get them alone. Rebuilds a family when its inputs
+ * table is missing, so the samples measured before the units existed get them alone; the same
+ * for the unmapped reads. Rebuilds a family when its inputs
  * snapshot - its pedigree rows and the TR BED - is not the one on disk, or when its BCF is
  * called in this run or is newer than its table, and the cohort when any sample or family is
  * redone or its snapshot changes
@@ -17,6 +19,7 @@
 // Include modules
 include { GENOMEQC_SAMPLE } from '../modules/genomeqc/genomeqc_sample'
 include { GENOMEQC_UNITS } from '../modules/genomeqc/genomeqc_units'
+include { GENOMEQC_UNMAPPED } from '../modules/genomeqc/genomeqc_unmapped'
 include { GENOMEQC_FAMILY } from '../modules/genomeqc/genomeqc_family'
 include { GENOMEQC_COHORT } from '../modules/genomeqc/genomeqc_cohort'
 
@@ -57,6 +60,14 @@ workflow GENOMEQC {
     )
     new_units = GENOMEQC_UNITS.out.units
 
+    GENOMEQC_UNMAPPED(
+        cram_files
+            .filter { barcode, _cram, _crai -> barcode in gq.unmapped_needed }
+            .unique { barcode, _cram, _crai -> barcode }
+            .map { barcode, _cram, crai -> tuple(barcode, crai, label, tables_script) }
+    )
+    new_unmapped = GENOMEQC_UNMAPPED.out.unmapped
+
     // =====================================================================
     // Step 2: Each family with a BCF
     // =====================================================================
@@ -80,6 +91,7 @@ workflow GENOMEQC {
         // Units for the samples with a table or a CRAM; one measured before the units existed and
         // whose CRAM is gone has none, and is gathered without them
         def all_units = ((gq.units_existing + gq.units_needed) as Set).intersect(all_samples)
+        def all_unmapped = ((gq.unmapped_existing + gq.unmapped_needed) as Set).intersect(all_samples)
         def all_families = gq.snapshots.keySet()
         def pedigree = file(RunContext.state.pedigree_file.toString())
 
@@ -94,6 +106,11 @@ workflow GENOMEQC {
                 .map { barcode, units -> tuple('units', barcode, [units]) })
             .concat(channel.fromList((all_units - gq.units_needed).collect { barcode ->
                 tuple('units', barcode, [genomeqcUnitsTable(barcode)]) }))
+            .concat(new_unmapped
+                .filter { barcode, _unmapped -> barcode in all_samples }
+                .map { barcode, unmapped -> tuple('unmapped', barcode, [unmapped]) })
+            .concat(channel.fromList((all_unmapped - gq.unmapped_needed).collect { barcode ->
+                tuple('unmapped', barcode, [genomeqcUnmappedTable(barcode)]) }))
             .concat(new_family_tables
                 .map { fid, variants, _inputs -> tuple('family', fid, [variants]) })
             .concat(channel.fromList((all_families - gq.need_family).collect { fid ->
@@ -101,7 +118,8 @@ workflow GENOMEQC {
             .toList()
             .filter { rows ->
                 def missing = (all_samples - genomeqcIdsOf(rows, 'sample')) + (all_families - genomeqcIdsOf(rows, 'family')) +
-                    (all_units - genomeqcIdsOf(rows, 'units')).collect { barcode -> "${barcode} (units)".toString() }
+                    (all_units - genomeqcIdsOf(rows, 'units')).collect { barcode -> "${barcode} (units)".toString() } +
+                    (all_unmapped - genomeqcIdsOf(rows, 'unmapped')).collect { barcode -> "${barcode} (unmapped)".toString() }
                 if (missing) {
                     log.warn "Skipping the cohort's genome QC: nothing for ${missing.sort().take(20).join(', ')}${missing.size() > 20 ? ' and others' : ''}"
                     return false
@@ -113,6 +131,7 @@ workflow GENOMEQC {
                       rows.findAll { row -> row[0] == 'sample' }.collectMany { row -> row[2] },
                       rows.findAll { row -> row[0] == 'family' }.collectMany { row -> row[2] },
                       rows.findAll { row -> row[0] == 'units' }.collectMany { row -> row[2] },
+                      rows.findAll { row -> row[0] == 'unmapped' }.collectMany { row -> row[2] },
                       pedigree, sample_info, gq.cohort_snapshot, label, tables_script)
             }
 
@@ -125,6 +144,7 @@ workflow GENOMEQC {
     emit:
     sample_tables = new_samples
     units_tables = new_units
+    unmapped_tables = new_unmapped
     family_tables = new_family_tables
     cohort_tables = cohort_tables_output
 }
@@ -136,6 +156,10 @@ def genomeqcSampleTable(barcode) {
 
 def genomeqcUnitsTable(barcode) {
     return file("${Sharding.getSampleDir(params.data, barcode)}/qc/genomeqc/${barcode}.${params.genomeqc_label}.units.tsv")
+}
+
+def genomeqcUnmappedTable(barcode) {
+    return file("${Sharding.getSampleDir(params.data, barcode)}/qc/genomeqc/${barcode}.${params.genomeqc_label}.unmapped.tsv")
 }
 
 def genomeqcFamilyTable(fid) {

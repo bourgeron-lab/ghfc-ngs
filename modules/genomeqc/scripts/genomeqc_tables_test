@@ -31,6 +31,10 @@
 #     the sample information table's platform, centre and batch winning, mixed and
 #     MIXED_PLATFORM at a 10% second platform (not under), MIXED_READ_LENGTH from the units'
 #     longest reads, runs, flowcells and instruments; '.' without units;
+#   - unmapped: the slices and bytes of a CRAM index, gzipped or not, those of reference -1 and
+#     their share, an error for an empty one; UNMAPPED_EXCESS within the class and platform (a
+#     share normal for hiseq_x is flagged on novaseq_x), not under 2 times the median, a small
+#     platform against the class, '.' without a table;
 #   - LOW_GQ_HET_EXCESS on 80 genomes whose share follows heterozygotes, depth (a U) and platform
 #     (issue #69): the fit follows depth and platform, no flag for a 70x genome whose share its
 #     depth gives, nor for 1.2 times the fit (many MADs, under 25%), nor for few heterozygotes; a
@@ -403,6 +407,67 @@ check("no LOW_GQ_HET_EXCESS for a share its depth accounts for", dout["D70"]["fl
 check("no LOW_GQ_HET_EXCESS under 25% over the fit", dout["D71"]["flags"], ".")
 check("LOW_GQ_HET_EXCESS at 1.6 times the fit", dout["D72"]["flags"], "LOW_GQ_HET_EXCESS")
 check("no LOW_GQ_HET_EXCESS for few heterozygotes", dout["D73"]["flags"], ".")
+
+# --- unmapped ----------------------------------------------------------------------------------
+import gzip
+crai = "0\t10000\t5000\t100\t20\t900\n0\t15000\t5000\t1100\t20\t880\n1\t1\t500\t2100\t20\t120\n" \
+       "-1\t0\t1\t3000\t20\t60\n-1\t0\t1\t3100\t20\t40\n"
+with gzip.open("M.cram.crai", "wt") as fh:
+    fh.write(crai)
+open("P.cram.crai", "w").write(crai)
+run("unmapped", "--barcode", "M", "--crai", "M.cram.crai", "--out", "M.unmapped.tsv")
+run("unmapped", "--barcode", "P", "--crai", "P.cram.crai", "--out", "P.unmapped.tsv")
+m = rows("M.unmapped.tsv")[0]
+check("slices", (m["slices"], m["unplaced_slices"]), ("5", "2"))
+check("bytes: every slice's size, and those of reference -1", (m["bytes"], m["unplaced_bytes"]), ("2000", "100"))
+check("unplaced share of the bytes, six decimals", m["unplaced_byte_share"], "0.050000")
+check("an index not gzipped reads the same", rows("P.unmapped.tsv")[0]["unplaced_byte_share"], "0.050000")
+open("empty.crai", "w").write("")
+check("no slices: an error", subprocess.run(["python3", script, "unmapped", "--barcode", "E", "--crai",
+                                             "empty.crai", "--out", "E.unmapped.tsv"],
+                                            stderr=subprocess.DEVNULL).returncode != 0, True)
+
+# 30 hiseq_x genomes near 0.0098 and 30 novaseq_x near 0.0021, as on CANDY_mpx; a platform under
+# 20 genomes (novaseq_6000) is tested against the whole class
+def unmapped_table(sample, share):
+    path = f"{sample}.unmapped.tsv"
+    with open(path, "w") as fh:
+        fh.write("sample\tslices\tunplaced_slices\tbytes\tunplaced_bytes\tunplaced_byte_share\n")
+        fh.write(f"{sample}\t20000\t{round(share * 20000)}\t30000000000\t{round(share * 3e10)}\t{share:.6f}\n")
+    return path
+
+
+mpaths, munits, mun = [], [], []
+mspec = {}
+for i in range(30):
+    mspec[f"H{i:02d}"] = ("hiseq_x", 0.0098 + 0.0004 * (i % 5 - 2))
+    mspec[f"N{i:02d}"] = ("novaseq_x", 0.0021 + 0.0001 * (i % 5 - 2))
+mspec["N90"] = ("novaseq_x", 0.0098)     # a hiseq_x genome's share, 4.7 times novaseq_x's: flagged
+mspec["H90"] = ("hiseq_x", 0.0150)       # 1.5 times, many MADs: under UNMAPPED_MIN_EXCESS
+mspec["H91"] = ("hiseq_x", 0.3177)       # a saliva genome with oral bacteria: flagged
+mspec["S00"] = ("novaseq_6000", 0.0060)  # a small platform, against the class: not flagged
+mspec["H92"] = ("hiseq_x", None)         # no unmapped table: '.', not tested
+for s, (platform, share) in mspec.items():
+    path = f"{s}.tsv"
+    open(path, "w").write("sample\tread_length\tchr20_depth\n" + f"{s}\t151\t35\n")
+    mpaths.append(path)
+    fc = {"hiseq_x": "HCCCCCCXY", "novaseq_x": "22AAAALT4", "novaseq_6000": "HAAAADSXX"}[platform]
+    munits.append(units_table(s, [dict(sample=s, name_format="illumina", instrument="V1", run="1", flowcell=fc,
+                                       lane="1", reads=1000, read_length=151)]))
+    if share is not None:
+        mun.append(unmapped_table(s, share))
+run("cohort", "--samples", *mpaths, "--units", *munits, "--unmapped", *mun, "--out-prefix", "M")
+mout = {r["sample"]: r for r in rows("M.samples.tsv")}
+check("unplaced bytes and share in samples.tsv", (mout["H91"]["unplaced_bytes"], mout["H91"]["unplaced_byte_share"]),
+      ("9531000000", "0.317700"))
+check("UNMAPPED_EXCESS against its own platform", mout["N90"]["flags"], "UNMAPPED_EXCESS")
+check("no UNMAPPED_EXCESS for the other platform's normal share", mout["H00"]["flags"], ".")
+check("no UNMAPPED_EXCESS under 2 times the median", mout["H90"]["flags"], ".")
+check("UNMAPPED_EXCESS for a saliva genome", mout["H91"]["flags"], "UNMAPPED_EXCESS")
+check("a small platform against the class", mout["S00"]["flags"], ".")
+check("no unmapped table: '.'", (mout["H92"]["unplaced_byte_share"], mout["H92"]["flags"]), (".", "."))
+mflags = [r for r in rows("M.flags.tsv") if r["sample"] == "N90"]
+check("evidence names the class and platform", "rl150 novaseq_x median" in mflags[0]["evidence"], True)
 
 if failures:
     print("\n".join(failures))
