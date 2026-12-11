@@ -7,6 +7,8 @@
  * transmission (what a gene is worth is left to genetics-viz)
  * Joint-calls a family again when its inputs snapshot - who its members' parents are - is not
  * the one beside its transmission table
+ * Leaves out a sample whose library is too chimeric (mei_max_diff_chrom_share): the plan does
+ * not count it among the calls, so neither its family nor the cohort waits for it
  *
  * Skips processing if output files already exist - only runs necessary modules
  */
@@ -28,6 +30,7 @@ workflow MEI {
     existing_families  // collection: families whose VCF and transmission table are already on disk
     family_snapshots   // map: [fid: text] - each family's inputs snapshot
     need_cohort_merge  // boolean: whether the cohort files must be (re)built
+    cohort_snapshot    // string: the cohort files' inputs snapshot, naming the samples left out
     gtf                // string: the gencode GTF
 
     main:
@@ -178,6 +181,7 @@ workflow MEI {
                 tuple(params.cohort_name,
                       rows.collect { _barcode, files -> files[0] },
                       tables.collect { _fid, table -> table },
+                      cohort_snapshot,
                       file(params.mei_gnomad_sv),
                       file(gtf),
                       mask, known, longread,
