@@ -4,6 +4,7 @@
  * cell, read length, duplicates, mismatches, insert size and indels in the alignments
  * Reads which sequencing units (instrument, run, flowcell, lane) its reads come from
  * Measures the share of its CRAM in unplaced reads, which non-human DNA raises
+ * Reads its chimeric pairs (mates on two chromosomes) from its chr20 stats
  * Profiles each family member's SNVs and indels from the family BCF
  * Gathers them for the cohort, gives each sample its seq_class (read length, PCR) and platform,
  * and flags the cell lines and the outliers of their class
@@ -20,6 +21,7 @@
 include { GENOMEQC_SAMPLE } from '../modules/genomeqc/genomeqc_sample'
 include { GENOMEQC_UNITS } from '../modules/genomeqc/genomeqc_units'
 include { GENOMEQC_UNMAPPED } from '../modules/genomeqc/genomeqc_unmapped'
+include { GENOMEQC_CHIMERIC } from '../modules/genomeqc/genomeqc_chimeric'
 include { GENOMEQC_FAMILY } from '../modules/genomeqc/genomeqc_family'
 include { GENOMEQC_COHORT } from '../modules/genomeqc/genomeqc_cohort'
 
@@ -68,6 +70,16 @@ workflow GENOMEQC {
     )
     new_unmapped = GENOMEQC_UNMAPPED.out.unmapped
 
+    // From this run's chr20 stats for a sample measured now, from those on disk otherwise
+    GENOMEQC_CHIMERIC(
+        new_samples
+            .filter { barcode, _metrics, _stats -> barcode in gq.chimeric_needed }
+            .map { barcode, _metrics, stats -> tuple(barcode, stats, label, tables_script) }
+            .concat(channel.fromList((gq.chimeric_needed - gq.needed).collect { barcode ->
+                tuple(barcode, genomeqcStatsFile(barcode), label, tables_script) }))
+    )
+    new_chimeric = GENOMEQC_CHIMERIC.out.chimeric
+
     // =====================================================================
     // Step 2: Each family with a BCF
     // =====================================================================
@@ -92,6 +104,7 @@ workflow GENOMEQC {
         // whose CRAM is gone has none, and is gathered without them
         def all_units = ((gq.units_existing + gq.units_needed) as Set).intersect(all_samples)
         def all_unmapped = ((gq.unmapped_existing + gq.unmapped_needed) as Set).intersect(all_samples)
+        def all_chimeric = ((gq.chimeric_existing + gq.chimeric_needed) as Set).intersect(all_samples)
         def all_families = gq.snapshots.keySet()
         def pedigree = file(RunContext.state.pedigree_file.toString())
 
@@ -111,6 +124,11 @@ workflow GENOMEQC {
                 .map { barcode, unmapped -> tuple('unmapped', barcode, [unmapped]) })
             .concat(channel.fromList((all_unmapped - gq.unmapped_needed).collect { barcode ->
                 tuple('unmapped', barcode, [genomeqcUnmappedTable(barcode)]) }))
+            .concat(new_chimeric
+                .filter { barcode, _chimeric -> barcode in all_samples }
+                .map { barcode, chimeric -> tuple('chimeric', barcode, [chimeric]) })
+            .concat(channel.fromList((all_chimeric - gq.chimeric_needed).collect { barcode ->
+                tuple('chimeric', barcode, [genomeqcChimericTable(barcode)]) }))
             .concat(new_family_tables
                 .map { fid, variants, _inputs -> tuple('family', fid, [variants]) })
             .concat(channel.fromList((all_families - gq.need_family).collect { fid ->
@@ -119,7 +137,8 @@ workflow GENOMEQC {
             .filter { rows ->
                 def missing = (all_samples - genomeqcIdsOf(rows, 'sample')) + (all_families - genomeqcIdsOf(rows, 'family')) +
                     (all_units - genomeqcIdsOf(rows, 'units')).collect { barcode -> "${barcode} (units)".toString() } +
-                    (all_unmapped - genomeqcIdsOf(rows, 'unmapped')).collect { barcode -> "${barcode} (unmapped)".toString() }
+                    (all_unmapped - genomeqcIdsOf(rows, 'unmapped')).collect { barcode -> "${barcode} (unmapped)".toString() } +
+                    (all_chimeric - genomeqcIdsOf(rows, 'chimeric')).collect { barcode -> "${barcode} (chimeric)".toString() }
                 if (missing) {
                     log.warn "Skipping the cohort's genome QC: nothing for ${missing.sort().take(20).join(', ')}${missing.size() > 20 ? ' and others' : ''}"
                     return false
@@ -132,6 +151,7 @@ workflow GENOMEQC {
                       rows.findAll { row -> row[0] == 'family' }.collectMany { row -> row[2] },
                       rows.findAll { row -> row[0] == 'units' }.collectMany { row -> row[2] },
                       rows.findAll { row -> row[0] == 'unmapped' }.collectMany { row -> row[2] },
+                      rows.findAll { row -> row[0] == 'chimeric' }.collectMany { row -> row[2] },
                       pedigree, sample_info, gq.cohort_snapshot, label, tables_script)
             }
 
@@ -145,6 +165,7 @@ workflow GENOMEQC {
     sample_tables = new_samples
     units_tables = new_units
     unmapped_tables = new_unmapped
+    chimeric_tables = new_chimeric
     family_tables = new_family_tables
     cohort_tables = cohort_tables_output
 }
@@ -160,6 +181,14 @@ def genomeqcUnitsTable(barcode) {
 
 def genomeqcUnmappedTable(barcode) {
     return file("${Sharding.getSampleDir(params.data, barcode)}/qc/genomeqc/${barcode}.${params.genomeqc_label}.unmapped.tsv")
+}
+
+def genomeqcChimericTable(barcode) {
+    return file("${Sharding.getSampleDir(params.data, barcode)}/qc/genomeqc/${barcode}.${params.genomeqc_label}.chimeric.tsv")
+}
+
+def genomeqcStatsFile(barcode) {
+    return file("${Sharding.getSampleDir(params.data, barcode)}/qc/genomeqc/${barcode}.${params.genomeqc_label}.stats.txt")
 }
 
 def genomeqcFamilyTable(fid) {

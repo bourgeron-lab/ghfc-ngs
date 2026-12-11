@@ -2,7 +2,7 @@
 
 """Genome QC: what kind of DNA and library each sample is, beside sampleqc's relatedness and sex.
 
-Five subcommands, one for each process of the genomeqc step. Python 3.8 or newer, standard
+Six subcommands, one for each process of the genomeqc step. Python 3.8 or newer, standard
 library only; bcftools on the PATH for family.
 
 sample
@@ -43,6 +43,15 @@ unmapped
     genomes as the read share does, and the CRAM's compression (version, quality binning) differs
     by batch, so it is tested within a platform. Reading the index takes milliseconds;
     samtools idxstats read 17 GB per 30x genome on Maestro.
+
+chimeric
+    One sample's chimeric pairs, from the samtools stats of its chr20 reads that GENOMEQC_SAMPLE
+    writes (GENOMEQC_CHIMERIC: seconds, the CRAM is not read). Writes <out>: one row, with the
+    mapped reads, the reads whose mate maps to another chromosome and their share, and the
+    supplementary alignments and their share. A library that joins unrelated fragments raises
+    both: on CANDY_mpx (2026-12-11) the genomes of one NovaSeq X flowcell sat at 2.6-8.4% of
+    their reads in pairs on different chromosomes against a platform median of 1.65%, and their
+    MEGAnE calls took 2-3 times as long, or ran out of memory, on the hybrid reads.
 
 family
     One family, from its norm.bcf. Writes <out>: one row per member, on the autosomes, counting
@@ -117,6 +126,16 @@ Flags (column flags of samples.tsv; '.' when none). Report only: nothing is filt
         class is its own reference; a smaller one is compared with the whole class. On the 522
         genomes of CANDY_mpx (2026-12-11) it flagged 32 NovaSeq X genomes at 2.6 to 285 times
         their median, 26 of them over 20 times, and 9 HiSeq X genomes at 4.3 to 8 times
+    CHIMERIC_EXCESS (medium)
+        share of chr20 reads whose mate maps to another chromosome MAD_K scaled MADs above the
+        genomes of its class and platform, and at least CHIMERIC_MIN_EXCESS times their median:
+        a chimeric library, which slows down or breaks MEGAnE (the mei step) and gives false
+        breakpoints to the SV callers. Platforms as for UNMAPPED_EXCESS. On the 522 genomes of
+        CANDY_mpx (2026-12-11) it flagged 9, at 1.6 to 5.1 times their median, and no other flag
+        moved: 6 of one NovaSeq X flowcell, 4 of whose MEGAnE calls took 5 h or more or ran out of
+        memory (a median of 1.9 h), and 3 HiSeq X genomes, all three among the slowest MEGAnE
+        calls of the run. supplementary_share, the share of
+        supplementary alignments, rises with it and is reported, not tested
     LOW_DEPTH (medium)
         chr20 depth below MIN_DEPTH, or MAD_K scaled MADs below its class
     HIGH_DUPLICATES (medium)
@@ -212,6 +231,8 @@ HUBER_K = 1.345
 HUBER_ROUNDS = 50
 # Read length classes: rl100 below, rl150 at or above
 SHORT_READS = 125
+# CHIMERIC_EXCESS also needs the share this many times the median of its class and platform
+CHIMERIC_MIN_EXCESS = 1.5
 # UNMAPPED_EXCESS also needs the share of bytes this many times the median of its class and platform
 UNMAPPED_MIN_EXCESS = 2.0
 # LOW_GQ_HET_EXCESS also needs the share this far above its fit (0.25: 1.25 times it)
@@ -256,22 +277,27 @@ FAMILY_COLUMNS = [
     "n_indel", "ins_del_ratio", "indel_1bp_share", "ins_over_10bp_share", "indel_tr_share",
 ]
 UNMAPPED_COLUMNS = ["sample", "slices", "unplaced_slices", "bytes", "unplaced_bytes", "unplaced_byte_share"]
+CHIMERIC_COLUMNS = ["sample", "reads_mapped", "diff_chrom_reads", "diff_chrom_share", "supplementary",
+                    "supplementary_share"]
 UNIT_COLUMNS = ["sample", "name_format", "instrument", "run", "flowcell", "lane", "reads", "share", "read_length"]
 PLATFORM_COLUMNS = ["platform", "platforms", "centre", "batch", "name_format", "n_runs", "n_flowcells",
                     "instruments", "short_read_share"]
 COHORT_COLUMNS = (["sample", "family_id", "seq_class", "library", "dna_source"] + PLATFORM_COLUMNS +
-                  SAMPLE_COLUMNS[1:] + UNMAPPED_COLUMNS[4:] + FAMILY_COLUMNS[2:] +
+                  SAMPLE_COLUMNS[1:] + UNMAPPED_COLUMNS[4:] +
+                  ["diff_chrom_share", "supplementary_share"] + FAMILY_COLUMNS[2:] +
                   ["read_indels_per_kb_adj", "het_low_gq_share_adj", "het_low_gq_share_expected", "flags"])
 # The columns a test's evidence gives beside an adjusted value
 EVIDENCE_COLUMNS = {
     "read_indels_per_kb_adj": ["read_indels_per_kb", "n_indel"],
     "het_low_gq_share_adj": ["het_low_gq_share", "het_low_gq_share_expected", "n_snv_het", "chr20_depth", "platform"],
     "unplaced_byte_share": ["unplaced_bytes"],
+    "diff_chrom_share": ["supplementary_share"],
 }
 # A test's own minimum distance from the class median, as a share of it (MIN_RELATIVE otherwise)
-TEST_MIN_RELATIVE = {"het_low_gq_share_adj": LOW_GQ_MIN_EXCESS, "unplaced_byte_share": UNMAPPED_MIN_EXCESS - 1.0}
+TEST_MIN_RELATIVE = {"het_low_gq_share_adj": LOW_GQ_MIN_EXCESS, "unplaced_byte_share": UNMAPPED_MIN_EXCESS - 1.0,
+                     "diff_chrom_share": CHIMERIC_MIN_EXCESS - 1.0}
 # Tests made within the class's genomes of one platform, where it has MIN_CLASS of them
-TEST_BY_PLATFORM = {"unplaced_byte_share"}
+TEST_BY_PLATFORM = {"unplaced_byte_share", "diff_chrom_share"}
 FLAG_COLUMNS = ["sample", "family_id", "seq_class", "flag", "severity", "evidence"]
 
 # (column, side, flag): the tests made within a seq_class. side is 'high', 'low' or 'both'.
@@ -288,6 +314,7 @@ CLASS_TESTS = [
     ("ti_tv", "low", "TITV_OUTLIER"),
     ("low_vaf_het_excess", "high", "LOW_VAF_HET_EXCESS"),
     ("unplaced_byte_share", "high", "UNMAPPED_EXCESS"),
+    ("diff_chrom_share", "high", "CHIMERIC_EXCESS"),
     ("het_low_gq_share_adj", "high", "LOW_GQ_HET_EXCESS"),
     ("indel_1bp_share", "both", "INDEL_PROFILE_OUTLIER"),
     ("indel_tr_share", "both", "INDEL_PROFILE_OUTLIER"),
@@ -460,6 +487,30 @@ def unmapped_row(barcode, path):
 
 def cmd_unmapped(args):
     write_tsv(args.out, UNMAPPED_COLUMNS, [unmapped_row(args.barcode, args.crai)])
+
+
+# ---------------------------------------------------------------------------------------------
+# chimeric
+# ---------------------------------------------------------------------------------------------
+
+def chimeric_row(barcode, stats_path):
+    """Reads whose mate maps to another chromosome, and supplementary alignments, from samtools stats."""
+    sn = read_samtools_stats(stats_path)[0]
+    mapped = as_float(sn.get("reads mapped"))
+    pairs = as_float(sn.get("pairs on different chromosomes"))
+    supplementary = as_float(sn.get("supplementary alignments"))
+    if not mapped or pairs is None:
+        die(f"{barcode}: no mapped reads or no pairs on different chromosomes in {stats_path}")
+    # samtools counts pairs: each one is two reads
+    diff = 2 * int(pairs)
+    return {"sample": barcode, "reads_mapped": int(mapped), "diff_chrom_reads": diff,
+            "diff_chrom_share": f"{diff / mapped:.6f}",
+            "supplementary": int(supplementary) if supplementary is not None else None,
+            "supplementary_share": f"{supplementary / mapped:.6f}" if supplementary is not None else None}
+
+
+def cmd_chimeric(args):
+    write_tsv(args.out, CHIMERIC_COLUMNS, [chimeric_row(args.barcode, args.stats)])
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1007,6 +1058,10 @@ def cmd_cohort(args):
     for path in tables(args.units):
         for row in read_tsv(path)[1]:
             units.setdefault(row["sample"], []).append(row)
+    chimeric = {}
+    for path in tables(args.chimeric):
+        for row in read_tsv(path)[1]:
+            chimeric[row["sample"]] = {k: row.get(k) for k in ("diff_chrom_share", "supplementary_share")}
     unmapped = {}
     for path in tables(args.unmapped):
         for row in read_tsv(path)[1]:
@@ -1016,6 +1071,7 @@ def cmd_cohort(args):
         row = {"sample": sample}
         row.update(samples.get(sample, {}))
         row.update(unmapped.get(sample, {}))
+        row.update(chimeric.get(sample, {}))
         row.update(info.get(sample, {}))
         fam = members.get(sample)
         if fam:
@@ -1100,6 +1156,12 @@ def main():
     p.add_argument("--out", required=True)
     p.set_defaults(func=cmd_unmapped)
 
+    p = sub.add_parser("chimeric")
+    p.add_argument("--barcode", required=True)
+    p.add_argument("--stats", required=True, help="samtools stats of the sample's chr20 reads")
+    p.add_argument("--out", required=True)
+    p.set_defaults(func=cmd_chimeric)
+
     p = sub.add_parser("family")
     p.add_argument("--family", required=True)
     p.add_argument("--bcf", required=True, help="the family's norm.bcf, indexed")
@@ -1113,6 +1175,7 @@ def main():
     p.add_argument("--pedigree", default=None, help="the cohort's pedigree, for the family of each sample")
     p.add_argument("--units", nargs="*", default=[], help="the units tables, or directories of them")
     p.add_argument("--unmapped", nargs="*", default=[], help="the unmapped tables, or directories of them")
+    p.add_argument("--chimeric", nargs="*", default=[], help="the chimeric tables, or directories of them")
     p.add_argument("--sample-info", default=None,
                    help="sample information table: sample, and any of library, dna_source, platform, centre, batch")
     p.add_argument("--out-prefix", required=True)

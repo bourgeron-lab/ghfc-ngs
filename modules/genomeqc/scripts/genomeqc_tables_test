@@ -35,6 +35,10 @@
 #     their share, an error for an empty one; UNMAPPED_EXCESS within the class and platform (a
 #     share normal for hiseq_x is flagged on novaseq_x), not under 2 times the median, a small
 #     platform against the class, '.' without a table;
+#   - chimeric: reads whose mate maps to another chromosome (two per pair samtools counts) and
+#     supplementary alignments from a chr20 samtools stats, their shares, an error without mapped
+#     reads; CHIMERIC_EXCESS within the class and platform, not under 1.5 times the median, '.'
+#     without a table;
 #   - LOW_GQ_HET_EXCESS on 80 genomes whose share follows heterozygotes, depth (a U) and platform
 #     (issue #69): the fit follows depth and platform, no flag for a 70x genome whose share its
 #     depth gives, nor for 1.2 times the fit (many MADs, under 25%), nor for few heterozygotes; a
@@ -468,6 +472,56 @@ check("a small platform against the class", mout["S00"]["flags"], ".")
 check("no unmapped table: '.'", (mout["H92"]["unplaced_byte_share"], mout["H92"]["flags"]), (".", "."))
 mflags = [r for r in rows("M.flags.tsv") if r["sample"] == "N90"]
 check("evidence names the class and platform", "rl150 novaseq_x median" in mflags[0]["evidence"], True)
+
+# --- chimeric ----------------------------------------------------------------------------------
+open("C.stats.txt", "w").write("# samtools stats\nSN\treads mapped:\t10000\nSN\tsupplementary alignments:\t120\n"
+                                "SN\tpairs on different chromosomes:\t90\n")
+run("chimeric", "--barcode", "C", "--stats", "C.stats.txt", "--out", "C.chimeric.tsv")
+c = rows("C.chimeric.tsv")[0]
+check("reads whose mate is on another chromosome: two per pair", (c["diff_chrom_reads"], c["diff_chrom_share"]),
+      ("180", "0.018000"))
+check("supplementary share", (c["supplementary"], c["supplementary_share"]), ("120", "0.012000"))
+open("bad.stats.txt", "w").write("# samtools stats\nSN\treads mapped:\t0\n")
+check("no mapped reads: an error", subprocess.run(["python3", script, "chimeric", "--barcode", "B", "--stats",
+                                                   "bad.stats.txt", "--out", "B.chimeric.tsv"],
+                                                  stderr=subprocess.DEVNULL).returncode != 0, True)
+
+# 30 hiseq_x genomes near 0.0184 and 30 novaseq_x near 0.0165, as on CANDY_mpx
+def chimeric_table(sample, share):
+    path = f"{sample}.chimeric.tsv"
+    with open(path, "w") as fh:
+        fh.write("sample\treads_mapped\tdiff_chrom_reads\tdiff_chrom_share\tsupplementary\tsupplementary_share\n")
+        fh.write(f"{sample}\t20000000\t{round(share * 2e7)}\t{share:.6f}\t200000\t0.010000\n")
+    return path
+
+
+cpaths, cunits, cchim = [], [], []
+cspec = {}
+for i in range(30):
+    cspec[f"CH{i:02d}"] = ("hiseq_x", 0.0184 + 0.0006 * (i % 5 - 2))
+    cspec[f"CN{i:02d}"] = ("novaseq_x", 0.0165 + 0.0004 * (i % 5 - 2))
+cspec["CN90"] = ("novaseq_x", 0.0842)    # a chimeric library: flagged
+cspec["CN91"] = ("novaseq_x", 0.0240)    # 1.45 times, many MADs: under CHIMERIC_MIN_EXCESS
+cspec["CH90"] = ("hiseq_x", 0.0300)      # 1.6 times: flagged
+cspec["CH91"] = ("hiseq_x", None)        # no chimeric table: '.', not tested
+for s, (platform, share) in cspec.items():
+    path = f"{s}.tsv"
+    open(path, "w").write("sample\tread_length\tchr20_depth\n" + f"{s}\t151\t35\n")
+    cpaths.append(path)
+    fc = {"hiseq_x": "HCCCCCCXY", "novaseq_x": "22AAAALT4"}[platform]
+    cunits.append(units_table(s, [dict(sample=s, name_format="illumina", instrument="V1", run="1", flowcell=fc,
+                                       lane="1", reads=1000, read_length=151)]))
+    if share is not None:
+        cchim.append(chimeric_table(s, share))
+run("cohort", "--samples", *cpaths, "--units", *cunits, "--chimeric", *cchim, "--out-prefix", "C")
+cout = {r["sample"]: r for r in rows("C.samples.tsv")}
+check("chimeric shares in samples.tsv", (cout["CN90"]["diff_chrom_share"], cout["CN90"]["supplementary_share"]),
+      ("0.084200", "0.010000"))
+check("CHIMERIC_EXCESS for a chimeric library", cout["CN90"]["flags"], "CHIMERIC_EXCESS")
+check("no CHIMERIC_EXCESS under 1.5 times the median", cout["CN91"]["flags"], ".")
+check("CHIMERIC_EXCESS at 1.6 times", cout["CH90"]["flags"], "CHIMERIC_EXCESS")
+check("no chimeric table: '.'", (cout["CH91"]["diff_chrom_share"], cout["CH91"]["flags"]), (".", "."))
+check("no other genome flagged", sorted(s for s, r in cout.items() if r["flags"] != "."), ["CH90", "CN90"])
 
 if failures:
     print("\n".join(failures))
