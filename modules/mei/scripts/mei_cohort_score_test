@@ -12,7 +12,8 @@
 # window's edge, intron, upstream on the minus strand, the MANE tie-break, exon and intron
 # numbers, UTRs on both strands, the splice distance at an exon's edge), the transmission
 # joined from the family tables, the mask, the genotype from CN, the rescue rule, the
-# ranking, that no gene-set argument is taken, and that a VCF naming another sample is refused. When bedtools is on
+# ranking, the private calls per sample and the flag of a sample with too many (at the
+# cut-off's edge, and kept off a small cohort by the factor), that no gene-set argument is taken, and that a VCF naming another sample is refused. When bedtools is on
 # PATH, the loci are also compared with `bedtools merge -d 50`. Needs only python3.
 #
 #   modules/mei/scripts/mei_cohort_score_test
@@ -155,18 +156,18 @@ check "a VCF of another label is ignored" '[ "$(wc -l < "${bed}")" -eq 6 ]'
 
 # S1 chr1:1000 ALU, coding, CN_conf H: 2*(1-0.05) + 2*(1-1) + 1 + 0.5 = 3.4
 check "every term of the score of a coding insertion, on the MANE transcript" \
-    '[ "$(row S1 1000)" = "human_specific|GENEA|TA1|coding|exon 2/3|.|+|sense|12-281|269|exonic|0.05|0.3|1.0|PASS|H|.|0/1|.|0|.|3.4" ]'
+    '[ "$(row S1 1000)" = "human_specific|GENEA|TA1|coding|exon 2/3|.|+|sense|12-281|269|exonic|0.05|0.3|1.0|PASS|H|.|0/1|.|0|.|.|3.4" ]'
 # chr1:5000: AF 0.2 with no GRPMAX_AF; intergenic; CN_conf L: 2*0.8 + 2*(1-0.333333) = 2.933334
 check "AF stands in for a missing GRPMAX_AF; upstream of a minus-strand gene and CN_conf L score nothing" \
-    '[ "$(row S1 5000)" = "human_specific|GENED|TD1|upstream|.|.|+|antisense|12-281|269|intergenic|0.2|0.0|0.333333|PASS|L|.|0/1|.|0|.|2.9333" ]'
+    '[ "$(row S1 5000)" = "human_specific|GENED|TD1|upstream|.|.|+|antisense|12-281|269|intergenic|0.2|0.0|0.333333|PASS|L|.|0/1|.|0|.|.|2.9333" ]'
 check "gnomAD sites of another class are not matched" '[ "$(row S1 1000 | cut -d"|" -f12)" = "0.05" ]'
 check "an intronic insertion exactly --splice-window bp from an exon is splice_region, numbered along the minus strand, and scores 0.5" \
-    '[ "$(row S3 300)" = "young|GENEB|TB1|splice_region|intron 1/1|50|-|sense|.|.|genic|0.0|0.0|0.333333|PASS|H|.|0/1|.|0|VCV5|4.3333" ]'
+    '[ "$(row S3 300)" = "young|GENEB|TB1|splice_region|intron 1/1|50|-|sense|.|.|genic|0.0|0.0|0.333333|PASS|H|.|0/1|.|0|VCV5|.|4.3333" ]'
 check "33 bp into an intron is splice_region; the transmission is joined and the mask flags it" \
-    '[ "$(row S3 1133)" = "human_specific|GENEA|TA1|splice_region|intron 2/2|33|+|sense|12-281|269|genic|0.0|0.0|0.333333|PASS|L|.|0/1|inherited_mother|1|.|3.8333" ]'
+    '[ "$(row S3 1133)" = "human_specific|GENEA|TA1|splice_region|intron 2/2|33|+|sense|12-281|269|genic|0.0|0.0|0.333333|PASS|L|.|0/1|inherited_mother|1|.|.|3.8333" ]'
 check "a transmission table of another label is not read" '[ "$(row S1 1000 | cut -d"|" -f19)" = "." ]'
 check "deep in an intron is intron; the rescue rule and a de novo candidate's transmission are kept" \
-    '[ "$(row S1 70000)" = "human_specific|GENEC|TC1|intron|intron 1/1|9900|-|antisense|10-1500|1490|genic|0.0|0.05|0.333333|PASS|H|R3|0/1|absent_in_parents|0|VCV1,VCV2|4.3333" ]'
+    '[ "$(row S1 70000)" = "human_specific|GENEC|TC1|intron|intron 1/1|9900|-|antisense|10-1500|1490|genic|0.0|0.05|0.333333|PASS|H|R3|0/1|absent_in_parents|0|VCV1,VCV2|.|4.3333" ]'
 check "a known insertion of no named class matches any class; one of another class does not" \
     '[ "$(row S2 5080 | cut -d"|" -f21)" = "VCV4" ] && [ "$(row S1 5000 | cut -d"|" -f21)" = "." ]'
 check "the long-read frequency is the same class's, within the window; another class's is not read" \
@@ -177,9 +178,31 @@ check "the subfamily is MEGAnE's first MEI name, or a one-sided call's element j
 check "non-PASS insertions are not candidates" '! awk -F"\t" "\$20 != \"PASS\" && NR > 1" cand.tsv | grep -q .'
 check "every PASS insertion is a candidate, a duplicated one twice" '[ "$(($(wc -l < cand.tsv) - 1))" -eq 9 ]'
 check "candidates are ranked by score, highest first, a tie by sample" \
-    '[ "$(tail -n +2 cand.tsv | cut -f27)" = "$(tail -n +2 cand.tsv | cut -f27 | sort -gr)" ] && [ "$(sed -n 2p cand.tsv | cut -f1,3)" = "S1	70000" ] && [ "$(sed -n 3p cand.tsv | cut -f1,3)" = "S3	300" ]'
+    '[ "$(tail -n +2 cand.tsv | cut -f28)" = "$(tail -n +2 cand.tsv | cut -f28 | sort -gr)" ] && [ "$(sed -n 2p cand.tsv | cut -f1,3)" = "S1	70000" ] && [ "$(sed -n 3p cand.tsv | cut -f1,3)" = "S3	300" ]'
 check "the header" \
-    '[ "$(head -1 cand.tsv)" = "sample	chrom	pos	mei_class	subfamily	subfamily_age	gene	transcript	consequence	location	splice_distance	me_strand	orientation	element_span	element_length	impact	gnomad_af	longread_af	internal_af	filter	cn_conf	rescue	gt	transmission	masked	known_pathogenic	composite_score" ]'
+    '[ "$(head -1 cand.tsv)" = "sample	chrom	pos	mei_class	subfamily	subfamily_age	gene	transcript	consequence	location	splice_distance	me_strand	orientation	element_span	element_length	impact	gnomad_af	longread_af	internal_af	filter	cn_conf	rescue	gt	transmission	masked	known_pathogenic	sample_flag	composite_score" ]'
+
+check "the samples table counts each sample's PASS calls and those it alone carries" \
+    '[ "$(cat "C.${L}.samples.tsv")" = "$(printf "sample\tpass_calls\tprivate_calls\tprivate_excess\nS1\t3\t2\t0\nS2\t3\t1\t0\nS3\t3\t2\t0")" ]'
+check "no sample of a normal cohort is flagged" '! grep -q private_excess cand.tsv'
+
+# A fourth sample with five calls no one else has: the median of 2, 1, 2 and 5 is 2
+mkdir noisy
+cp vcfs/S[123]."${L}".mei.vcf.gz noisy/
+vcf S4 "chr5 1000 PASS SINE/Alu 1 H -" "chr5 2000 PASS SINE/Alu 1 H -" "chr5 3000 PASS SINE/Alu 1 H -" \
+       "chr5 4000 PASS SINE/Alu 1 H -" "chr5 5000 PASS LINE/L1 1 H - MEI=L1HS,10/6000,+/+"
+mv "vcfs/S4.${L}.mei.vcf.gz" noisy/
+flagged() {
+    mkdir -p "f$1" && cd "f$1"
+    python3 "${script}" --input-dir ../noisy --cohort C --label "${L}" --gtf ../genes.gtf.gz --mask ../mask.bed \
+        --known ../known.bed --longread ../longread.tsv --gnomad ../gnomad.tsv --private-factor 2 --private-min "$1" > run.log 2>&1
+    cd ..
+}
+flagged 3
+check "a sample above the factor times the median is flagged, in the table, on every row and on stderr" \
+    '[ "$(awk -F"\t" "\$4 == 1 { print \$1 \"|\" \$3 }" f3/C.${L}.samples.tsv)" = "S4|5" ] && [ "$(gunzip -c f3/C.${L}.candidates.tsv.gz | awk -F"\t" "\$27 == \"private_excess\" { print \$1 }" | sort | uniq -c | tr -s " ")" = " 5 S4" ] && grep -q "WARNING: S4 has 5 private calls, above 4" f3/run.log'
+flagged 5
+check "a sample at the cut-off itself is not flagged" '! grep -q "	1$" f5/C.${L}.samples.tsv && ! gunzip -c f5/C.${L}.candidates.tsv.gz | grep -q private_excess'
 
 if command -v bedtools > /dev/null 2>&1; then
     for f in vcfs/*."${L}".mei.vcf.gz; do

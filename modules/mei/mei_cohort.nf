@@ -14,7 +14,9 @@ process MEI_COHORT {
   The gnomAD-SV mobile element sites are read with bcftools, then mei_cohort_score
   chains every sample's PASS sites into cohort loci with their carrier frequency, gives
   every PASS insertion its consequence on the gencode transcripts and its child's
-  transmission and any known pathogenic insertion at its locus, and ranks them by its composite score; see the script's docstring. Both
+  transmission and any known pathogenic insertion at its locus, and ranks them by its composite score;
+  it also counts each sample's private calls and flags a sample with far too many (a noisy
+  library), on its rows and in the samples table; see the script's docstring. All three
   depend on the whole cohort, so the table is rebuilt whenever a sample is (re)called, and
   when a family is joint-called again, which can change its transmission.
 
@@ -47,14 +49,14 @@ process MEI_COHORT {
 
   Returns
   -------
-  Tuple of cohort name, the loci BED, the candidates table and the inputs snapshot
+  Tuple of cohort name, the loci BED, the candidates table, the samples table and the inputs snapshot
   */
 
   tag "${cohort_name}"
 
   publishDir "${params.data}/cohorts/${cohort_name}/mei/megane",
     mode: 'copy',
-    pattern: "${cohort_name}.${label}{.internal_af.bed,.candidates.tsv.gz,.inputs.tsv}"
+    pattern: "${cohort_name}.${label}{.internal_af.bed,.candidates.tsv.gz,.samples.tsv,.inputs.tsv}"
 
   label 'mei_cohort'
 
@@ -63,7 +65,7 @@ process MEI_COHORT {
   tuple val(cohort_name), path(vcfs, stageAs: 'input_vcfs/*'), path(transmissions, stageAs: 'transmission/*'), val(snapshot), path(gnomad_sv), path(gtf), path(mask), path(known), path(longread), val(label), path(cohort_score)
 
   output:
-  tuple val(cohort_name), path("${prefix}.internal_af.bed"), path("${prefix}.candidates.tsv.gz"), path("${prefix}.inputs.tsv"), emit: tables
+  tuple val(cohort_name), path("${prefix}.internal_af.bed"), path("${prefix}.candidates.tsv.gz"), path("${prefix}.samples.tsv"), path("${prefix}.inputs.tsv"), emit: tables
 
   script:
   prefix = "${cohort_name}.${label}"
@@ -98,6 +100,7 @@ process MEI_COHORT {
   """
   printf 'chr1\\t999\\t1000\\tALU\\t1\\t1\\t1\\n' > ${prefix}.internal_af.bed
   printf 'sample\\tchrom\\tpos\\n' | gzip > ${prefix}.candidates.tsv.gz
+  printf 'sample\\tpass_calls\\tprivate_calls\\tprivate_excess\\n' > ${prefix}.samples.tsv
   ${InputsSnapshot.decodeCommand(snapshot, "${prefix}.inputs.tsv")}
   """
 }
