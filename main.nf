@@ -2838,7 +2838,8 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         // every insertion's cohort frequency, and so its score. They also carry each child's
         // transmission, so a family joint-called again rebuilds them too.
         def cohort_prefix = "${params.data}/cohorts/${params.cohort_name}/mei/megane/${params.cohort_name}.${label}"
-        def cohort_exist = ['internal_af.bed', 'candidates.tsv.gz'].every { ext ->
+        // (samples.tsv since the private-call flag: a cohort without it is scored again once)
+        def cohort_exist = ['internal_af.bed', 'candidates.tsv.gz', 'samples.tsv'].every { ext ->
             new File("${cohort_prefix}.${ext}").exists()
         }
         // ... and they name the samples left out for their chimeric share, so that a change of

@@ -3,7 +3,7 @@
 """Cohort frequency and ranking of the MEGAnE insertions of every sample.
 
 Reads the per-sample MEGAnE insertion VCFs in a directory, <barcode>.<label>.mei.vcf.gz as
-MEI_CALL publishes them, and writes two files. Only Alu, L1 and SVA insertions are read
+MEI_CALL publishes them, and writes three files. Only Alu, L1 and SVA insertions are read
 (SVTYPE SINE/Alu, LINE/L1 and Retroposon/SVA); MEGAnE's other classes (DNA transposons,
 LTRs) are left out, as gnomAD-SV has none of them.
 
@@ -95,6 +95,23 @@ LTRs) are left out, as gnomAD-SV has none of them.
     It flags a known disease insertion at its exact locus, not a gene: what a gene is worth
     is genetics-viz's question.
 
+    `sample_flag` is private_excess on every row of a sample flagged in the samples table
+    below, '.' otherwise: its calls are mostly noise, so its rare and de novo candidates are
+    not to be trusted.
+
+<cohort>.<label>.samples.tsv
+    Per sample: sample, pass_calls (its PASS Alu, L1 and SVA insertions), private_calls (those
+    in a cohort locus it alone carries: no other sample has one of the same class within
+    --window bp) and private_excess, 1 when private_calls is above the larger of
+    --private-factor (10) times the cohort's median and --private-min (200). A genome has a
+    few private calls, rare polymorphisms and true de novo insertions; a chimeric or
+    contaminated library has hundreds, which MEGAnE's filters pass. On 518 genomes the median
+    was 4 and the 99th percentile 96; the noisy libraries had 369 to 19,814, with two to three
+    times the usual old-subfamily calls, and the highest genome that looked normal 134 (a
+    founder with no parent in the cohort: more of its rare polymorphisms are private). The
+    factor keeps a small cohort, where every genome's polymorphisms look private, from being
+    flagged whole.
+
 The windows, weights and columns are those of the MELT scoring this replaces, the cohort's
 first MEI analysis, except for two terms MEGAnE has no equivalent of: MELT's breakpoint
 evidence (ASSESS) became the confidence of MEGAnE's copy number, and its gene annotation
@@ -121,7 +138,7 @@ SVTYPE_CLASS = {"SINE/Alu": "ALU", "LINE/L1": "LINE1", "Retroposon/SVA": "SVA"}
 WEIGHTS = {"gnomad": 2.0, "internal": 2.0, "genic": 1.0, "cn_conf": 0.5}
 COLUMNS = ["sample", "chrom", "pos", "mei_class", "subfamily", "subfamily_age", "gene", "transcript", "consequence",
            "location", "splice_distance", "me_strand", "orientation", "element_span", "element_length", "impact", "gnomad_af", "longread_af", "internal_af", "filter", "cn_conf",
-           "rescue", "gt", "transmission", "masked", "known_pathogenic", "composite_score"]
+           "rescue", "gt", "transmission", "masked", "known_pathogenic", "sample_flag", "composite_score"]
 # Most severe first
 CONSEQUENCES = ("coding", "splice_region", "utr5", "utr3", "noncoding_exon", "intron", "upstream",
                 "intergenic")
@@ -194,7 +211,8 @@ def records(path):
 
 
 def internal_loci(sites, window):
-    """[(chrom, start, end, carriers)] of (chrom, 0-based start, barcode) sites, chained as by bedtools merge -d."""
+    """[(chrom, start, end, carriers, n_sites)] of (chrom, 0-based start, barcode) sites, chained as by
+    bedtools merge -d: carriers the set of barcodes, n_sites the number of sites."""
     sites.sort()
     loci = []
     for chrom, start, barcode in sites:
@@ -202,9 +220,24 @@ def internal_loci(sites, window):
             locus = loci[-1]
             locus[2] = max(locus[2], start + 1)
             locus[3].add(barcode)
+            locus[4] += 1
         else:
-            loci.append([chrom, start, start + 1, {barcode}])
-    return [(chrom, start, end, len(carriers)) for chrom, start, end, carriers in loci]
+            loci.append([chrom, start, start + 1, {barcode}, 1])
+    return [tuple(locus) for locus in loci]
+
+
+def median(values):
+    v = sorted(values)
+    n = len(v)
+    if not n:
+        return 0.0
+    return float(v[n // 2]) if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2.0
+
+
+def private_excess(private, factor, minimum):
+    """(cutoff, flagged barcodes): above the larger of factor times the median and minimum."""
+    cutoff = max(factor * median(private.values()), minimum)
+    return cutoff, {b for b, n in private.items() if n > cutoff}
 
 
 def gtf_attributes(text):
@@ -496,6 +529,10 @@ def main():
                     help="intronic bases from an exon that are splice_region")
     ap.add_argument("--gnomad", required=True, help="gnomAD-SV sites as bcftools query writes them")
     ap.add_argument("--window", type=int, default=50)
+    ap.add_argument("--private-factor", type=float, default=10.0,
+                    help="flag a sample with more private calls than this times the cohort's median")
+    ap.add_argument("--private-min", type=float, default=200.0,
+                    help="... and more than this many")
     a = ap.parse_args()
 
     vcfs = read_inputs(a.input_dir, a.label)
@@ -505,19 +542,25 @@ def main():
     # One pass over the VCFs: the PASS records are both the loci's sites and the candidates
     calls = []
     sites = {cls: [] for cls in CLASSES}
+    pass_calls = {barcode: 0 for barcode in vcfs}
     for barcode, path in sorted(vcfs.items()):
         for cls, chrom, pos, flt, info, cn in records(path):
             if flt != "PASS":
                 continue
             sites[cls].append((chrom, pos - 1, barcode))
+            pass_calls[barcode] += 1
             calls.append((barcode, cls, chrom, pos, flt, info, cn))
 
     # Cohort loci, and their frequency as the scoring reads it: as written, to 6 digits
     internal = {}
     bed_rows = []
+    private = {barcode: 0 for barcode in vcfs}
     for cls in CLASSES:
         by_chrom = {}
-        for chrom, start, end, n in internal_loci(sites[cls], a.window):
+        for chrom, start, end, carriers, n_sites in internal_loci(sites[cls], a.window):
+            n = len(carriers)
+            if n == 1:
+                private[next(iter(carriers))] += n_sites
             af = "%.6g" % (n / n_total)
             bed_rows.append((chrom, start, end, cls, af, n, n_total))
             by_chrom.setdefault(chrom, []).append((start, end, float(af)))
@@ -527,6 +570,16 @@ def main():
     with open(prefix + ".internal_af.bed", "w") as out:
         for row in bed_rows:
             out.write("\t".join(str(x) for x in row) + "\n")
+
+    cutoff, flagged = private_excess(private, a.private_factor, a.private_min)
+    with open(prefix + ".samples.tsv", "w") as out:
+        out.write("sample\tpass_calls\tprivate_calls\tprivate_excess\n")
+        for barcode in sorted(vcfs):
+            out.write("%s\t%d\t%d\t%d\n" % (barcode, pass_calls[barcode], private[barcode],
+                                              1 if barcode in flagged else 0))
+    for barcode in sorted(flagged):
+        print("WARNING: %s has %d private calls, above %g: its rows are flagged private_excess"
+              % (barcode, private[barcode], cutoff), file=sys.stderr)
 
     index = read_gtf(a.gtf)
     mask = read_mask(a.mask)
@@ -567,7 +620,8 @@ def main():
                round(g_af, 6), round(lr_af, 6), round(i_af, 6), flt, cn_conf,
                rescue if isinstance(rescue, str) else ".", CN_GT.get(cn, "./."),
                transmission.get((barcode, chrom, pos, cls), "."), is_masked,
-               known_near(known.get(chrom), cls, pos, a.window), score]
+               known_near(known.get(chrom), cls, pos, a.window),
+               "private_excess" if barcode in flagged else ".", score]
         candidates.append((-score, barcode, chrom, pos, "\t".join(str(x) for x in row)))
     candidates.sort()
     with gzip.open(prefix + ".candidates.tsv.gz", "wt") as out:
@@ -575,9 +629,10 @@ def main():
         for c in candidates:
             out.write(c[-1] + "\n")
 
-    print("%s: %d samples, %d cohort loci, %d PASS candidates; %d gnomAD-SV MEI sites; %d rows of %d transmission tables"
+    print("%s: %d samples, %d cohort loci, %d PASS candidates; %d gnomAD-SV MEI sites; %d rows of %d transmission tables; "
+          "%d samples above %g private calls"
           % (a.cohort, n_total, len(bed_rows), len(candidates), sum(len(v[0]) for v in gnomad.values()),
-             len(transmission), len(tables)))
+             len(transmission), len(tables), len(flagged), cutoff))
 
 
 if __name__ == "__main__":
