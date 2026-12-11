@@ -15,7 +15,7 @@ import nextflow.util.MemoryUnit
  */
 class ResourceOverrides {
 
-    static final List<String> FIELDS = ['cpus', 'memory', 'memory_step', 'time']
+    static final List<String> FIELDS = ['cpus', 'memory', 'memory_step', 'time', 'time_step']
     static final List<String> SECTIONS = ['families', 'samples']
 
     /**
@@ -165,11 +165,12 @@ class ResourceOverrides {
                     }
                     break
                 case 'time':
+                case 'time_step':
                     def time = parse(value, Duration)
                     if (time == null) {
                         errors << "${at}: expected a duration with its unit, such as 4.h, got ${describe(value)}"
                     }
-                    else if (ceilings.time && time > (ceilings.time as Duration)) {
+                    else if (f == 'time' && ceilings.time && time > (ceilings.time as Duration)) {
                         warnings << "${at}: ${time} is above max_time (${ceilings.time}) and will be clamped to it"
                     }
                     break
