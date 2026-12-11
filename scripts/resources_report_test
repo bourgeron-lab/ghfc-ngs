@@ -79,4 +79,44 @@ grep -E '^ +[a-z_]+: ' <<<"${out}" | grep -Ev '^ +[a-z_]+: [0-9]+\.(GB|h)( |$)' 
 
 "${report}" nowhere 2>/dev/null && fail "a missing path did not fail"
 
+# --json: the same figures and suggestion, for programs. A second launch directory makes a
+# second cohort; its one task is tagged with the cohort's name, so its process runs per cohort.
+mkdir -p COH/reports
+printf '%s\n' \
+  $'task_id\thash\tnative_id\tprocess\ttag\tname\tstatus\texit\tattempt\tcpus\tmemory\ttime\tsubmit\tduration\trealtime\t%cpu\tpeak_rss\tpeak_vmem\trchar\twchar' \
+  $'1\tff/000001\t901\tSNVS:SNVS_COHORT_MERGE\tCOH\tSNVS:SNVS_COHORT_MERGE (COH)\tCOMPLETED\t0\t1\t2\t16 GB\t1d\t2026-01-03 10:00:00.000\t1h\t50m\t150.0%\t9 GB\t10 GB\t1 MB\t1 MB' \
+  > COH/reports/trace_20260103-100000.txt
+"${report}" run COH --json --top 1 > report.json
+python3 - report.json <<'EOF' || fail "--json: see above"
+import json, sys
+doc = json.load(open(sys.argv[1]))
+GB = 1024 ** 3
+assert (doc['traces'], doc['tasks'], doc['levels_known']) == (3, 106, True), doc
+p = doc['processes']['PYWOMBAT']
+assert (p['tasks'], p['completed'], p['failed'], p['killed'], p['retried']) == (104, 103, 1, 1, 1), p
+assert p['level'] == 'families', p['level']
+assert p['asked'] == {'memory': 8 * GB, 'cpus': 1, 'time': 864000}, p['asked']
+assert (p['asked_last']['memory'], p['asked_last']['submit']) == (8 * GB, '2026-01-02 10:00:00.000'), p['asked_last']
+assert p['peak']['max'] == 40 * GB and p['peak']['p99'] == 3 * GB, p['peak']
+assert p['time']['max'] == 5400, p['time']
+assert list(p['cohorts']) == ['run'], p['cohorts']
+# The killed task first, then the heaviest one
+assert [(t['exit'], t['id']) for t in p['top']] == [('137', 'FAM-42'), ('0', 'FAM-42')], p['top']
+s = p['suggest']
+assert (s['memory_gb'], s['time_h']) == (4, 3), s
+assert [(o['section'], o['id'], o['memory_gb'], o['cohort']) for o in s['outliers']] == [('families', 'FAM-42', 50, 'run')], s
+c = doc['processes']['SNVS_COHORT_MERGE']
+assert c['level'] == 'cohort' and list(c['cohorts']) == ['COH'], c
+assert c['cpu_busy'] == 0.75 and c['asked']['time'] == 86400, c
+assert c['cohorts']['COH']['suggest'] == {'memory_gb': 12, 'time_h': 2}, c['cohorts']
+EOF
+
+# --modules: the checkout whose modules say which input a process takes. An empty one knows none.
+mkdir -p mods/x
+printf 'process SNVS_COHORT_MERGE {\n    tag "${barcode}"\n    input:\n    val(barcode)\n    output:\n}\n' > mods/x/main.nf
+"${report}" COH --json --modules mods | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["processes"]["SNVS_COHORT_MERGE"]["level"] == "samples", d' \
+  || fail "--modules not read"
+"${report}" run --json --modules "${work}/none" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert not d["levels_known"] and d["processes"]["PYWOMBAT"]["level"] is None, d' \
+  || fail "a missing modules directory"
+
 echo "OK"
