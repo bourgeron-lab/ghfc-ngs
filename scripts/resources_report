@@ -14,6 +14,11 @@ an outlier is in plain view.
 With --suggest it also prints a `resources:` block sized from what was used - review it, then
 paste what you agree with into the cohort's parameters file. It never writes anything.
 
+With --json it prints all of it as one JSON document instead, for programs (GHFC Desk): per
+process, the counts, what was asked for, peaks, run times, the heaviest tasks, the same figures
+per cohort (the launch directory a trace is in), and the suggestion. --modules points at a
+pipeline checkout's modules/ when this script is not run from one (piped to `python3 -`).
+
 Traces written before the trace fields were extended have no cpus, memory, attempt or tag
 columns. They still give peak memory and run time; the process and tag are read from the task
 name instead. A CACHED row is a task that did not run, and is skipped.
@@ -24,6 +29,7 @@ Stdlib only, and Python 3.6 compatible, so it runs on the login node without an 
 import argparse
 import csv
 import glob
+import json
 import math
 import os
 import re
@@ -114,6 +120,14 @@ def split_name(name):
     return m.group(1).split(':')[-1], m.group(2) or ''
 
 
+def launch_dir(trace):
+    """The launch directory a trace is in, runs/<COHORT>/reports/trace_*.txt -> COHORT."""
+    parent = os.path.dirname(os.path.abspath(trace))
+    if os.path.basename(parent) == 'reports':
+        parent = os.path.dirname(parent)
+    return os.path.basename(parent)
+
+
 def read_tasks(traces):
     tasks = []
     seen = set()
@@ -136,11 +150,14 @@ def read_tasks(traces):
                 tasks.append({
                     'process': process,
                     'tag': tag,
+                    'cohort': launch_dir(path),
+                    'submit': row.get('submit') or '',
                     'status': status,
                     'exit': (row.get('exit') or '').strip(),
                     'attempt': int(row['attempt']) if (row.get('attempt') or '').isdigit() else None,
                     'cpus': int(cpus) if (cpus or '').isdigit() else None,
                     'memory': parse_memory(row.get('memory')),
+                    'time': parse_duration(row.get('time')),
                     'peak_rss': parse_memory(row.get('peak_rss')),
                     'realtime': parse_duration(row.get('realtime')),
                     'pcpu': parse_percent(row.get('%cpu')),
@@ -270,6 +287,26 @@ def gb_up(n, margin):
     return max(1, math.ceil(n * margin / GB))
 
 
+def suggestion(s, patterns, margin):
+    """What --suggest says for one process: memory (whole GB) covering its 99th percentile with
+    the margin, time (whole hours) twice its longest run, and the ids whose own peak needs more
+    than that memory, as {(section, id): (GB, heaviest task)}. None without a completed task."""
+    if s['peak_p99'] is None or s['completed'] == 0:
+        return None
+    base = gb_up(s['peak_p99'], margin)
+    hours = max(1, math.ceil(2 * s['time_max'] / 3600)) if s['time_max'] else None
+    # Peak of each id over every attempt and config, above what the process now asks
+    outliers = {}
+    for t in s['rows']:
+        if t['peak_rss'] is None:
+            continue
+        section, ident = task_id(t, patterns)
+        need = gb_up(t['peak_rss'], margin)
+        if need > base and need > outliers.get((section, ident), (0, None))[0]:
+            outliers[(section, ident)] = (need, t)
+    return base, hours, outliers
+
+
 def print_suggestion(summaries, patterns, margin):
     """A resources: block: the process sized for its 99th percentile, the tasks above it by id."""
     print("\n# Suggested from the traces above. Review before pasting into the parameters file:")
@@ -277,10 +314,10 @@ def print_suggestion(summaries, patterns, margin):
     print("resources:")
     for process in sorted(summaries):
         s = summaries[process]
-        if s['peak_p99'] is None or s['completed'] == 0:
+        sized = suggestion(s, patterns, margin)
+        if sized is None:
             continue
-        base = gb_up(s['peak_p99'], margin)
-        hours = max(1, math.ceil(2 * s['time_max'] / 3600)) if s['time_max'] else None
+        base, hours, outliers = sized
         print(f"  {process}:")
         # Old traces have no memory column, so there may be nothing to say it "was"
         notes = [f"was {fmt_memory(s['asked'])}"] if s['asked'] else []
@@ -288,15 +325,6 @@ def print_suggestion(summaries, patterns, margin):
         print(f"    memory: {base}.GB    # {'; '.join(notes)}")
         if hours:
             print(f"    time: {hours}.h    # twice the longest run, {fmt_duration(s['time_max'])}")
-        # Peak of each id over every attempt and config, above what the process now asks
-        outliers = {}
-        for t in s['rows']:
-            if t['peak_rss'] is None:
-                continue
-            section, ident = task_id(t, patterns)
-            need = gb_up(t['peak_rss'], margin)
-            if need > base and need > outliers.get((section, ident), (0, None))[0]:
-                outliers[(section, ident)] = (need, t)
         for section in ('families', 'samples', None):
             items = sorted((k[1], v) for k, v in outliers.items() if k[0] == section)
             if not items:
@@ -311,6 +339,94 @@ def print_suggestion(summaries, patterns, margin):
                 print(f"      {entry}" if section else f"    #   {entry}")
 
 
+def mode(values):
+    """The most frequent value, None for none."""
+    return max(set(values), key=values.count) if values else None
+
+
+def level(process, rows, patterns):
+    """'families' or 'samples' when the process takes a fid or a barcode, 'cohort' when every
+    task is tagged with its cohort's name, else None."""
+    known = patterns.get(process) or next((v for k, v in patterns.items() if process.startswith(k + '_')), None)
+    if known:
+        return known[0]
+    if rows and all(t['tag'] == t['cohort'] for t in rows):
+        return 'cohort'
+    return None
+
+
+def task_json(t, patterns):
+    section, ident = task_id(t, patterns)
+    return {'cohort': t['cohort'], 'tag': t['tag'], 'section': section, 'id': ident if section else None,
+            'status': t['status'], 'exit': t['exit'], 'attempt': t['attempt'], 'memory': t['memory'],
+            'peak_rss': t['peak_rss'], 'realtime': t['realtime'], 'cpus': t['cpus']}
+
+
+def figures(rows):
+    """Counts, what the first attempts asked for, peaks and run times of some tasks."""
+    done = [t for t in rows if t['status'] == 'COMPLETED']
+    peaks = [t['peak_rss'] for t in done if t['peak_rss'] is not None]
+    times = [t['realtime'] for t in done if t['realtime'] is not None]
+    first = [t for t in rows if t['attempt'] in (1, None)]
+    latest = max(first, key=lambda t: t['submit']) if first else None
+    effs = [t['pcpu'] / (100 * t['cpus']) for t in done if t['pcpu'] is not None and t['cpus']]
+    return {
+        'tasks': len(rows),
+        'completed': len(done),
+        'failed': sum(1 for t in rows if t['status'] == 'FAILED'),
+        'killed': sum(1 for t in rows if t['exit'] in KILLED),
+        'retried': sum(1 for t in rows if (t['attempt'] or 1) > 1),
+        'asked': {'memory': mode([t['memory'] for t in first if t['memory'] is not None]),
+                  'cpus': mode([t['cpus'] for t in first if t['cpus'] is not None]),
+                  'time': mode([t['time'] for t in first if t['time'] is not None])},
+        # What the latest first attempt asked for: the setting as it stands, unless changed since
+        'asked_last': ({'memory': latest['memory'], 'cpus': latest['cpus'], 'time': latest['time'],
+                        'cohort': latest['cohort'], 'submit': latest['submit']} if latest else None),
+        'peak': {'p50': percentile(peaks, 50), 'p95': percentile(peaks, 95), 'p99': percentile(peaks, 99),
+                 'max': max(peaks)} if peaks else None,
+        'cpu_busy': percentile(effs, 50) if effs else None,
+        'time': {'p50': percentile(times, 50), 'p95': percentile(times, 95), 'max': max(times)} if times else None,
+    }
+
+
+def print_json(summaries, patterns, margin, top, traces):
+    """Everything above as one JSON document. Memory in bytes, times in seconds."""
+    processes = {}
+    for process in sorted(summaries):
+        s = summaries[process]
+        rows = s['rows']
+        entry = figures(rows)
+        entry['level'] = level(process, rows, patterns)
+        by_cohort = defaultdict(list)
+        for t in rows:
+            by_cohort[t['cohort']].append(t)
+        entry['cohorts'] = {}
+        for c, r in sorted(by_cohort.items()):
+            # A cohort's own sizing: what a process run once per cohort should ask in its file
+            entry['cohorts'][c] = figures(r)
+            own = suggestion(summarise(r)[process], patterns, margin)
+            entry['cohorts'][c]['suggest'] = None if own is None else {'memory_gb': own[0], 'time_h': own[1]}
+        measured = [t for t in rows if t['peak_rss'] is not None]
+        heavy = [t for t in measured if t['exit'] in KILLED] + \
+            sorted(measured, key=lambda t: t['peak_rss'], reverse=True)[:top]
+        listed, seen = [], set()
+        for t in heavy:
+            key = (t['cohort'], t['tag'], t['attempt'], t['status'], t['peak_rss'])
+            if key not in seen:
+                seen.add(key)
+                listed.append(task_json(t, patterns))
+        entry['top'] = listed
+        sized = suggestion(s, patterns, margin)
+        entry['suggest'] = None if sized is None else {
+            'memory_gb': sized[0], 'time_h': sized[1],
+            'outliers': [{'section': k[0], 'id': k[1] if k[0] else None, 'tag': v[1]['tag'],
+                          'cohort': v[1]['cohort'], 'memory_gb': v[0], 'peak_rss': v[1]['peak_rss']}
+                         for k, v in sorted(sized[2].items(), key=lambda kv: (kv[0][0] or '~', kv[0][1]))]}
+        processes[process] = entry
+    json.dump({'traces': len(traces), 'tasks': sum(len(s['rows']) for s in summaries.values()),
+               'margin': margin, 'levels_known': bool(patterns), 'processes': processes}, sys.stdout)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('paths', nargs='+', metavar='PATH',
@@ -321,6 +437,11 @@ def main():
     parser.add_argument('--suggest', action='store_true', help='also print a resources: block to review')
     parser.add_argument('--margin', type=float, default=1.25,
                         help='headroom over the peak used by --suggest (default: 1.25)')
+    parser.add_argument('--json', action='store_true',
+                        help='print everything, the suggestion included, as one JSON document')
+    parser.add_argument('--modules', metavar='DIR', default=MODULES,
+                        help="a pipeline checkout's modules/, to read families and samples out of tags "
+                             '(default: the one beside this script)')
     args = parser.parse_args()
 
     traces = find_traces(args.paths)
@@ -328,6 +449,9 @@ def main():
     if args.process:
         wanted = re.compile(args.process)
         tasks = [t for t in tasks if wanted.fullmatch(t['process'])]
+    if args.json:
+        print_json(summarise(tasks), tag_patterns(args.modules), args.margin, args.top, traces)
+        return
     if not tasks:
         sys.exit(f"ERROR: no task that ran in {len(traces)} trace file(s)")
     print(f"{len(tasks)} tasks from {len(traces)} trace file(s)\n")
@@ -337,7 +461,7 @@ def main():
     if args.top:
         print_top(summaries, args.top)
     if args.suggest:
-        print_suggestion(summaries, tag_patterns(MODULES), args.margin)
+        print_suggestion(summaries, tag_patterns(args.modules), args.margin)
 
 
 if __name__ == '__main__':

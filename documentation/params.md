@@ -1696,6 +1696,10 @@ scripts/resources_report /pasteur/helix/projects/ghfc_wgs/WGS/GHFC-GRCh38/runs/C
 `--suggest` prints a `resources:` block to review: each process sized to cover 99% of its
 tasks with a 25% margin, and the families and samples above that listed by id. The block is
 printed, never written anywhere.
+`--json` prints the same figures and suggestion, per process and per cohort, as one JSON
+document; GHFC Desk ships a copy of the script and pipes it to `python3 -` with `--modules`
+pointing at a cohort's pipeline checkout, so keep the script stdlib-only and Python 3.6
+compatible.
 
 **Sizing from the data.** A default in `nextflow.config`, a process's `ext`, can follow the
 size of the task's inputs: `ext = [memory: { 8.GB + 2.GB * barcodes.size() }, memory_step: 8.GB]`
