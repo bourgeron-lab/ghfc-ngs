@@ -611,6 +611,15 @@ def validateParams() {
             recordFailedRun("mei inputs not found: ${absent.keySet().join(', ')}")
             exit 1, "ERROR: the 'mei' step cannot find ${absent.collect { key, path -> "${key} (${path})" }.join(', ')}"
         }
+        // The chimeric share is read from the genome QC's files, which genomeqc_label names
+        def share_error = Mei.checkMaxDiffChromShare(params.mei_max_diff_chrom_share)
+        if (!share_error && Mei.maxDiffChromShare(params.mei_max_diff_chrom_share) != null && !params.genomeqc_label) {
+            share_error = "mei_max_diff_chrom_share needs genomeqc_label, which names the genome QC files the share is read from"
+        }
+        if (share_error) {
+            recordFailedRun("invalid mei_max_diff_chrom_share")
+            exit 1, "ERROR: ${share_error}"
+        }
     }
 
     // The svengers step reads the 1 kb depth bedgraphs and the VAF bedgraph, a panel of normals and
@@ -1395,6 +1404,7 @@ workflow {
             analysis_plan.mei.family_existing,
             analysis_plan.mei.snapshots,
             analysis_plan.mei.need_cohort_merge,
+            analysis_plan.mei.cohort_snapshot,
             meiGtf()
         )
     }
@@ -2152,8 +2162,10 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         expansionhunter: [needed: planBucket(), existing: planBucket(), no_cram: planBucket(), need_family: planBucket(), family_existing: planBucket(), need_cohort_merge: false, need_reviewer: planBucket(), reviewer_no_bam: planBucket(), snapshots: [:]],
         // As for expansionhunter: needed/existing/no_cram are samples, need_family and
         // family_existing families; snapshots and edited as for roh
+        // chimeric: sample -> its chimeric share, for those above mei_max_diff_chrom_share, left
+        // out of every MEI file; cohort_snapshot: the cohort files' inputs snapshot, naming them
         mei: [needed: planBucket(), existing: planBucket(), no_cram: planBucket(), need_family: planBucket(), family_existing: planBucket(), need_cohort_merge: false,
-              snapshots: [:], edited: planBucket()],
+              snapshots: [:], edited: planBucket(), chimeric: [:], cohort_snapshot: null],
         // needed/existing/no_cram are samples. fit_path is the cohort fit table, null with no
         // usable panel; fit_skip says why a panel was set and cannot be used. fit_snapshot: the
         // fit's inputs snapshot; fit_edited: whether the table on disk was built from another.
@@ -2784,8 +2796,20 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
     // with mei_label in every file name as the only record of how a call was made.
     if ('mei' in RunContext.steps) {
         def label = params.mei_label
+        def max_share = Mei.maxDiffChromShare(params.mei_max_diff_chrom_share)
 
         individuals.each { barcode ->
+            // A library whose chr20 reads are this chimeric (mates on another chromosome, as
+            // genomeqc measures it) makes MEGAnE run for days and call mostly noise: the sample is
+            // left out, as one with no CRAM is, call or not. One not yet measured is called.
+            if (max_share != null) {
+                def qc = "${Sharding.getSampleDir(params.data, barcode)}/qc/genomeqc/${barcode}.${params.genomeqc_label}"
+                def share = Mei.diffChromShare(new File("${qc}.chimeric.tsv"), new File("${qc}.stats.txt"))
+                if (share != null && share > max_share) {
+                    plan.mei.chimeric[barcode] = share
+                    return
+                }
+            }
             def prefix = "${Sharding.getSampleDir(params.data, barcode)}/mei/megane/${barcode}.${label}"
             // A call is complete with every file the family and cohort steps read; bgzip writes
             // a header even with no record, so none is ever empty
@@ -2802,7 +2826,9 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         // A family is rebuilt when its VCF or transmission table is missing, one of its members is
         // (re)called, or its inputs snapshot - who its members' parents are, which the
         // transmission table is read against - is not the one beside its table. It is built from
-        // the members that have a call, so one with no CRAM is left out of it.
+        // the members that have a call, so one with no CRAM is left out of it. A member left out
+        // for its chimeric share is named in the snapshot, so that leaving it out, or taking it
+        // back, rebuilds the family; a family with none keeps the snapshot it always had.
         families.each { fid ->
             def members = members_by_family[fid] ?: []
             def callable = members.findAll { barcode ->
@@ -2813,8 +2839,12 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             }
             def prefix = "${Sharding.getFamilyDir(params.data, fid)}/mei/megane/${fid}.${label}"
             def outputs_exist = Mei.FAMILY_SUFFIXES.every { ext -> new File("${prefix}.${ext}").exists() }
-            def snapshot = InputsSnapshot.render([step: 'mei', label: label.toString(), family: fid.toString()],
-                                                 FamilyPedigree.parentage(cohort_family_rows[fid] ?: []))
+            def header = [step: 'mei', label: label.toString(), family: fid.toString()]
+            def chimeric = members.findAll { barcode -> plan.mei.chimeric.containsKey(barcode) }.sort()
+            if (chimeric) {
+                header.chimeric_excluded = chimeric.join(',')
+            }
+            def snapshot = InputsSnapshot.render(header, FamilyPedigree.parentage(cohort_family_rows[fid] ?: []))
             plan.mei.snapshots[fid] = snapshot
             if (fid in held) {
                 if (outputs_exist) plan.mei.family_existing.add(fid)
@@ -2839,8 +2869,17 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         def cohort_exist = ['internal_af.bed', 'candidates.tsv.gz'].every { ext ->
             new File("${cohort_prefix}.${ext}").exists()
         }
+        // ... and they name the samples left out for their chimeric share, so that a change of
+        // that set (a new threshold, a sample measured since) rebuilds them. Files from before
+        // that record are taken to leave none out.
+        plan.mei.cohort_snapshot = InputsSnapshot.render(
+            [step: 'mei', label: label.toString(), cohort: params.cohort_name.toString()],
+            plan.mei.chimeric.keySet().sort().collect { barcode -> [barcode] })
+        def cohort_record = new File("${cohort_prefix}.inputs.tsv")
+        def cohort_changed = cohort_record.isFile() ?
+            !InputsSnapshot.matches(cohort_record.path, plan.mei.cohort_snapshot) : !plan.mei.chimeric.isEmpty()
         def any_call = plan.mei.existing || plan.mei.needed
-        plan.mei.need_cohort_merge = any_call && (!cohort_exist || plan.mei.needed.size() > 0 || plan.mei.need_family.size() > 0)
+        plan.mei.need_cohort_merge = any_call && (!cohort_exist || cohort_changed || plan.mei.needed.size() > 0 || plan.mei.need_family.size() > 0)
     }
 
     // Check existing CNV coverage, when either step is requested: the panel is built from it. The
@@ -4061,7 +4100,7 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
     == Short Tandem Repeats ==
     EXPANSIONHUNTER: ${'expansionhunter' in RunContext.steps ? "${analysis_plan.expansionhunter.existing.size()} individuals done and ${analysis_plan.expansionhunter.needed.size()} to do (${analysis_plan.expansionhunter.no_cram.size()} with no CRAM), ${analysis_plan.expansionhunter.need_family.size()} families to merge, cohort merge: ${analysis_plan.expansionhunter.need_cohort_merge ? 'Yes' : 'No'}, ${analysis_plan.expansionhunter.need_reviewer.size()} individuals to draw with REViewer" : 'Skipped (step not requested)'}
     == Mobile Element Insertions ==
-    MEI (MEGAnE): ${'mei' in RunContext.steps ? "${analysis_plan.mei.existing.size()} individuals done and ${analysis_plan.mei.needed.size()} to do (${analysis_plan.mei.no_cram.size()} with no CRAM), ${analysis_plan.mei.need_family.size()} families to joint-call (${analysis_plan.mei.edited.size()} with changed inputs), cohort scoring: ${analysis_plan.mei.need_cohort_merge ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
+    MEI (MEGAnE): ${'mei' in RunContext.steps ? "${analysis_plan.mei.existing.size()} individuals done and ${analysis_plan.mei.needed.size()} to do (${analysis_plan.mei.no_cram.size()} with no CRAM, ${analysis_plan.mei.chimeric.size()} left out for a chimeric library), ${analysis_plan.mei.need_family.size()} families to joint-call (${analysis_plan.mei.edited.size()} with changed inputs), cohort scoring: ${analysis_plan.mei.need_cohort_merge ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
     == Coverage for CNV/SV ==
     CNV_COVERAGE: ${'cnv_coverage' in RunContext.steps ? "${analysis_plan.cnv_coverage.existing.size()} individuals done and ${analysis_plan.cnv_coverage.needed.size()} to do (${analysis_plan.cnv_coverage.no_cram.size()} with no CRAM), cohort fit: ${analysis_plan.cnv_coverage.need_fit ? (analysis_plan.cnv_coverage.fit_edited ? 'Yes (changed inputs)' : 'Yes') : (analysis_plan.cnv_coverage.fit_skip ? 'Skipped (panel of another tag)' : 'No')}${params.cnv_cov_correct == true ? ", corrected: ${analysis_plan.cnv_coverage.corrected_existing.size()} done and ${analysis_plan.cnv_coverage.need_correct.size()} to do (${analysis_plan.cnv_coverage.with_wave} with a coverage wave)" : ''}" : 'Skipped (step not requested)'}
     == SVengers ==
@@ -4165,6 +4204,11 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
     }
     if (analysis_plan.mei.edited) {
         log.info "Families whose MEI joint call and transmission table are redone for an edited pedigree, or have no record of theirs: ${analysis_plan.mei.edited.take(50).join(', ')}${analysis_plan.mei.edited.size() > 50 ? ' and others' : ''}"
+    }
+    if (analysis_plan.mei.chimeric) {
+        def shown = analysis_plan.mei.chimeric.sort { a, b -> b.value <=> a.value }.take(50)
+            .collect { barcode, share -> "${barcode} (${String.format('%.3f', share)})" }
+        log.warn "${analysis_plan.mei.chimeric.size()} individuals have a chimeric share above mei_max_diff_chrom_share ${params.mei_max_diff_chrom_share} and are left out of every MEI file, call or not: ${shown.join(', ')}${analysis_plan.mei.chimeric.size() > 50 ? ' and others' : ''}"
     }
     if (analysis_plan.mei.no_cram) {
         // Not an error, as for expansionhunter: a gVCF-only sample has nothing to call insertions from

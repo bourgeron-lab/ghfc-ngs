@@ -101,7 +101,7 @@ The example files are full of `""`, and it means three different things:
 
 ## Every key, A to Z
 
-107 keys are read by the code; 22 more are in circulation and do nothing. Everything either
+108 keys are read by the code; 22 more are in circulation and do nothing. Everything either
 program can see is in this table. A key that is not here is not read by anything.
 
 **Scope** says whose decision a key is. The cohorts of a data directory share one `samples/` and
@@ -194,6 +194,7 @@ The run warns when it finds otherwise ([Parameters two cohorts disagree on](#par
 | `mei_gnomad_sv` | `mei` — **required** | [Mobile element insertions](#mobile-element-insertions) | project |
 | `mei_kmer` | `mei` — **required** | [Mobile element insertions](#mobile-element-insertions) | project |
 | `mei_label` 📄 | `mei` — **required** | [Mobile element insertions](#mobile-element-insertions) | project |
+| `mei_max_diff_chrom_share` | `mei` | [Mobile element insertions](#mobile-element-insertions) | project |
 | `mei_ndd_columns` ✗ | never — gene sets are genetics-viz's | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
 | `mei_ndd_genes` ✗ | never — gene sets are genetics-viz's | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
 | `minibwa` | `alignment`, with `aligner: minibwa` | [Alignment tools and coverage](#alignment-tools-and-coverage) | project |
@@ -463,6 +464,8 @@ holds for `steps: ["ancestry", "roh"]`, since `roh` reads only what `ancestry` w
 | `ERROR: the 'mei' step cannot find ...` | the k-mer set or its `.mi`, gnomAD-SV, the gencode GTF, or the reference's `.fai` does not exist |
 | `ERROR: mei_label '...' may only hold ...` | as for `expansionhunter_catalog_name` |
 | `ERROR: mei_kmer '...' is not a MEGAnE k-mer set (.mk)` | `mei_kmer` does not end in `.mk` |
+| `ERROR: mei_max_diff_chrom_share '...' is not a number ...` / `... must be above 0 and at most 1 ...` | `mei_max_diff_chrom_share` is not a share (5% is `0.05`) |
+| `ERROR: mei_max_diff_chrom_share needs genomeqc_label ...` | `mei_max_diff_chrom_share` set without `genomeqc_label`, which names the files the share is read from |
 | `ERROR: the 'melt' step was replaced by the 'mei' step ...` | `melt` listed: MELT is no longer run; see [Mobile element insertions](#mobile-element-insertions) |
 | `ERROR: cnv_cov_bin '...' must be ...`, and the same for `cnv_cov_mapq`, `cnv_cov_round` | `cnv_coverage` or `cnv_panel` listed with a bin, MAPQ or rounding that is not a number of the right kind |
 | `ERROR: the reference ... or its .fai does not exist` | `cnv_coverage` or `cnv_panel` listed, and `ref` or its `.fai` is missing |
@@ -1027,6 +1030,7 @@ The `mei` step calls mobile element insertions with [MEGAnE](https://github.com/
 | `mei_kmer` | file | `""` | The reference's MEGAnE k-mer set (`.mk`), with its index (`.mi`) beside it. **Required** by `mei`. |
 | `mei_label` 📄 | string | `""` | Label for the calls in every output file name. **Required** by `mei`. Letters, digits, `.`, `_` and `-` only. |
 | `mei_gnomad_sv` | file | `""` | gnomAD-SV sites VCF, for the population frequency of each insertion (`GRPMAX_AF`, else `AF`, within 50 bp). **Required** by `mei`. |
+| `mei_max_diff_chrom_share` | number | `""` | Leaves out of the step every sample whose chr20 reads have a larger share with their mate on another chromosome (genomeqc's `diff_chrom_share`, e.g. `0.05`). Empty leaves none out. See *Chimeric libraries* below. |
 
 - **The k-mer set** is built once per reference, from the reference itself (which needs its `.fai`), with the image's `build_kmerset` (about 15 minutes):
   ```bash
@@ -1036,6 +1040,7 @@ The `mei` step calls mobile element insertions with [MEGAnE](https://github.com/
 - **The label is the cache**, as for ExpansionHunter. Give a new label to a new MEGAnE version or new settings: nothing on disk records which version made a call.
 - **Reference.** Each sample is called against `ref`, which must be the reference its CRAM was aligned to. A CRAM whose contigs are not all in `ref` (aligned to `1` rather than `chr1`, say) fails at once and is not retried. CRAM 3.1 is read as it is.
 - **Resources.** A 30-40x genome takes 1 to 4 hours on 4 CPUs and up to 8 GB of memory; it asks for 12 GB, with 12 GB more on each of two retries after running out of memory. Each sample publishes, beside its two VCFs, about 60 MB of the intermediate files the family joint calling reads.
+- **Chimeric libraries.** A library with many chimeric reads makes MEGAnE run for a day or more, or run out of memory, and its calls are mostly noise: in CANDY_mpx the three genomes with 4.3-5.4% of their chr20 reads paired across chromosomes had 370-834 PASS calls no other genome has, against a median of 4. `mei_max_diff_chrom_share` leaves out every sample above it, as one with no CRAM is: it is not called, a call it already has is not used, its family is joint-called without it (a parent left out makes its child's insertions `parent_ungenotyped`, never `absent_in_parents`), and the cohort does not wait for it. The share is genomeqc's: read from `<ID>.<genomeqc_label>.chimeric.tsv`, or from the `.stats.txt` it is computed from for a sample measured before that table existed; a sample with neither is called. The platform medians are 1.1-2.1%, and `0.05` left out three genomes of CANDY_mpx; a lower value starts to leave out usable ones (at 4.3%, one with 614 private calls and one with 64). Shares just under it can still be noisy, and other causes too: compare a sample's private calls with the cohort's. The plan lists the samples left out, with their share; the families and the cohort files name them in their `inputs.tsv`, so changing the value, or a sample measured since, rebuilds those it changes, from the calls on disk.
 - **Family joint calling.** MEGAnE's `joint_calling_hs` merges the members' insertions and genotypes every member at every site from those files, without reading the CRAMs again: a member is `0/0` at a site it was looked at and lacks, rather than simply missing. The transmission table checks each child's PASS Alu, L1 and SVA insertions against the parents' joint genotypes and their own calls of any class within 100 bp (an SVA is often called Alu or L1 in a parent), and flags those in centromeres and the acrocentric short arms (`modules/mei/resources/GRCh38.mei_mask.bed`, the UCSC acen, gvar and stalk bands with 50 kb on each side), where calls found in a child alone are artefacts.
 - **Genes.** The cohort scoring reads its transcripts from `<annotation_annotation_path>/gencode/<annotation_gencode>.annotation.gtf.gz`, the GTF the `roh` and `wisecondorx` BEDs were made from, so `mei` needs those two keys set too. Each insertion gets the most severe consequence over the transcripts it falls in or within 1 kb upstream of, ties going to MANE Select, then Ensembl canonical: `coding`, `splice_region` (in an intron, at most 50 bp from an exon: donor, acceptor, polypyrimidine tract and most branch points), `utr5`, `utr3`, `noncoding_exon`, `intron`, `upstream`, `intergenic`; with the transcript, the exon or intron number and, in an intron, the distance to the nearer exon.
 - **Element.** `me_strand` is the inserted element's strand on the reference, from MEGAnE's `INFO/MEI` (or the element junction, or the poly-A side, of a one-sided call): `+` reads in the reference's direction, its poly-A tail on the right, which the poly-A side of the cohort's one-sided Alu calls confirmed in 99.8% of them. `orientation` is `sense` or `antisense` to the transcript: a sense insertion can add a polyadenylation signal, an antisense one cryptic splice sites. `element_span` and `element_length` are the consensus positions the insertion holds, 5' to 3', for a call with both junctions: a 5' end near 0 is a full-length element.

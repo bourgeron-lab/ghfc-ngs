@@ -28,6 +28,10 @@ process MEI_COHORT {
     gnomAD-SV sites VCF
   transmissions : path
     The families' transmission tables, none in a cohort without families
+  snapshot : val
+    The cohort files' inputs snapshot (lib/InputsSnapshot.groovy), naming the samples left out
+    for their chimeric share; written as <prefix>.inputs.tsv, so that the plan can tell when
+    that set changes
   gtf : path
     The gencode GTF
   mask : path
@@ -43,23 +47,23 @@ process MEI_COHORT {
 
   Returns
   -------
-  Tuple of cohort name, the loci BED and the candidates table
+  Tuple of cohort name, the loci BED, the candidates table and the inputs snapshot
   */
 
   tag "${cohort_name}"
 
   publishDir "${params.data}/cohorts/${cohort_name}/mei/megane",
     mode: 'copy',
-    pattern: "${cohort_name}.${label}{.internal_af.bed,.candidates.tsv.gz}"
+    pattern: "${cohort_name}.${label}{.internal_af.bed,.candidates.tsv.gz,.inputs.tsv}"
 
   label 'mei_cohort'
 
   input:
   // In their own directory, so that a sample named after the cohort cannot collide with an output
-  tuple val(cohort_name), path(vcfs, stageAs: 'input_vcfs/*'), path(transmissions, stageAs: 'transmission/*'), path(gnomad_sv), path(gtf), path(mask), path(known), path(longread), val(label), path(cohort_score)
+  tuple val(cohort_name), path(vcfs, stageAs: 'input_vcfs/*'), path(transmissions, stageAs: 'transmission/*'), val(snapshot), path(gnomad_sv), path(gtf), path(mask), path(known), path(longread), val(label), path(cohort_score)
 
   output:
-  tuple val(cohort_name), path("${prefix}.internal_af.bed"), path("${prefix}.candidates.tsv.gz"), emit: tables
+  tuple val(cohort_name), path("${prefix}.internal_af.bed"), path("${prefix}.candidates.tsv.gz"), path("${prefix}.inputs.tsv"), emit: tables
 
   script:
   prefix = "${cohort_name}.${label}"
@@ -86,6 +90,7 @@ process MEI_COHORT {
       --longread ${longread} \\
       --transmission-dir transmission \\
       --gnomad gnomad_mei.tsv
+  ${InputsSnapshot.decodeCommand(snapshot, "${prefix}.inputs.tsv")}
   """
 
   stub:
@@ -93,5 +98,6 @@ process MEI_COHORT {
   """
   printf 'chr1\\t999\\t1000\\tALU\\t1\\t1\\t1\\n' > ${prefix}.internal_af.bed
   printf 'sample\\tchrom\\tpos\\n' | gzip > ${prefix}.candidates.tsv.gz
+  ${InputsSnapshot.decodeCommand(snapshot, "${prefix}.inputs.tsv")}
   """
 }

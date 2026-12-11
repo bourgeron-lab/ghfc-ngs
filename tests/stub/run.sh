@@ -37,6 +37,10 @@
 #   7b. fastvep   - annotation and wombat again with annotation_engine: fastvep under a new
 #                   vep_config_name: FASTVEP_LOFTEE takes VEP_ANNOTATION's place for every family,
 #                   and Wombat reads its output.
+#   7d. meichimeric - with mei_max_diff_chrom_share, after BC003's genome QC chimeric share is
+#                   raised above it: only FAM01's MEI joint call (without BC003) and the MEI cohort
+#                   files are redone, and both name BC003 in their inputs.tsv; then, without the
+#                   threshold, the same two are redone with BC003 back.
 #   8. conflict   - the same again, after another cohort, OTHER, lists FAM01 with BC003's father
 #                   and has last written FAM01's pedigree file and joint call: FAM01 is held, so
 #                   nothing family-level runs for it and its pedigree file is left as OTHER wrote
@@ -722,6 +726,43 @@ if ! grep -qxF $'FAM01\tBC003\tmanual: stub sample left out' "${current_dir}/exc
 else
     echo "  ok    freqexclude: BC003 and FAM03 left out of $(basename "${current_dir}"), listed in excluded.tsv"
 fi
+
+# --- 7d. a sample left out of mei for its chimeric library ---------------------------------
+
+# BC003's share, from the table genomeqc wrote, above the threshold: it is not called again
+# (its call is on disk) but left out of FAM01's joint call and of the cohort's files, which say so.
+# The mei step alone, so that nothing else is planned on the tree the passes before left.
+chim="${data}/samples/3/0/BC003/qc/genomeqc/BC003.gqc_stub.chimeric.tsv"
+before_file=${file}
+cp "${chim}" "${out}/BC003.chimeric.before.tsv"
+printf 'sample\treads_mapped\tdiff_chrom_reads\tdiff_chrom_share\tsupplementary\tsupplementary_share\nBC003\t1000\t200\t0.200000\t9\t0.009000\n' > "${chim}"
+fam01_mei="$(dirname "$(find "${data}/families" -name FAM01.pedigree.tsv)")/mei/megane/FAM01.mei_stub.inputs.tsv"
+cohort_mei="${data}/cohorts/STUB/mei/megane/STUB.mei_stub.inputs.tsv"
+file=$(params meichimeric "${valid_scenario[0]}" 'steps: ["mei"]' 'mei_label: "mei_stub"' 'genomeqc_label: "gqc_stub"' \
+    'mei_max_diff_chrom_share: 0.1')
+stub_pass meichimeric
+
+if ! grep -qF '1 individuals have a chimeric share above mei_max_diff_chrom_share 0.1 and are left out of every MEI file, call or not: BC003 (0.200)' "${out}/meichimeric.out"; then
+    echo "  FAIL  meichimeric: the plan does not report BC003 left out, with its share"; fail=1
+fi
+if ! grep -qxF $'#chimeric_excluded\tBC003' "${fam01_mei}" 2> /dev/null || ! grep -qxF 'BC003' "${cohort_mei}" 2> /dev/null; then
+    echo "  FAIL  meichimeric: FAM01's and the cohort's MEI inputs.tsv do not name BC003"; fail=1
+else
+    echo "  ok    meichimeric: BC003 left out of FAM01's and the cohort's MEI files, and named in their inputs.tsv"
+fi
+
+# Without the threshold BC003 is back: the same two are redone, and name no one
+cp "${out}/BC003.chimeric.before.tsv" "${chim}"
+file=$(params meichimeric_back "${valid_scenario[0]}" 'steps: ["mei"]' 'mei_label: "mei_stub"' 'genomeqc_label: "gqc_stub"')
+stub_pass meichimeric_back
+
+if grep -q 'chimeric_excluded' "${fam01_mei}" || grep -qx 'BC003' "${cohort_mei}"; then
+    echo "  FAIL  meichimeric_back: FAM01's or the cohort's MEI inputs.tsv still names BC003"; fail=1
+else
+    echo "  ok    meichimeric_back: BC003 back in FAM01's and the cohort's MEI files"
+fi
+# The passes after run on the parameters of the one before
+file=${before_file}
 
 # --- 8. another cohort lists a family with other rows ---------------------------------------
 
