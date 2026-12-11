@@ -1505,6 +1505,7 @@ workflow {
     // and the family BCFs, existing and newly called
     if ((analysis_plan.genomeqc.needed.size() > 0 ||
          analysis_plan.genomeqc.units_needed.size() > 0 ||
+         analysis_plan.genomeqc.unmapped_needed.size() > 0 ||
          analysis_plan.genomeqc.need_family.size() > 0 ||
          analysis_plan.genomeqc.need_cohort) && 'genomeqc' in RunContext.steps) {
 
@@ -1514,6 +1515,9 @@ workflow {
         }
         if (analysis_plan.genomeqc.units_needed.size() > 0) {
             gq_tasks.add("sequencing units of ${analysis_plan.genomeqc.units_needed.size()} individuals")
+        }
+        if (analysis_plan.genomeqc.unmapped_needed.size() > 0) {
+            gq_tasks.add("unmapped reads of ${analysis_plan.genomeqc.unmapped_needed.size()} individuals")
         }
         if (analysis_plan.genomeqc.need_family.size() > 0) {
             gq_tasks.add("variant profiles of ${analysis_plan.genomeqc.need_family.size()} families")
@@ -2179,11 +2183,13 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
                    extract_members: [:], coverage_members: [:], coverage_from_run: planBucket(),
                    mendelian: planBucket(), snapshots: [:], cohort_snapshot: null],
         // needed/existing/no_cram are samples, by their metrics table; units_needed/units_existing
-        // the samples by their units table, units_needed only those with a CRAM; need_family,
+        // the samples by their units table, units_needed only those with a CRAM, and the same for
+        // unmapped_needed/unmapped_existing by their unmapped table; need_family,
         // family_existing and edited are families with a BCF, as for sampleqc. snapshots: family ->
         // its inputs snapshot (lib/InputsSnapshot.groovy).
         genomeqc: [needed: planBucket(), existing: planBucket(), no_cram: planBucket(), need_family: planBucket(),
                    units_needed: planBucket(), units_existing: planBucket(),
+                   unmapped_needed: planBucket(), unmapped_existing: planBucket(),
                    family_existing: planBucket(), edited: planBucket(), need_cohort: false, cohort_edited: false,
                    snapshots: [:], cohort_snapshot: null],
         // needed/existing/no_cram are samples, by their three tables; need_family, family_existing and
@@ -3276,6 +3282,13 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             } else if (has_cram) {
                 gq.units_needed.add(barcode)
             }
+            // The unmapped reads, a table of their own for the same reason
+            def unmapped = "${Sharding.getSampleDir(params.data, barcode)}/qc/genomeqc/${barcode}.${label}.unmapped.tsv"
+            if (new File(unmapped).length() > 0) {
+                gq.unmapped_existing.add(barcode)
+            } else if (has_cram) {
+                gq.unmapped_needed.add(barcode)
+            }
         }
 
         def rows_by_family = [:]
@@ -3328,7 +3341,7 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             def cohort_same = InputsSnapshot.matches("${cohort_prefix}.inputs.tsv", gq.cohort_snapshot)
             gq.cohort_edited = cohort_exist && new File("${cohort_prefix}.inputs.tsv").exists() && !cohort_same
             gq.need_cohort = !cohort_exist || !cohort_same || gq.needed.size() > 0 || gq.need_family.size() > 0 ||
-                gq.units_needed.size() > 0
+                gq.units_needed.size() > 0 || gq.unmapped_needed.size() > 0
         }
     }
 
@@ -4041,7 +4054,7 @@ def displayAnalysisSummary(analysis_plan, resolved_inputs = null, clean_report =
     CNV_PANEL: ${'cnv_panel' in RunContext.steps ? "v${params.cnv_panel_version}: ${analysis_plan.cnv_panel.existing ? 'done' : (analysis_plan.cnv_panel.needed ? 'to build' : 'nothing to build it from')}${params.cnv_cov_correct == true ? ", v${params.cnv_panel_version}c: ${analysis_plan.cnv_panel.corrected_existing ? 'done' : (analysis_plan.cnv_panel.corrected_needed ? 'to build' : 'nothing to build it from')}" : ''}" : 'Skipped (step not requested)'}
     == Sample QC ==
     SAMPLEQC: ${'sampleqc' in RunContext.steps ? "${analysis_plan.sampleqc.existing.size()} individuals extracted and ${analysis_plan.sampleqc.needed.size()} to do (${analysis_plan.sampleqc.no_cram.size()} with no CRAM), ${analysis_plan.sampleqc.need_family.size()} families to check (${analysis_plan.sampleqc.edited.size()} with changed inputs), cohort tables: ${analysis_plan.sampleqc.need_cohort ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
-    GENOMEQC: ${'genomeqc' in RunContext.steps ? "${analysis_plan.genomeqc.existing.size()} individuals measured and ${analysis_plan.genomeqc.needed.size()} to do (${analysis_plan.genomeqc.no_cram.size()} with no CRAM), units of ${analysis_plan.genomeqc.units_needed.size()} to read, ${analysis_plan.genomeqc.need_family.size()} families to profile (${analysis_plan.genomeqc.edited.size()} with changed inputs), cohort tables: ${analysis_plan.genomeqc.need_cohort ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
+    GENOMEQC: ${'genomeqc' in RunContext.steps ? "${analysis_plan.genomeqc.existing.size()} individuals measured and ${analysis_plan.genomeqc.needed.size()} to do (${analysis_plan.genomeqc.no_cram.size()} with no CRAM), units of ${analysis_plan.genomeqc.units_needed.size()} to read, unmapped reads of ${analysis_plan.genomeqc.unmapped_needed.size()} to count, ${analysis_plan.genomeqc.need_family.size()} families to profile (${analysis_plan.genomeqc.edited.size()} with changed inputs), cohort tables: ${analysis_plan.genomeqc.need_cohort ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
     MITO: ${'mito' in RunContext.steps ? "${analysis_plan.mito.existing.size()} individuals called and ${analysis_plan.mito.needed.size()} to do (${analysis_plan.mito.no_cram.size()} with no CRAM), ${analysis_plan.mito.need_family.size()} families to compare (${analysis_plan.mito.edited.size()} with changed inputs), cohort tables: ${analysis_plan.mito.need_cohort ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
     UPD: ${'upd' in RunContext.steps ? "${analysis_plan.upd.family_existing.size()} families done and ${analysis_plan.upd.need_family.size()} to do (${analysis_plan.upd.edited.size()} with changed inputs, ${analysis_plan.upd.roh_families.size()} with ROH tables for their members without a parent), cohort tables: ${analysis_plan.upd.need_cohort ? 'Yes' : 'No'}" : 'Skipped (step not requested)'}
     == De novo ==
