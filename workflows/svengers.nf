@@ -135,4 +135,5 @@ workflow SVENGERS {
     emit:
     calls = SVENGERS_CALL.out.calls
     waves = SVENGERS_WAVE_QC.out.track   // channel: [barcode, track]
+    wave_qc = SVENGERS_WAVE_QC.out.qc    // channel: [barcode, wave_qc.tsv]
 }

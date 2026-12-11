@@ -1293,52 +1293,6 @@ workflow {
         wombat_cohort_output = WOMBAT_COHORT.out.cohort_wombat_tsv
     }
     
-    // Run WisecondorX predict if needed and allowed
-    if ((analysis_plan.wisecondorx.needed.size() > 0 || 
-         analysis_plan.wisecondorx.need_family_merge.any { k, v -> v == true } || 
-         analysis_plan.wisecondorx.need_family_annotate.any { k, v -> v == true } || 
-         analysis_plan.wisecondorx.need_cohort_merge) && 'wisecondorx' in RunContext.steps) {
-        
-        def tasks = []
-        if (analysis_plan.wisecondorx.needed.size() > 0) {
-            tasks.add("predict for ${analysis_plan.wisecondorx.needed.size()} individuals")
-        }
-        def family_merge_count = analysis_plan.wisecondorx.need_family_merge.count { k, v -> v == true } ?: 0
-        if (family_merge_count > 0) {
-            tasks.add("family merge for ${family_merge_count} families")
-        }
-        def family_annotate_count = analysis_plan.wisecondorx.need_family_annotate.count { k, v -> v == true } ?: 0
-        if (family_annotate_count > 0) {
-            tasks.add("family annotation for ${family_annotate_count} families")
-        }
-        if (analysis_plan.wisecondorx.need_cohort_merge) {
-            tasks.add("cohort merge")
-        }
-        log.info "Running WisecondorX: ${tasks.join(', ')}..."
-        if (analysis_plan.wisecondorx.needed.size() > 0) {
-            log.info "  - NPZ conversion needed for ${analysis_plan.wisecondorx.need_npz.size()} individuals"
-            log.info "  - Predict needed for ${analysis_plan.wisecondorx.need_predict.size()} individuals"
-        }
-        
-        // Filter CRAM files for individuals that need NPZ conversion
-        wisecondorx_crams = all_available_crams
-            .filter { barcode, cram, crai -> 
-                barcode in analysis_plan.wisecondorx.need_npz
-            }
-        
-        // Run WisecondorX workflow with existing NPZ files and CRAMs that need conversion
-        WISECONDORX(
-            wisecondorx_crams,
-            channels.existing_npz_files,
-            analysis_plan.wisecondorx.need_predict,
-            pedigree_data.family_members,
-            analysis_plan.wisecondorx.need_family_merge,
-            analysis_plan.wisecondorx.need_family_annotate,
-            analysis_plan.wisecondorx.need_cohort_merge,
-            pedigree_data.families
-        )
-    }
-
     // Run ExpansionHunter if needed and allowed. Like wisecondorx it reads the CRAMs, existing
     // and newly aligned; a sample with no CRAM is left out rather than sent to alignment.
     if ((analysis_plan.expansionhunter.needed.size() > 0 ||
@@ -1425,6 +1379,7 @@ workflow {
     // Run SVengers if needed and allowed. Like cnv_coverage it reads the CRAMs, existing and newly
     // aligned, and also this run's alignment depth tracks and deepvariant_sample VAF tracks.
     svengers_waves = Channel.empty()
+    svengers_wave_qc = channel.empty()
     if ((analysis_plan.svengers.needed.size() > 0 || analysis_plan.svengers.need_wave.size() > 0) &&
         'svengers' in RunContext.steps) {
         def svengers_tasks = ["calls for ${analysis_plan.svengers.needed.size()} individuals"]
@@ -1451,6 +1406,59 @@ workflow {
             analysis_plan.svengers.need_wave
         )
         svengers_waves = SVENGERS.out.waves
+        svengers_wave_qc = SVENGERS.out.wave_qc
+    }
+
+    // Run WisecondorX predict if needed and allowed. After the svengers step, whose wave QC and
+    // wave tracks it reads for the samples whose coverage wave it divides out.
+    if ((analysis_plan.wisecondorx.needed.size() > 0 || 
+         analysis_plan.wisecondorx.need_family_merge.any { k, v -> v == true } || 
+         analysis_plan.wisecondorx.need_family_annotate.any { k, v -> v == true } || 
+         analysis_plan.wisecondorx.need_cohort_merge) && 'wisecondorx' in RunContext.steps) {
+        
+        def tasks = []
+        if (analysis_plan.wisecondorx.needed.size() > 0) {
+            tasks.add("predict for ${analysis_plan.wisecondorx.needed.size()} individuals")
+        }
+        def family_merge_count = analysis_plan.wisecondorx.need_family_merge.count { k, v -> v == true } ?: 0
+        if (family_merge_count > 0) {
+            tasks.add("family merge for ${family_merge_count} families")
+        }
+        def family_annotate_count = analysis_plan.wisecondorx.need_family_annotate.count { k, v -> v == true } ?: 0
+        if (family_annotate_count > 0) {
+            tasks.add("family annotation for ${family_annotate_count} families")
+        }
+        if (analysis_plan.wisecondorx.need_cohort_merge) {
+            tasks.add("cohort merge")
+        }
+        log.info "Running WisecondorX: ${tasks.join(', ')}..."
+        if (analysis_plan.wisecondorx.needed.size() > 0) {
+            log.info "  - NPZ conversion needed for ${analysis_plan.wisecondorx.need_npz.size()} individuals"
+            log.info "  - Predict needed for ${analysis_plan.wisecondorx.need_predict.size()} individuals " +
+                "(${analysis_plan.wisecondorx.wave_on_disk.count { _b, w -> w.wave } + analysis_plan.wisecondorx.wave_from_run.size()} with a coverage wave they may divide out)"
+        }
+        
+        // Filter CRAM files for individuals that need NPZ conversion
+        wisecondorx_crams = all_available_crams
+            .filter { barcode, cram, crai -> 
+                barcode in analysis_plan.wisecondorx.need_npz
+            }
+        
+        // Run WisecondorX workflow with existing NPZ files and CRAMs that need conversion
+        WISECONDORX(
+            wisecondorx_crams,
+            channels.existing_npz_files,
+            analysis_plan.wisecondorx.need_predict,
+            svengers_wave_qc,
+            svengers_waves,
+            analysis_plan.wisecondorx.wave_on_disk,
+            analysis_plan.wisecondorx.wave_from_run,
+            pedigree_data.family_members,
+            analysis_plan.wisecondorx.need_family_merge,
+            analysis_plan.wisecondorx.need_family_annotate,
+            analysis_plan.wisecondorx.need_cohort_merge,
+            pedigree_data.families
+        )
     }
 
     // The corrected coverage, after the svengers step whose wave tracks it may read, and the
@@ -1932,6 +1940,51 @@ def cnvPanelComplete(boolean corrected = false) {
     return cnvPanelFiles(corrected).every { name -> new File("${cnvPanelVersionDir(corrected)}/${name}").length() > 0 }
 }
 
+// The reference NPZ wisecondorx_reference names, with {binsize} filled in
+def wisecondorxReference() {
+    return params.wisecondorx_reference.toString().replace('{binsize}', params.wisecondorx_binsize.toString())
+}
+
+// wisecondorx_wave_causes as a set: the svengers wave-qc causes whose wave is divided out
+def wisecondorxWaveCauses() {
+    def v = params.wisecondorx_wave_causes
+    def items = (v instanceof Collection) ? v : (v ? v.toString().split(',') : [])
+    return items.collect { c -> c.toString().trim() }.findAll { c -> c } as Set
+}
+
+// The cause column of a svengers wave-qc table's one row, or null
+def wisecondorxWaveCause(String tsv) {
+    try {
+        def lines = new File(tsv).readLines()
+        def header = lines[0].split('\t', -1) as List
+        def row = lines[1].split('\t', -1) as List
+        def i = header.indexOf('cause')
+        def cause = (i >= 0 && row.size() == header.size()) ? row[i] : null
+        return (cause && cause != 'NA') ? cause : null
+    } catch (Exception ignored) {
+        return null
+    }
+}
+
+// How a sample's WisecondorX calls were made, from its <ID>.wisecondorx.json: [reference,
+// binsize, predict_args, wave], or null when there is none or it cannot be read
+def wisecondorxRun(String json) {
+    try {
+        def f = new File(json)
+        if (f.length() == 0) {
+            return null
+        }
+        def parsed = new groovy.json.JsonSlurper().parse(f, 'UTF-8')
+        if (!(parsed instanceof Map)) {
+            return null
+        }
+        return [reference: parsed.reference, binsize: parsed.binsize as Integer,
+                predict_args: parsed.predict_args, wave: parsed.wave]
+    } catch (Exception ignored) {
+        return null
+    }
+}
+
 // The wave track a corrected coverage JSON was made with (its file name): null for GC alone,
 // '(unreadable)' for a JSON that cannot be read, which matches no track and is made again
 def cnvCorrectedWave(String json) {
@@ -2140,7 +2193,10 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         annotation: [needed: planBucket(), existing: planBucket()],
         snvs_cohort: [needed: planBucket(), existing: planBucket(), need_bcf_merge: false],
         wombat_cohort: [needed: planBucket(), existing: planBucket(), need_merges: [:]],
-        wisecondorx: [needed: planBucket(), existing: planBucket(), need_npz: planBucket(), need_predict: planBucket(), need_family_merge: [:], need_family_annotate: [:], need_cohort_merge: false],
+        wisecondorx: [needed: planBucket(), existing: planBucket(), need_npz: planBucket(), need_predict: planBucket(), need_family_merge: [:], need_family_annotate: [:], need_cohort_merge: false,
+                      // where the wave QC of each to predict comes from - wave_on_disk maps it to its QC
+                      // and track, wave_from_run lists those whose QC the svengers step makes in this run
+                      wave_on_disk: [:], wave_from_run: planBucket()],
         // inputs: family -> [pedigree: the pedigree pywombat is given, snapshot: the inputs snapshot
         // written beside each table] (lib/FamilyPedigree.groovy). edited: families whose tables
         // all exist but were built from other pedigree rows or another ACMG ruleset, so are built again.
@@ -2604,90 +2660,6 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         log.info "${gvcf_only_count} individuals have a gVCF and no ${params.ref_name} CRAM, and no alignment input is configured - nothing downstream needs their CRAMs, but their coverage bedgraphs cannot be generated"
     }
     
-    // Only when the step is requested, like ancestry above. Three checks per individual and as
-    // many per family is a large share of a planning pass that nothing reads otherwise: every
-    // consumer of plan.wisecondorx - the WISECONDORX call, the summary and the completion block -
-    // is itself gated on the step.
-    if ('wisecondorx' in RunContext.steps) {
-        // Check existing WisecondorX NPZ and predict files
-        individuals.each { barcode ->
-            def smp_dir = Sharding.getSampleDir(params.data, barcode)
-            def npz_path = "${smp_dir}/svs/wisecondorx/${barcode}.${params.wisecondorx_binsize}.npz"
-            def predict_bed_path = "${smp_dir}/svs/wisecondorx/${barcode}_aberrations.bed"
-            def chr_bed_path = "${smp_dir}/svs/wisecondorx/${barcode}_aberrations.chr.bed"
-
-            def npz_exists = new File(npz_path).exists()
-            def predict_exists = new File(predict_bed_path).exists()
-            def chr_exists = new File(chr_bed_path).exists()
-
-            if (predict_exists && chr_exists) {
-                // Both predict and chr reformat are done
-                plan.wisecondorx.existing.add(barcode)
-            } else {
-                // Need predict if we have or will have CRAM files
-                if (barcode in plan.alignment.existing || barcode in plan.alignment.needed) {
-                    plan.wisecondorx.needed.add(barcode)
-                    plan.wisecondorx.need_predict.add(barcode)
-
-                    // If NPZ doesn't exist, also need NPZ conversion
-                    if (!npz_exists) {
-                        plan.wisecondorx.need_npz.add(barcode)
-                    }
-                }
-            }
-        }
-
-        // Check existing WisecondorX family aberrations files
-        families.each { fid ->
-            def family_aberrations_path = "${Sharding.getFamilyDir(params.data, fid)}/svs/wisecondorx/${fid}_aberrations.bed"
-            def family_aberrations_exists = new File(family_aberrations_path).exists()
-
-            if (!family_aberrations_exists && !(fid in held)) {
-                // Check if any family members have or will have individual aberrations
-                def family_has_aberrations = (members_by_family[fid] ?: []).any { barcode ->
-                    barcode in plan.wisecondorx.existing || barcode in plan.wisecondorx.needed
-                }
-
-                if (family_has_aberrations) {
-                    plan.wisecondorx.need_family_merge[fid] = true
-                }
-            }
-        }
-
-        // Check existing WisecondorX annotated family aberrations files
-        families.each { fid ->
-            def fam_dir = Sharding.getFamilyDir(params.data, fid)
-            def annotated_aberrations_path = "${fam_dir}/svs/wisecondorx/${fid}_aberrations.annotated.bed"
-            def annotated_aberrations_exists = new File(annotated_aberrations_path).exists()
-
-            if (!annotated_aberrations_exists && !(fid in held)) {
-                // Check if family has or will have merged aberrations
-                def family_aberrations_path = "${fam_dir}/svs/wisecondorx/${fid}_aberrations.bed"
-                def has_family_aberrations = new File(family_aberrations_path).exists() || plan.wisecondorx.need_family_merge[fid] == true
-
-                if (has_family_aberrations) {
-                    plan.wisecondorx.need_family_annotate[fid] = true
-                }
-            }
-        }
-
-        // Check existing WisecondorX cohort aberrations file. Merged again whenever a family's
-        // annotated aberrations are (re)built in this run, as the cohort BCF is.
-        def cohort_aberrations_path = "${params.data}/cohorts/${params.cohort_name}/svs/wisecondorx/${params.cohort_name}_aberrations.bed"
-        def cohort_aberrations_exists = new File(cohort_aberrations_path).exists()
-        def family_annotated = plan.wisecondorx.need_family_annotate.any { _fid, needed -> needed == true }
-
-        if (family_annotated) {
-            plan.wisecondorx.need_cohort_merge = true
-        } else if (!cohort_aberrations_exists) {
-            // Check if any families have annotated family aberrations
-            plan.wisecondorx.need_cohort_merge = families.any { fid ->
-                def annotated_family_aberrations_path = "${Sharding.getFamilyDir(params.data, fid)}/svs/wisecondorx/${fid}_aberrations.annotated.bed"
-                new File(annotated_family_aberrations_path).exists()
-            }
-        }
-    }
-
     // Check existing ExpansionHunter outputs. Only when the step is requested, like wisecondorx.
     //
     // The catalog label is part of every file name, as the ancestry panel label is: nothing on
@@ -3152,6 +3124,108 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             // A track of a CRAM aligned again in this run is of the old CRAM
             if (realigned || !Svengers.present(tracks.q0, tracks.q0_tbi)) {
                 plan.svengers.need_allmq.add(barcode)
+            }
+        }
+    }
+
+    // Only when the step is requested, like ancestry, and after svengers, whose wave QC it reads.
+    // The checks per individual and per family are a large share of a planning pass that nothing
+    // reads otherwise: every consumer of plan.wisecondorx - the WISECONDORX call, the summary and
+    // the completion block - is itself gated on the step.
+    if ('wisecondorx' in RunContext.steps) {
+        // A sample's calls are current when its aberrations, chr-prefixed copy and JSON are there
+        // and the JSON names this reference, bin size and predict arguments, and the wave this
+        // run would divide out: the svengers wave QC's track when the QC's cause is one of
+        // wisecondorx_wave_causes, else none. A sample whose wave QC this run's svengers step
+        // makes is predicted again, after it. Calls made before the JSON existed are redone.
+        def wcx = plan.wisecondorx
+        def wcx_expect = [reference: new File(wisecondorxReference()).name,
+                          binsize: params.wisecondorx_binsize as int,
+                          predict_args: (params.wisecondorx_predict_args ?: '').toString()]
+        def wcx_causes = wisecondorxWaveCauses()
+        def wcx_label = params.svengers_label ? params.svengers_label.toString() : ''
+        def wcx_making_qc = wcx_label && wcx_causes && 'svengers' in RunContext.steps
+        individuals.each { barcode ->
+            def smp_dir = Sharding.getSampleDir(params.data, barcode)
+            def npz_path = "${smp_dir}/svs/wisecondorx/${barcode}.${params.wisecondorx_binsize}.npz"
+            def predict_bed_path = "${smp_dir}/svs/wisecondorx/${barcode}_aberrations.bed"
+            def chr_bed_path = "${smp_dir}/svs/wisecondorx/${barcode}_aberrations.chr.bed"
+            def json_path = "${smp_dir}/svs/wisecondorx/${barcode}.wisecondorx.json"
+
+            def npz_exists = new File(npz_path).exists()
+            def qc_now = wcx_making_qc && (barcode in plan.svengers.needed || barcode in plan.svengers.need_wave)
+            def out = (wcx_label && wcx_causes) ? Svengers.outputs(smp_dir, barcode, wcx_label) : null
+            def qc_disk = out && !qc_now && new File(out.wave_qc).length() > 0
+            def track_disk = qc_disk && new File(out.wave).length() > 0
+            def wave = (track_disk && wisecondorxWaveCause(out.wave_qc) in wcx_causes) ? new File(out.wave).name : null
+            def done = new File(predict_bed_path).exists() && new File(chr_bed_path).exists()
+
+            if (done && !qc_now && wisecondorxRun(json_path) == wcx_expect + [wave: wave]) {
+                wcx.existing.add(barcode)
+            } else if (npz_exists || barcode in plan.alignment.existing || barcode in plan.alignment.needed) {
+                // Predicted from its NPZ, or from its CRAM when it has none yet
+                wcx.needed.add(barcode)
+                wcx.need_predict.add(barcode)
+                if (!npz_exists) {
+                    wcx.need_npz.add(barcode)
+                }
+                if (qc_now) {
+                    wcx.wave_from_run.add(barcode)
+                } else if (qc_disk) {
+                    wcx.wave_on_disk[barcode] = [qc: out.wave_qc, wave: track_disk ? out.wave : null]
+                }
+            }
+        }
+
+        // Check existing WisecondorX family aberrations files
+        families.each { fid ->
+            def family_aberrations_path = "${Sharding.getFamilyDir(params.data, fid)}/svs/wisecondorx/${fid}_aberrations.bed"
+            def family_aberrations_exists = new File(family_aberrations_path).exists()
+
+            // Merged again when a member is predicted again in this run
+            def member_predicted = (members_by_family[fid] ?: []).any { barcode -> barcode in plan.wisecondorx.needed }
+            if ((!family_aberrations_exists || member_predicted) && !(fid in held)) {
+                // Check if any family members have or will have individual aberrations
+                def family_has_aberrations = (members_by_family[fid] ?: []).any { barcode ->
+                    barcode in plan.wisecondorx.existing || barcode in plan.wisecondorx.needed
+                }
+
+                if (family_has_aberrations) {
+                    plan.wisecondorx.need_family_merge[fid] = true
+                }
+            }
+        }
+
+        // Check existing WisecondorX annotated family aberrations files
+        families.each { fid ->
+            def fam_dir = Sharding.getFamilyDir(params.data, fid)
+            def annotated_aberrations_path = "${fam_dir}/svs/wisecondorx/${fid}_aberrations.annotated.bed"
+            def annotated_aberrations_exists = new File(annotated_aberrations_path).exists()
+
+            if ((!annotated_aberrations_exists || plan.wisecondorx.need_family_merge[fid] == true) && !(fid in held)) {
+                // Check if family has or will have merged aberrations
+                def family_aberrations_path = "${fam_dir}/svs/wisecondorx/${fid}_aberrations.bed"
+                def has_family_aberrations = new File(family_aberrations_path).exists() || plan.wisecondorx.need_family_merge[fid] == true
+
+                if (has_family_aberrations) {
+                    plan.wisecondorx.need_family_annotate[fid] = true
+                }
+            }
+        }
+
+        // Check existing WisecondorX cohort aberrations file. Merged again whenever a family's
+        // annotated aberrations are (re)built in this run, as the cohort BCF is.
+        def cohort_aberrations_path = "${params.data}/cohorts/${params.cohort_name}/svs/wisecondorx/${params.cohort_name}_aberrations.bed"
+        def cohort_aberrations_exists = new File(cohort_aberrations_path).exists()
+        def family_annotated = plan.wisecondorx.need_family_annotate.any { _fid, needed -> needed == true }
+
+        if (family_annotated) {
+            plan.wisecondorx.need_cohort_merge = true
+        } else if (!cohort_aberrations_exists) {
+            // Check if any families have annotated family aberrations
+            plan.wisecondorx.need_cohort_merge = families.any { fid ->
+                def annotated_family_aberrations_path = "${Sharding.getFamilyDir(params.data, fid)}/svs/wisecondorx/${fid}_aberrations.annotated.bed"
+                new File(annotated_family_aberrations_path).exists()
             }
         }
     }

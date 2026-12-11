@@ -101,7 +101,7 @@ The example files are full of `""`, and it means three different things:
 
 ## Every key, A to Z
 
-108 keys are read by the code; 22 more are in circulation and do nothing. Everything either
+109 keys are read by the code; 22 more are in circulation and do nothing. Everything either
 program can see is in this table. A key that is not here is not read by anything.
 
 **Scope** says whose decision a key is. The cohorts of a data directory share one `samples/` and
@@ -242,6 +242,7 @@ The run warns when it finds otherwise ([Parameters two cohorts disagree on](#par
 | `wisecondorx_binsize` 📄 | `wisecondorx` | [WisecondorX](#wisecondorx) | project |
 | `wisecondorx_predict_args` | `wisecondorx` | [WisecondorX](#wisecondorx) | project |
 | `wisecondorx_reference` | `wisecondorx` | [WisecondorX](#wisecondorx) | project |
+| `wisecondorx_wave_causes` | `wisecondorx`, with `svengers_label` | [WisecondorX](#wisecondorx) | project |
 | `wombat_acmg_ruleset` | `wombat` | [Wombat](#wombat) | project |
 | `wombat_config_list` 📄 | `wombat`; `denovo`, to check `denovo_wombat_config` is in it | [Wombat](#wombat) | project |
 | `wombat_config_path` | `wombat` | [Wombat](#wombat) | project |
@@ -949,6 +950,7 @@ annotated before this change never carry `ANC_ALLELE`.
 | `wisecondorx_reference` | path template | *no default* | Reference NPZ. The literal text `{binsize}` in it is replaced with `wisecondorx_binsize`. |
 | `wisecondorx_binsize` 📄 | integer | *no default* | Bin size, passed to the NPZ conversion and substituted into the path above. |
 | `wisecondorx_predict_args` | string | *no default* | Extra flags passed verbatim to `wisecondorx predict`, e.g. `"--zscore 5 --minrefbins 50"`. The pipeline always passes `--seed 1` before them, so two runs on the same `.npz` give the same calls; a `--seed` here overrides it. |
+| `wisecondorx_wave_causes` | comma-separated list | `replication_timing,replication_timing_reversed,unexplained` | The causes, in the `svengers` step's wave QC (`svs/svengers/<ID>.<svengers_label>.wave_qc.tsv`), whose coverage wave is divided out of a sample's counts before `wisecondorx predict`, with the track that step fits (`<ID>.<svengers_label>.wave.bedgraph.gz`, made when `svengers_pon` has a wave basis). The sample's own NPZ is left as it is. Empty: never. |
 
 `wisecondorx_reference` and `wisecondorx_binsize` are two halves of one setting:
 
@@ -959,6 +961,25 @@ wisecondorx_binsize: 1000
 
 resolves to `reference_wisecondorX_hg38_1000_refsize100.npz`. Change the bin size and you are
 pointing at a different file, which must exist.
+
+**What makes calls current.** Each predict writes `svs/wisecondorx/<ID>.wisecondorx.json`: the
+reference file name, the bin size, the predict arguments, and the wave track divided out (or
+null), with the cause it was read from. A sample is predicted again, and its family and the
+cohort merged again, when that JSON is missing or names anything other than what this run would
+use. Changing `wisecondorx_reference`, `wisecondorx_predict_args` or `wisecondorx_wave_causes`
+therefore redoes every sample, and so does a wave QC that appears or changes; calls made before
+the JSON existed are all redone once. The step runs after `svengers`, and a sample whose wave QC
+that step makes in the same run waits for it.
+
+**The GHFC reference and the wave.** At 1 kb, `reference_wisecondorX_hg38_1000_refsize100_wave504.npz`
+is built from the 424 controls of `..._1000_refsize100.npz` plus 40 genomes with a
+replication-timing or unexplained coverage wave and 40 with a GC wave (its control list is
+beside it). Tested on 25 genomes (2026-12-11), against the reference without them: genomes
+without a wave unchanged; GC-wave genomes from 125 to 74 Mb called (median), with their counts
+as they are; replication-timing and unexplained waves from 888 Mb to 60 Mb and no chromosome
+with |z| > 5, with the wave divided out (126 Mb dividing it out against the old reference).
+Dividing the wave out of GC-wave genomes makes them worse with either reference, hence the
+default causes.
 
 ### Wombat
 
