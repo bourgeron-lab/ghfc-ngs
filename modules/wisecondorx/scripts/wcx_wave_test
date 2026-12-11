@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+
+# Self-contained check of wcx_wave.
+#
+# A synthetic WisecondorX NPZ (1 kb bins, chr1, chr2, X and Y as keys '1', '2', '23', '24', int32
+# counts) with a known wave multiplied in, and its wave as a 100 kb bedGraph:
+#   a cause in --causes with a track: the counts come back as they were before the wave, the wave
+#     interpolated between bin centres and flat beyond them, a contig the track lacks untouched,
+#     the dtype, binsize and quality kept, and the JSON's keys and values;
+#   a cause not in --causes, no QC table, an NA cause, an empty track: no NPZ written, wave null;
+#   a bin size that is not --binsize: refused.
+#
+# Needs python3 with numpy (PYTHON to use another interpreter).
+#
+#   modules/wisecondorx/scripts/wcx_wave_test
+
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+script="${here}/wcx_wave"
+python=${PYTHON:-python3}
+if ! "${python}" -c 'import numpy' 2> /dev/null; then
+    echo "wcx_wave_test: ${python} needs numpy (pip install numpy)" >&2
+    exit 1
+fi
+work=$(mktemp -d)
+trap 'rm -rf "${work}"' EXIT
+cd "${work}"
+
+"${python}" - "${script}" << 'EOF'
+import gzip
+import json
+import os
+import subprocess
+import sys
+
+import numpy as np
+
+script = sys.argv[1]
+failures = []
+
+
+def check(ok, what):
+    if not ok:
+        failures.append(what)
+
+
+def run(*args, ok=True):
+    p = subprocess.run([sys.executable, script] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       universal_newlines=True)
+    if (p.returncode == 0) != ok:
+        sys.exit("wcx_wave {} -> {}\n{}{}".format(" ".join(args), p.returncode, p.stdout, p.stderr))
+    return p
+
+
+rng = np.random.default_rng(1)
+lengths = {"1": 1500, "2": 900, "23": 1200, "24": 300}
+truth = {k: rng.integers(200, 400, n).astype(np.int32) for k, n in lengths.items()}
+
+# The wave, log2 per 100 kb bin, on chr1, chr2 and chrX; none on chrY
+wave = {"chr1": np.sin(np.arange(15) / 2.0) * 0.4, "chr2": np.linspace(-0.3, 0.3, 9), "chrX": np.full(12, 0.25)}
+with gzip.open("S.wave.bedgraph.gz", "wt") as out:
+    out.write("# sample=S wave basis k=10: log2 of the factor\n")
+    for contig in ("chr1", "chr2", "chrX"):
+        for i, v in enumerate(wave[contig]):
+            out.write("{}\t{}\t{}\t{:.5f}\n".format(contig, i * 100000, (i + 1) * 100000, v))
+open("empty.wave.bedgraph.gz", "wb").close()
+
+def factor(contig, n):
+    centres = (np.arange(n) + 0.5) * 1000
+    x = (np.arange(len(wave[contig])) + 0.5) * 100000
+    return np.exp2(np.interp(centres, x, np.round(wave[contig], 5)))
+
+wavy = {k: v.astype(float) for k, v in truth.items()}
+for key, contig in (("1", "chr1"), ("2", "chr2"), ("23", "chrX")):
+    wavy[key] = wavy[key] * factor(contig, lengths[key])
+wavy = {k: np.rint(v).astype(np.int32) for k, v in wavy.items()}
+quality = {"mapped": 123, "filter_rmdup": 4}
+np.savez_compressed("S.1000.npz", binsize=1000.0, sample=wavy, quality=quality)
+np.savez_compressed("S.5000.npz", binsize=5000.0, sample=wavy, quality=quality)
+
+def qc(name, cause):
+    with open(name, "w") as fh:
+        fh.write("sample\twave_score\tcause\tn_bins\n")
+        fh.write("S\t0.21\t{}\t28000\n".format(cause))
+
+qc("rt.tsv", "replication_timing")
+qc("gc.tsv", "gc")
+qc("na.tsv", "NA")
+causes = "replication_timing,replication_timing_reversed,unexplained"
+common = ["--causes", causes, "--reference", "/refs/ref_1000.npz", "--binsize", "1000",
+          "--predict-args", "--zscore 5 --minrefbins 50"]
+
+# A cause to correct, with its track
+run("--npz", "S.1000.npz", "--qc", "rt.tsv", "--wave", "S.wave.bedgraph.gz", "--out", "out.npz",
+    "--json", "rt.json", *common)
+z = np.load("out.npz", allow_pickle=True, encoding="latin1")
+check(float(z["binsize"]) == 1000.0, "binsize kept")
+check(z["quality"].item() == quality, "quality kept")
+got = z["sample"].item()
+check(sorted(got) == sorted(lengths), "every contig kept")
+for key in ("1", "2", "23"):
+    check(got[key].dtype == np.int32, "dtype kept on " + key)
+    err = np.abs(got[key].astype(int) - truth[key])
+    check(err.max() <= 1, "contig {} back to the counts before the wave (max error {})".format(key, err.max()))
+check(np.array_equal(got["24"], wavy["24"]), "a contig the track lacks untouched")
+# Flat beyond the first and last bin centres: the first 50 bins of chr1 take the first value
+check(np.allclose(wavy["1"][:50] / np.exp2(round(wave["chr1"][0], 5)), got["1"][:50], atol=1),
+      "flat before the first bin centre")
+r = json.load(open("rt.json"))
+check(sorted(r) == ["binsize", "cause", "predict_args", "reference", "wave", "wave_qc"], "JSON keys: {}".format(sorted(r)))
+check(r["reference"] == "ref_1000.npz" and r["binsize"] == 1000 and r["predict_args"] == "--zscore 5 --minrefbins 50",
+      "JSON reference, binsize, args: {}".format(r))
+check(r["wave"] == "S.wave.bedgraph.gz" and r["cause"] == "replication_timing" and r["wave_qc"] == "rt.tsv",
+      "JSON wave, cause, QC: {}".format(r))
+
+# Nothing to divide: a cause not listed, no QC, an NA cause, an empty track, no causes at all
+cases = {
+    "gc": ["--qc", "gc.tsv", "--wave", "S.wave.bedgraph.gz"],
+    "noqc": ["--wave", "S.wave.bedgraph.gz"],
+    "na": ["--qc", "na.tsv", "--wave", "S.wave.bedgraph.gz"],
+    "notrack": ["--qc", "rt.tsv", "--wave", "empty.wave.bedgraph.gz"],
+    "nowave": ["--qc", "rt.tsv"],
+}
+for name, extra in cases.items():
+    run("--npz", "S.1000.npz", *extra, "--out", name + ".npz", "--json", name + ".json", *common)
+    check(not os.path.exists(name + ".npz"), name + ": no NPZ written")
+    check(json.load(open(name + ".json"))["wave"] is None, name + ": wave null")
+check(json.load(open("gc.json"))["cause"] == "gc", "the cause kept when not corrected")
+check(json.load(open("na.json"))["cause"] is None, "NA cause read as none")
+run("--npz", "S.1000.npz", "--qc", "rt.tsv", "--wave", "S.wave.bedgraph.gz", "--out", "none.npz",
+    "--json", "none.json", "--causes", "", "--reference", "r.npz", "--binsize", "1000")
+check(not os.path.exists("none.npz") and json.load(open("none.json"))["wave"] is None, "no causes: nothing divided")
+
+# The wrong bin size
+p = run("--npz", "S.5000.npz", "--qc", "rt.tsv", "--wave", "S.wave.bedgraph.gz", "--out", "bad.npz",
+        "--json", "bad.json", *common, ok=False)
+check("bin size" in p.stderr, "bin size refusal: " + p.stderr)
+
+if failures:
+    print("wcx_wave_test: FAILED\n  " + "\n  ".join(failures))
+    sys.exit(1)
+print("wcx_wave_test: ok")
+EOF

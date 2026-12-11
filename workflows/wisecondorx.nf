@@ -4,7 +4,10 @@
  * Merges aberration BED files at family and cohort level
  * Annotates family aberrations with gencode gene and exon information
  * 
- * Skips processing if output files already exist - only runs necessary modules
+ * Predicts the samples the plan found without current calls: none on disk, or calls whose
+ * <ID>.wisecondorx.json names another reference, bin size, predict arguments or wave. With
+ * wisecondorx_wave_causes, a sample whose svengers wave QC gives one of those causes has its
+ * coverage wave divided out of the counts first, so this runs after the svengers step.
  */
 
 // Include modules
@@ -21,6 +24,10 @@ workflow WISECONDORX {
     cram_files         // channel: [barcode, cram, crai] - only CRAMs that need NPZ conversion
     existing_npz_files // channel: [barcode, npz] - existing NPZ files
     need_predict       // list of barcodes that need predict
+    new_wave_qc        // channel: [barcode, wave_qc.tsv] - wave QC rows the svengers step makes in this run
+    new_waves          // channel: [barcode, track] - wave tracks the svengers step makes in this run
+    wave_on_disk       // map: barcode -> [qc: path, wave: path or null], for those predicted with a wave QC on disk
+    wave_from_run      // collection: samples to predict with this run's wave QC
     family_members     // map: [barcode: fid] - mapping of barcodes to family IDs
     need_family_merge  // map: [fid: boolean] - whether family merge is needed
     need_family_annotate // map: [fid: boolean] - whether family annotation is needed
@@ -37,70 +44,37 @@ workflow WISECONDORX {
     all_npz_files = existing_npz_files
         .mix(NPZ_CONVERT.out)
     
-    // Check which samples need predict vs have existing results
-    npz_with_status = all_npz_files
-        .filter { barcode, _npz ->
-            barcode in need_predict
-        }
-        .map { barcode, npz ->
-            def smp_dir = Sharding.getSampleDir(params.data, barcode)
-            def predict_bed = file("${smp_dir}/svs/wisecondorx/${barcode}_aberrations.bed")
-            def chr_bed = file("${smp_dir}/svs/wisecondorx/${barcode}_aberrations.chr.bed")
+    // The wave QC and wave track of each sample to predict, each from exactly one place as the
+    // plan decided: on disk, or made by this run's svengers step. A sample waiting for this run's
+    // wave QC that is not made (a failed call) has nothing to join and is left for the next run.
+    // The track is optional: a panel without a wave basis makes the QC row alone.
+    def reference = file(params.wisecondorx_reference.replace('{binsize}', params.wisecondorx_binsize.toString()))
+    def script = file("${projectDir}/modules/wisecondorx/scripts/wcx_wave", checkIfExists: true)
+    waves = channel.fromList(need_predict
+            .findAll { barcode -> !(barcode in wave_from_run) }
+            .collect { barcode ->
+                def w = wave_on_disk[barcode] ?: [:]
+                tuple(barcode, w.wave ? file(w.wave) : [], w.qc ? file(w.qc) : [])
+            })
+        .mix(new_wave_qc
+            .filter { barcode, _qc -> barcode in need_predict && barcode in wave_from_run }
+            .join(new_waves.filter { barcode, _track -> barcode in wave_from_run }, remainder: true)
+            .filter { _barcode, qc, _track -> qc != null }
+            .map { barcode, qc, track -> tuple(barcode, track ?: [], qc) })
 
-            def has_predict = predict_bed.exists()
-            def has_chr = chr_bed.exists()
-            
-            [barcode: barcode, npz: npz, 
-             predict_bed: predict_bed, chr_bed: chr_bed,
-             has_predict: has_predict, has_chr: has_chr]
-        }
-    
-    // Samples needing PREDICT
-    npz_for_predict = npz_with_status
-        .filter { rec -> !rec.has_predict }
-        .map { rec -> tuple(rec.barcode, rec.npz, file(params.wisecondorx_reference.replace('{binsize}', params.wisecondorx_binsize.toString()))) }
-    
-    // Existing predict results
-    existing_predict_beds = npz_with_status
-        .filter { rec -> rec.has_predict }
-        .map { rec -> tuple(rec.barcode, rec.predict_bed) }
-    
-    // Run WisecondorX predict
-    PREDICT(npz_for_predict)
-    
-    // Extract aberrations BED files from predict output
-    new_aberrations_beds = PREDICT.out
-        .map { barcode, bed, _stats, _segments, _bins ->
-            tuple(barcode, bed)
-        }
-    
-    // Combine new + existing predict results
-    all_aberrations_beds = new_aberrations_beds.mix(existing_predict_beds)
-    
-    // Check which samples need chr reformat
-    aberrations_with_chr_status = all_aberrations_beds
-        .map { barcode, bed ->
-            def chr_bed = file("${Sharding.getSampleDir(params.data, barcode)}/svs/wisecondorx/${barcode}_aberrations.chr.bed")
-            def has_chr = chr_bed.exists()
-            [barcode: barcode, bed: bed, chr_bed: chr_bed, has_chr: has_chr]
-        }
-    
-    // Samples needing chr reformat
-    beds_for_chr_reformat = aberrations_with_chr_status
-        .filter { rec -> !rec.has_chr }
-        .map { rec -> tuple(rec.barcode, rec.bed) }
-    
-    // Existing chr-reformatted beds
-    existing_chr_beds = aberrations_with_chr_status
-        .filter { rec -> rec.has_chr }
-        .map { rec -> tuple(rec.barcode, rec.chr_bed) }
-    
-    // Reformat chromosome names to add chr prefix
-    REFORMAT_CHR(beds_for_chr_reformat)
-    
-    // Combine new + existing chr-reformatted results
-    all_chr_aberrations = REFORMAT_CHR.out.chr_aberrations.mix(existing_chr_beds)
-    
+    // Every sample the plan found without current calls is predicted, whatever is on disk:
+    // calls made against another reference, with other arguments or another wave are redone
+    PREDICT(
+        all_npz_files
+            .filter { barcode, _npz -> barcode in need_predict }
+            .join(waves)
+            .map { barcode, npz, wave, qc -> tuple(barcode, npz, reference, wave, qc, script) }
+    )
+
+    // Reformat chromosome names to add chr prefix, for every sample predicted in this run
+    REFORMAT_CHR(PREDICT.out.map { barcode, bed, _stats, _segments, _bins, _json -> tuple(barcode, bed) })
+    all_chr_aberrations = REFORMAT_CHR.out.chr_aberrations
+
     // Merge family aberrations if needed
     if (need_family_merge && !need_family_merge.isEmpty()) {
         // Every existing chr-prefixed aberrations file of a member of a family to be merged, not
@@ -109,7 +83,7 @@ workflow WISECONDORX {
         // anyway, so the glob found nothing more, just slowly.
         all_existing_chr_aberrations = channel.fromList(
             family_members
-                .findAll { _barcode, fid -> need_family_merge[fid] == true }
+                .findAll { barcode, fid -> need_family_merge[fid] == true && !(barcode in need_predict) }
                 .collect { barcode, _fid ->
                     tuple(barcode, file("${Sharding.getSampleDir(params.data, barcode)}/svs/wisecondorx/${barcode}_aberrations.chr.bed"))
                 }

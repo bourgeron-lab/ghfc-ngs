@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""The WisecondorX input of one sample, with SVengers' coverage wave divided out when its cause
+calls for it, and the record of how the sample was predicted.
+
+The svengers step's wave-qc row gives the wave's cause, and with a panel that has a wave basis
+the fitted wave as a 100 kb bedGraph (log2 of the factor). When the cause is one of --causes and
+the track is there, each bin's count is divided by 2 ** (the wave linearly interpolated at the
+bin's centre, flat beyond the first and last bin centres, 1 on a contig the track lacks) and
+rounded, in the count's own integer type: --out is that NPZ. Otherwise nothing is written and
+predict reads the sample's own NPZ.
+
+The JSON (--json) is what the planner compares with what it expects, to know whether the
+sample's calls are current: the reference file name, the bin size, the predict arguments, and
+the wave track divided out (its file name) or null. The cause and the QC file are kept for
+reading only.
+
+    wcx_wave --npz S.1000.npz [--qc S.<label>.wave_qc.tsv] [--wave S.<label>.wave.bedgraph.gz]
+             --causes replication_timing,replication_timing_reversed,unexplained
+             --reference ref.npz --binsize 1000 --predict-args '...'
+             --out S.wave.npz --json S.wisecondorx.json
+"""
+
+import argparse
+import gzip
+import json
+import os
+import sys
+
+import numpy as np
+
+CONTIG = {"23": "chrX", "24": "chrY"}
+
+
+def read_cause(path):
+    """The cause column of a wave-qc table's one row, or None."""
+    with open(path) as fh:
+        header = fh.readline().rstrip("\n").split("\t")
+        row = fh.readline().rstrip("\n").split("\t")
+    if "cause" not in header or len(row) != len(header):
+        return None
+    cause = row[header.index("cause")]
+    return cause if cause and cause != "NA" else None
+
+
+def read_wave(path):
+    """contig -> (bin centres, log2 factors), sorted by position."""
+    wave = {}
+    with gzip.open(path, "rt") as fh:
+        for line in fh:
+            if line.startswith("#") or not line.strip():
+                continue
+            contig, start, end, value = line.rstrip("\n").split("\t")[:4]
+            wave.setdefault(contig, []).append(((int(start) + int(end)) / 2.0, float(value)))
+    return {c: (np.array([p[0] for p in sorted(v)]), np.array([p[1] for p in sorted(v)])) for c, v in wave.items()}
+
+
+def divide(sample, binsize, wave):
+    """The sample's counts, each contig's divided by its wave at the bin centres."""
+    out = {}
+    for key, counts in sample.items():
+        track = wave.get(CONTIG.get(key, "chr" + key))
+        if track is None or counts is None or len(counts) == 0:
+            out[key] = counts
+            continue
+        centres = (np.arange(len(counts)) + 0.5) * binsize
+        factor = np.exp2(np.interp(centres, track[0], track[1]))
+        out[key] = np.rint(counts / factor).astype(counts.dtype)
+    return out
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--npz", required=True)
+    ap.add_argument("--qc")
+    ap.add_argument("--wave")
+    ap.add_argument("--causes", default="")
+    ap.add_argument("--reference", required=True)
+    ap.add_argument("--binsize", type=int, required=True)
+    ap.add_argument("--predict-args", default="")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--json", required=True)
+    a = ap.parse_args(argv)
+
+    causes = {c.strip() for c in a.causes.split(",") if c.strip()}
+    cause = read_cause(a.qc) if a.qc else None
+    has_wave = bool(a.wave) and os.path.getsize(a.wave) > 0
+    corrected = cause in causes and has_wave
+
+    if corrected:
+        z = np.load(a.npz, allow_pickle=True, encoding="latin1")
+        binsize = float(z["binsize"])
+        if int(binsize) != a.binsize:
+            sys.exit("wcx_wave: {} has bin size {:g}, expected {}".format(a.npz, binsize, a.binsize))
+        sample = divide(z["sample"].item(), binsize, read_wave(a.wave))
+        np.savez_compressed(a.out, binsize=z["binsize"], sample=sample, quality=z["quality"].item())
+
+    record = {
+        "reference": os.path.basename(a.reference),
+        "binsize": a.binsize,
+        "predict_args": a.predict_args,
+        "wave": os.path.basename(a.wave) if corrected else None,
+        "cause": cause,
+        "wave_qc": os.path.basename(a.qc) if a.qc else None,
+    }
+    with open(a.json, "w") as fh:
+        json.dump(record, fh, indent=1, sort_keys=True)
+        fh.write("\n")
+    print("{}: cause {}, {}".format(os.path.basename(a.npz), cause,
+                                    "wave divided out" if corrected else "counts as they are"))
+
+
+if __name__ == "__main__":
+    main()

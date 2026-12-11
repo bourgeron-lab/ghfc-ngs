@@ -461,7 +461,7 @@ family is (re)annotated in the run.
 
 CNV/SV calling using WisecondorX:
 1. **NPZ conversion** - Convert CRAM to NPZ format for WisecondorX
-2. **Predict** - Call CNVs using WisecondorX predict
+2. **Predict** - Call CNVs using WisecondorX predict; after the `svengers` step, a sample whose wave QC gives a cause in `wisecondorx_wave_causes` has its coverage wave divided out of the counts first. `<ID>.wisecondorx.json` records the reference, arguments and wave, and a sample whose record differs from the run's is predicted again
 3. **Chr reformat** - Reformat chromosome names
 4. **Family merge** - Merge aberrations within families
 5. **Annotation** - Annotate aberrations with gene and exon information
@@ -857,6 +857,7 @@ The pipeline automatically detects existing files and skips unnecessary work. Al
 - **Wombat TSV files**: `${data}/families/{S1}/{S2}/${FID}/wombat/${FID}.rare.${vep_config_name}.annotated.${config_name}.tsv`, and `wombat/inputs/${FID}.rare.${vep_config_name}.annotated.${config_name}.inputs.tsv` identical to the snapshot the run builds from the pedigree (or, with no snapshot, a `${FID}.pedigree.tsv` holding the family's rows)
 - **WisecondorX NPZ files**: `${data}/samples/{S1}/{S2}/${barcode}/svs/wisecondorx/${barcode}.${wisecondorx_binsize}.npz`
 - **WisecondorX aberrations**: `${data}/samples/{S1}/{S2}/${barcode}/svs/wisecondorx/${barcode}_aberrations.chr.bed`
+- **WisecondorX run record**: `${data}/samples/{S1}/{S2}/${barcode}/svs/wisecondorx/${barcode}.wisecondorx.json`
 - **Cohort BCF files**: `${data}/cohorts/${cohort_name}/vcfs/${cohort_name}.common_gt.bcf` (and `.csi`)
 - **Cohort Wombat tables**: `${data}/cohorts/${cohort_name}/wombat/${cohort_name}.rare.${vep_config_name}.annotated.${config_name}.results.tsv`
 - **Cohort WisecondorX aberrations**: `${data}/cohorts/${cohort_name}/svs/wisecondorx/${cohort_name}_aberrations.bed`
