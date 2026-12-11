@@ -1060,7 +1060,7 @@ The `mei` step calls mobile element insertions with [MEGAnE](https://github.com/
   It writes `GRCh38.mk` and `GRCh38.mi`; give `mei_kmer` the `.mk`. MEGAnE's BLAST database and RepeatMasker annotation are those of the 1000 Genomes GRCh38 reference, built into the image; their main chromosomes are those of any GRCh38.
 - **The label is the cache**, as for ExpansionHunter. Give a new label to a new MEGAnE version or new settings: nothing on disk records which version made a call.
 - **Reference.** Each sample is called against `ref`, which must be the reference its CRAM was aligned to. A CRAM whose contigs are not all in `ref` (aligned to `1` rather than `chr1`, say) fails at once and is not retried. CRAM 3.1 is read as it is.
-- **Resources.** A 30-40x genome takes 1 to 4 hours on 4 CPUs and up to 8 GB of memory; it asks for 12 GB, with 12 GB more on each of two retries after running out of memory. Each sample publishes, beside its two VCFs, about 60 MB of the intermediate files the family joint calling reads.
+- **Resources.** A 30-40x genome takes 1 to 4 hours on 4 CPUs and up to 8 GB of memory; it asks for 12 GB and 12 h, with 12 GB and 12 h more on each of two retries after running out of memory or time (so at most 36 GB and 36 h; then it is left out, with a warning). MEGAnE catches the kill of a process it runs out of memory (its genome-wide `blastn`) and exits 1: the task then exits 137 so that it is retried as well. A chimeric library is the usual cause of both; see *Chimeric libraries* below. Each sample publishes, beside its two VCFs, about 60 MB of the intermediate files the family joint calling reads.
 - **Chimeric libraries.** A library with many chimeric reads makes MEGAnE run for a day or more, or run out of memory, and its calls are mostly noise: in CANDY_mpx the three genomes with 4.3-5.4% of their chr20 reads paired across chromosomes had 370-834 PASS calls no other genome has, against a median of 4. `mei_max_diff_chrom_share` leaves out every sample above it, as one with no CRAM is: it is not called, a call it already has is not used, its family is joint-called without it (a parent left out makes its child's insertions `parent_ungenotyped`, never `absent_in_parents`), and the cohort does not wait for it. The share is genomeqc's: read from `<ID>.<genomeqc_label>.chimeric.tsv`, or from the `.stats.txt` it is computed from for a sample measured before that table existed; a sample with neither is called. The platform medians are 1.1-2.1%, and `0.05` left out three genomes of CANDY_mpx; a lower value starts to leave out usable ones (at 4.3%, one with 614 private calls and one with 64). Shares just under it can still be noisy, and other causes too: compare a sample's private calls with the cohort's. The plan lists the samples left out, with their share; the families and the cohort files name them in their `inputs.tsv`, so changing the value, or a sample measured since, rebuilds those it changes, from the calls on disk.
 - **Family joint calling.** MEGAnE's `joint_calling_hs` merges the members' insertions and genotypes every member at every site from those files, without reading the CRAMs again: a member is `0/0` at a site it was looked at and lacks, rather than simply missing. The transmission table checks each child's PASS Alu, L1 and SVA insertions against the parents' joint genotypes and their own calls of any class within 100 bp (an SVA is often called Alu or L1 in a parent), and flags those in centromeres and the acrocentric short arms (`modules/mei/resources/GRCh38.mei_mask.bed`, the UCSC acen, gvar and stalk bands with 50 kb on each side), where calls found in a child alone are artefacts.
 - **Genes.** The cohort scoring reads its transcripts from `<annotation_annotation_path>/gencode/<annotation_gencode>.annotation.gtf.gz`, the GTF the `roh` and `wisecondorx` BEDs were made from, so `mei` needs those two keys set too. Each insertion gets the most severe consequence over the transcripts it falls in or within 1 kb upstream of, ties going to MANE Select, then Ensembl canonical: `coding`, `splice_region` (in an intron, at most 50 bp from an exon: donor, acceptor, polypyrimidine tract and most branch points), `utr5`, `utr3`, `noncoding_exon`, `intron`, `upstream`, `intergenic`; with the transcript, the exon or intron number and, in an intron, the distance to the nearer exon.
@@ -1646,7 +1646,7 @@ resources:
 ```
 
 **Settings.** `cpus` (a whole number), `memory` and `memory_step` (with a unit: `8.GB`,
-`500.MB`), `time` (with a unit: `4.h`, `30.m`). Any of them can be given for the process, for
+`500.MB`), `time` and `time_step` (with a unit: `4.h`, `30.m`). Any of them can be given for the process, for
 a glob, or for an id. `families:` applies to the processes that run once per family, keyed by
 `fid`, and `samples:` to those that run once per sample, keyed by `barcode`. A process that
 runs once for the whole cohort (`SNVS_COHORT_MERGE`, `MERGE_WOMBAT`...) only takes the
@@ -1658,11 +1658,12 @@ first glob that matches it (in the order of the file), then the process, then th
 `FAM042: { memory: 200.GB }` keeps the process's `cpus`, `time` and `memory_step`. Ids are
 compared as text, so a numeric fid matches whether or not it is quoted.
 
-**Retries.** Memory on attempt *n* is `memory + (n - 1) × memory_step`. Every default keeps
-its retry step — `{ 8.GB * task.attempt }` became `memory 8.GB, memory_step 8.GB` — so a
-cohort that overrides only `memory` still gets more on each retry. `cpus` and `time` do not
-grow. A task killed by its time limit therefore fails again on every retry, so leave a
-generous margin on `time`.
+**Retries.** Memory on attempt *n* is `memory + (n - 1) × memory_step`, and time
+`time + (n - 1) × time_step`. Every default keeps its memory step — `{ 8.GB * task.attempt }`
+became `memory 8.GB, memory_step 8.GB` — so a cohort that overrides only `memory` still gets
+more on each retry. `cpus` do not grow, and `time` only where a `time_step` is set (none by
+default; `MEI_CALL` has 12 h, so 12, 24 then 36 h): elsewhere a task killed by its time limit
+fails again on every retry, so leave a generous margin on `time`.
 
 **Process names.** A process key is a name as the process runs, matched in full, or a regex
 matched against the whole name. A process included under another name runs under that name:

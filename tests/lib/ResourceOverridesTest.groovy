@@ -33,6 +33,10 @@ Check.that('bad values are errors: unitless memory, bad duration, fractional cpu
     assert errors.size() == 4
     assert errors.any { it.contains('.memory: expected a memory with its unit') }
     assert errors.any { it.contains('.time: expected a duration') }
+    assert check([MEI_CALL: [time_step: '12.h']]).errors == []
+    assert check([MEI_CALL: [time_step: 'later']]).errors.any { it.contains('.time_step: expected a duration') }
+    // a time_step above max_time is only a step: no clamping warning
+    assert check([MEI_CALL: [time_step: '72.h']]).warnings == []
     assert errors.any { it.contains('.cpus: expected a whole number') }
     assert errors.any { it.contains('.ram: unknown setting') }
 }

@@ -26,6 +26,10 @@ process MEI_CALL {
   than chr1) fails at once with exit status 64, which is never retried. MEGAnE reads CRAM
   3.1 (htslib 1.14).
 
+  When a process MEGAnE runs is killed for memory (its genome-wide blastn, on a chimeric
+  library), MEGAnE catches it and exits 1: the task then exits 137, as when it is killed
+  itself, so that it is retried with more memory and more time (nextflow.config).
+
   Parameters
   ----------
   barcode : val
@@ -85,13 +89,25 @@ process MEI_CALL {
   # pybedtools and BLAST write their temporary files under TMPDIR; the host value is not mounted
   export TMPDIR=\$(pwd)
 
+  # MEGAnE catches the kill of a child that ran out of memory (its genome-wide blastn, mostly) and
+  # exits 1, which would not be retried: such a failure exits 137, as the kill of the task itself
+  # does, so that it is retried with more memory and time
+  megane_status=0
   call_genotype_38 \\
       -i ${cram} \\
       -fa ${ref} \\
       -mk ${kmer_mk} \\
       -outdir megane \\
       -sample_name ${barcode} \\
-      -p ${task.cpus}
+      -p ${task.cpus} 2> megane.err || megane_status=\$?
+  cat megane.err >&2
+  if [ "\${megane_status}" -ne 0 ]; then
+    if grep -qE 'Non-zero return code (137|-9) from|MemoryError|std::bad_alloc' megane.err megane/for_debug.log 2> /dev/null; then
+      echo "ERROR: MEGAnE ran out of memory (exit \${megane_status}, a process it ran was killed): exiting 137 to be retried with more" >&2
+      exit 137
+    fi
+    exit "\${megane_status}"
+  fi
 
   for f in MEI_final_gaussian_genotyped.vcf absent_MEs_genotyped.vcf breakpoint_pairs_pooled_all.txt.gz \\
            overhang_to_MEI_list.txt.gz absent.txt.gz sva_rescue.txt; do
