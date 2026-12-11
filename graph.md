@@ -180,6 +180,8 @@ flowchart TB
         gqc_units["samples/**{barcode}**/qc/genomeqc/**{barcode}**.**{label}**.units.tsv"]:::os
         gqc_unmapped_call["genomeqc_tables unmapped (CRAM index: unplaced bytes)"]
         gqc_unmapped["samples/**{barcode}**/qc/genomeqc/**{barcode}**.**{label}**.unmapped.tsv"]:::os
+        gqc_chimeric_call["genomeqc_tables chimeric (chr20 stats: mates on two chromosomes)"]
+        gqc_chimeric["samples/**{barcode}**/qc/genomeqc/**{barcode}**.**{label}**.chimeric.tsv"]:::os
         gqc_family_call["genomeqc_tables family (SNV and indel profile per member)"]
         gqc_family["families/**{FID}**/qc/**{FID}**.**{label}**.{variants,inputs}.tsv"]:::of
         gqc_cohort_call["genomeqc_tables cohort (seq_class, platform, CELL_LINE, outliers of the class)"]
@@ -187,6 +189,7 @@ flowchart TB
         gqc_sample_call --> gqc_sample --> gqc_cohort_call --> gqc_cohort
         gqc_units_call --> gqc_units --> gqc_cohort_call
         gqc_unmapped_call --> gqc_unmapped --> gqc_cohort_call
+        gqc_sample --> gqc_chimeric_call --> gqc_chimeric --> gqc_cohort_call
         gqc_family_call --> gqc_family --> gqc_cohort_call
     end
 
