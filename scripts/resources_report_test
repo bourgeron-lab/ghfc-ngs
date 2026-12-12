@@ -64,6 +64,11 @@ grep -q '^    families:$' <<<"${suggestion}" || fail "no families section: ${sug
 grep -q "^      'FAM-42': { memory: 50.GB }    # peak 40.0 GB, tag FAM-42-rare_high_impact$" <<<"${suggestion}" \
   || fail "FAM-42 outlier: ${suggestion}"
 [[ $(grep -c "^      '" <<<"${suggestion}") -eq 1 ]] || fail "more outliers than FAM-42: ${suggestion}"
+# PYWOMBAT kept its one CPU busy: nothing fewer to suggest, and one CPU is never called bound
+grep -q 'cpus' <<<"${suggestion}" && fail "PYWOMBAT cpus: ${suggestion}"
+# GLNEXUS_FAMILY asked for 4 and kept 2 busy: 2 x 1.25, rounded up
+glsuggest=$(sed -n '/^  GLNEXUS_FAMILY:/,/^  [A-Z]/p' <<<"${out}")
+grep -q '^    cpus: 3    # was 4; 95% of tasks kept 2.0 cores busy on average$' <<<"${glsuggest}" || fail "GLNEXUS_FAMILY cpus: ${glsuggest}"
 
 # Only what --process selects
 out=$("${report}" run --process 'GLNEXUS.*' --top 0)
@@ -74,7 +79,7 @@ grep -q '^1 tasks from 2 trace file(s)' <<<"${out}" || fail "--process count: ${
 out=$("${report}" run/reports/trace_20260101-100000.txt --suggest)
 grep -Eq '^    memory: 4\.GB    # p99 peak 3\.0 GB over 2 tasks$' <<<"${out}" \
   || fail "suggestion without asked memory: $(grep '^    memory:' <<<"${out}")"
-grep -E '^ +[a-z_]+: ' <<<"${out}" | grep -Ev '^ +[a-z_]+: [0-9]+\.(GB|h)( |$)' \
+grep -E '^ +[a-z_]+: ' <<<"${out}" | grep -Ev '^ +([a-z_]+: [0-9]+\.(GB|h)|cpus: [0-9]+)( |$)' \
   && fail "a suggested value is not just a number and a unit"
 
 "${report}" nowhere 2>/dev/null && fail "a missing path did not fail"
@@ -84,7 +89,7 @@ grep -E '^ +[a-z_]+: ' <<<"${out}" | grep -Ev '^ +[a-z_]+: [0-9]+\.(GB|h)( |$)' 
 mkdir -p COH/reports
 printf '%s\n' \
   $'task_id\thash\tnative_id\tprocess\ttag\tname\tstatus\texit\tattempt\tcpus\tmemory\ttime\tsubmit\tduration\trealtime\t%cpu\tpeak_rss\tpeak_vmem\trchar\twchar' \
-  $'1\tff/000001\t901\tSNVS:SNVS_COHORT_MERGE\tCOH\tSNVS:SNVS_COHORT_MERGE (COH)\tCOMPLETED\t0\t1\t2\t16 GB\t1d\t2026-01-03 10:00:00.000\t1h\t50m\t150.0%\t9 GB\t10 GB\t1 MB\t1 MB' \
+  $'1\tff/000001\t901\tSNVS:SNVS_COHORT_MERGE\tCOH\tSNVS:SNVS_COHORT_MERGE (COH)\tCOMPLETED\t0\t1\t2\t16 GB\t1d\t2026-01-03 10:00:00.000\t1h\t50m\t190.0%\t9 GB\t10 GB\t1 MB\t1 MB' \
   > COH/reports/trace_20260103-100000.txt
 "${report}" run COH --json --top 1 > report.json
 python3 - report.json <<'EOF' || fail "--json: see above"
@@ -107,9 +112,65 @@ assert (s['memory_gb'], s['time_h']) == (4, 3), s
 assert [(o['section'], o['id'], o['memory_gb'], o['cohort']) for o in s['outliers']] == [('families', 'FAM-42', 50, 'run')], s
 c = doc['processes']['SNVS_COHORT_MERGE']
 assert c['level'] == 'cohort' and list(c['cohorts']) == ['COH'], c
-assert c['cpu_busy'] == 0.75 and c['asked']['time'] == 86400, c
-assert c['cohorts']['COH']['suggest'] == {'memory_gb': 12, 'time_h': 2}, c['cohorts']
+assert c['cpu_busy'] == 0.95 and c['asked']['time'] == 86400, c
+# Two CPUs asked, 1.9 busy: bound
+assert c['cohorts']['COH']['suggest'] == {'memory_gb': 12, 'time_h': 2, 'cpus': None, 'cpu_bound': True}, c['cohorts']
+assert c['cores'] == {'p50': 1.9, 'p95': 1.9, 'max': 1.9}, c['cores']
+assert (p['suggest']['cpus'], p['suggest']['cpu_bound']) == (None, False), p['suggest']
+g = doc['processes']['GLNEXUS_FAMILY']['suggest']
+assert (g['cpus'], g['cpu_bound']) == (3, False), g
+# Without --cohorts, no sizes
+assert doc['cohort_sizes'] == {} and p['by_size'] is None, doc['cohort_sizes']
 EOF
+
+# --cohorts: sizes from the pedigrees. PYWOMBAT in GRO peaks at 1 GB per member, so it grows
+# with family size; G9 has no pedigree row. SNVS_COHORT_MERGE ran in C1-C3, whose peaks grow
+# with their individuals; C4 has a pedigree and no run yet, so it gets an estimate.
+header=$'task_id\thash\tnative_id\tprocess\ttag\tname\tstatus\texit\tattempt\tcpus\tmemory\ttime\tsubmit\tduration\trealtime\t%cpu\tpeak_rss\tpeak_vmem\trchar\twchar'
+mkdir -p GRO/reports cohorts/GRO cohorts/C1 cohorts/C2 cohorts/C3 cohorts/C4
+{
+  echo "${header}"
+  for i in 1 2 3 4 5 6 7 8 9; do
+    m=$(( (i - 1) % 4 + 1 ))
+    printf '%s\n' "${i}"$'\tg/'"${i}"$'\t'"${i}"$'\tWOMBAT:PYWOMBAT\tG'"${i}"$'-rare\tWOMBAT:PYWOMBAT (G'"${i}"$'-rare)\tCOMPLETED\t0\t1\t1\t8 GB\t1d\t2026-01-04 10:00:00.000\t1m\t'"${m}"$'m\t90.0%\t'"${m}"$' GB\t1 GB\t1 MB\t1 MB'
+    if [[ ${i} -lt 9 ]]; then for j in $(seq 1 "${m}"); do printf 'G%s\tG%s_%s\t0\t0\t1\t2\n' "${i}" "${i}" "${j}"; done >> cohorts/GRO/GRO.pedigree.tsv; fi
+  done
+} > GRO/reports/trace_20260104-100000.txt
+for c in 1 2 3; do
+  mkdir -p "C${c}/reports"
+  printf '%s\n' "${header}" \
+    "1"$'\tc/'"${c}"$'\t'"${c}"$'\tSNVS:SNVS_COHORT_MERGE\tC'"${c}"$'\tSNVS:SNVS_COHORT_MERGE (C'"${c}"$')\tCOMPLETED\t0\t1\t4\t64 GB\t1d\t2026-01-05 10:00:00.000\t1h\t'"${c}"$'h\t100.0%\t'"$(( 10 * c ))"$' GB\t1 GB\t1 MB\t1 MB' \
+    > "C${c}/reports/trace_20260105-100000.txt"
+  for j in $(seq 1 $(( 100 * c ))); do printf 'F%s\tI%s\t0\t0\t1\t2\n' "${j}" "${j}"; done > "cohorts/C${c}/C${c}.pedigree.tsv"
+done
+for j in $(seq 1 400); do printf 'F%s\tI%s\t0\t0\t1\t2\n' "${j}" "${j}"; done > cohorts/C4/C4.pedigree.tsv
+"${report}" GRO C1 C2 C3 --json --cohorts cohorts > sizes.json
+python3 - sizes.json <<'EOF' || fail "--cohorts: see above"
+import json, sys
+doc = json.load(open(sys.argv[1]))
+GB = 1024 ** 3
+assert doc['cohort_sizes']['GRO'] == {'families': 8, 'individuals': 20}, doc['cohort_sizes']
+assert doc['cohort_sizes']['C4'] == {'families': 400, 'individuals': 400}, doc['cohort_sizes']
+w = doc['processes']['PYWOMBAT']['by_size']
+assert [(r['members'], r['families'], r['max']) for r in w['rows']] == [(1, 2, GB), (2, 2, 2 * GB), (3, 2, 3 * GB), (4, 2, 4 * GB)], w['rows']
+assert w['unsized'] == 1, w
+f = w['formula']
+assert f['points'] == 8 and abs(f['r2'] - 1) < 1e-9 and f['grows'], f
+assert abs(f['per'] - 1.25 * GB) < 1 and abs(f['base']) < 1, f
+m = doc['processes']['SNVS_COHORT_MERGE']['by_size']
+assert [(r['cohort'], r['individuals'], r['peak']) for r in m['rows']] == [('C1', 100, 10 * GB), ('C2', 200, 20 * GB), ('C3', 300, 30 * GB)], m['rows']
+# 0.1 GB per individual, times 1.25: 50 GB for C4's 400; 2 x 4 h of run time
+assert m['formula']['grows'], m['formula']
+assert m['estimates'] == {'C4': {'individuals': 400, 'memory_gb': 50, 'time_h': 8}, 'GRO': {'individuals': 20, 'memory_gb': 13, 'time_h': 1}}, m['estimates']
+EOF
+
+# Peaks that do not follow the cohort's size: the estimate is the largest peak, with the margin
+sed -i.bak 's/\t30 GB\t1 GB/\t5 GB\t1 GB/' C3/reports/trace_20260105-100000.txt
+"${report}" C1 C2 C3 --json --cohorts cohorts | python3 -c '
+import json, sys
+m = json.load(sys.stdin)["processes"]["SNVS_COHORT_MERGE"]["by_size"]
+assert not m["formula"]["grows"], m["formula"]
+assert m["estimates"]["C4"]["memory_gb"] == 25, m["estimates"]' || fail "estimate without growth"
 
 # --modules: the checkout whose modules say which input a process takes. An empty one knows none.
 mkdir -p mods/x

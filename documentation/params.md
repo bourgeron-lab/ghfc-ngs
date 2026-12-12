@@ -1694,12 +1694,21 @@ scripts/resources_report /pasteur/helix/projects/ghfc_wgs/WGS/GHFC-GRCh38/runs/C
 ```
 
 `--suggest` prints a `resources:` block to review: each process sized to cover 99% of its
-tasks with a 25% margin, and the families and samples above that listed by id. The block is
-printed, never written anywhere.
+tasks with a 25% margin, and the families and samples above that listed by id. `cpus` is
+suggested only downwards: the cores 95% of the tasks kept busy on average (`%cpu`), with the
+margin, when that is fewer than they asked for. A trace cannot show a task wanting more cores
+than it had, so a process whose tasks kept nearly all of two or more busy is only said to be
+CPU-bound. `%cpu` is an average over the run: a tool busy on every core for a short phase reads
+low, and runs longer with fewer. The block is printed, never written anywhere.
+
 `--json` prints the same figures and suggestion, per process and per cohort, as one JSON
-document; GHFC Desk ships a copy of the script and pipes it to `python3 -` with `--modules`
-pointing at a cohort's pipeline checkout, so keep the script stdlib-only and Python 3.6
-compatible.
+document. With `--cohorts DIR` (the project's `cohorts/`), the pedigrees give each family's
+size and each cohort's: for a process run once per family, peak memory by number of members and
+a size formula when the peak grows with it (to write in the process's `ext` in
+`nextflow.config`, as below, since `resources` takes fixed values); for one run once per cohort,
+an estimate for the cohorts it has not run for. GHFC Desk ships a copy of the script and pipes
+it to `python3 -` with `--modules` pointing at a cohort's pipeline checkout, so keep the script
+stdlib-only and Python 3.6 compatible.
 
 **Sizing from the data.** A default in `nextflow.config`, a process's `ext`, can follow the
 size of the task's inputs: `ext = [memory: { 8.GB + 2.GB * barcodes.size() }, memory_step: 8.GB]`
