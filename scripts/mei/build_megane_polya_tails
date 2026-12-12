@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Where each Alu, L1 and SVA consensus's poly-A tail starts, in MEGAnE's element library.
+
+MEGAnE (call_genotype_38) aligns the clipped reads of an insertion to the Dfam 3.2 human
+consensuses of its docs/Dfam3.2_human.rep, and those of the poly-A elements end in their A
+tail (AluYa5: 311 bp, tail from 281). A call with both junctions whose element 3' end
+reaches the tail therefore holds the poly-A tail; the cohort scoring (mei_cohort_score
+--tails) reads this table for its polya column.
+
+The tail is the 3' run of A (or N), extended over 10-base windows of at least 8 A, so a
+short interruption does not end it. A consensus with no tail of 5 bp or more (most L1
+fragments: _5end, _orfN, old subfamilies) is written with tail_length 0, and the scoring
+says nothing of it.
+
+Usage: build_megane_polya_tails <Dfam3.2_human.rep> > modules/mei/resources/megane_dfam32_polya_tails.tsv
+
+Output columns: subfamily, dfam_class, length, tail_start (0-based), tail_length.
+"""
+
+import sys
+
+CLASSES = ("SINE/Alu", "LINE/L1", "Retroposon/SVA")
+
+
+def read_rep(path):
+    """name -> (class, sequence) of a MEGAnE .rep file: '>name<TAB>class<TAB>.' then sequence lines."""
+    seqs, order, name = {}, [], None
+    with open(path) as fh:
+        for line in fh:
+            line = line.rstrip("\n")
+            if line.startswith(">"):
+                f = line[1:].split("\t")
+                name = f[0]
+                seqs[name] = [f[1] if len(f) > 1 else "", []]
+                order.append(name)
+            elif name is not None:
+                seqs[name][1].append(line.strip().upper())
+    return [(n, seqs[n][0], "".join(seqs[n][1])) for n in order]
+
+
+def tail_start(seq):
+    """0-based start of the 3' A tail of seq (len(seq) when there is none)."""
+    j = len(seq)
+    while j > 0 and seq[j - 1] in "AN":
+        j -= 1
+    while j >= 10 and sum(c == "A" for c in seq[j - 10:j]) >= 8:
+        j -= 10
+        while j > 0 and seq[j - 1] == "A":
+            j -= 1
+    return j
+
+
+def main(argv):
+    if len(argv) != 2:
+        sys.exit(__doc__)
+    print("#subfamily\tdfam_class\tlength\ttail_start\ttail_length")
+    for name, cls, seq in sorted(read_rep(argv[1])):
+        if cls not in CLASSES:
+            continue
+        start = tail_start(seq)
+        tail = len(seq) - start
+        if tail < 5:
+            start, tail = len(seq), 0
+        print("%s\t%s\t%d\t%d\t%d" % (name, cls, len(seq), start, tail))
+
+
+if __name__ == "__main__":
+    main(sys.argv)

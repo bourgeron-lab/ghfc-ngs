@@ -75,6 +75,19 @@ LTRs) are left out, as gnomAD-SV has none of them.
     to 149, both with almost none above until several hundred. Fragment consensuses (_3end,
     _orf2) are not the element's 5' end and are not read.
 
+    `tsd_length` and `polya` are the two marks of an insertion made by target-primed reverse
+    transcription, the way L1 inserts itself, Alu and SVA: a target-site duplication at the
+    junctions and a poly-A tail at the element's 3' end. `tsd_length` is MEGAnE's HOMLEN, the
+    bases its left junction lies past its right one (0 when they do not overlap); a real
+    insertion mostly has 5 to 24. `polya` is yes when a one-sided call has its poly-A
+    junction (pA or pT), or when a call with both junctions has its element 3' end within 5
+    bp of the consensus's A tail or past it, from --tails (MEGAnE's Dfam 3.2 library, built
+    by scripts/mei/build_megane_polya_tails): MEGAnE's consensuses end in their tail, so the
+    insertion's tail aligns to it. no when that 3' end stops short of the tail, '.' when
+    nothing can be told (a one-sided call without its poly-A junction, NA positions, a
+    subfamily without a tail in the library). On 40 genomes, 94% of two-sided Alu calls
+    reached the tail and almost all the rest stopped more than 20 bp short.
+
     `subfamily_age` places the subfamily among the elements still active in humans, after
     MEGAnE's fragment suffixes (_3end, _5end, _orf2, _4d...) are set aside:
       human_specific  L1HS, AluYa5, AluYa8, AluYb8, AluYb9, SVA_E, SVA_F, SVA_F1
@@ -150,7 +163,7 @@ CLASSES = ("ALU", "LINE1", "SVA")
 SVTYPE_CLASS = {"SINE/Alu": "ALU", "LINE/L1": "LINE1", "Retroposon/SVA": "SVA"}
 WEIGHTS = {"gnomad": 2.0, "internal": 2.0, "genic": 1.0, "cn_conf": 0.5}
 COLUMNS = ["sample", "chrom", "pos", "mei_class", "subfamily", "subfamily_age", "gene", "transcript", "consequence",
-           "location", "splice_distance", "me_strand", "orientation", "element_span", "element_length", "full_length", "impact", "gnomad_af", "longread_af", "internal_af", "filter", "cn_conf",
+           "location", "splice_distance", "me_strand", "orientation", "element_span", "element_length", "full_length", "tsd_length", "polya", "impact", "gnomad_af", "longread_af", "internal_af", "filter", "cn_conf",
            "rescue", "gt", "transmission", "masked", "known_pathogenic", "sample_flag", "composite_score"]
 # Most severe first
 CONSEQUENCES = ("coding", "splice_region", "utr5", "utr3", "noncoding_exon", "intron", "upstream",
@@ -423,6 +436,34 @@ def full_length(cls, info):
     return "."
 
 
+POLYA_SLACK = 5
+
+
+def tsd_length(info):
+    """MEGAnE's HOMLEN, the target-site duplication's length; '.' when it is missing."""
+    value = info.get("HOMLEN")
+    return value if isinstance(value, str) and value.lstrip("-").isdigit() else "."
+
+
+def polya(info, tails):
+    """yes, no or '.': whether the insertion holds its poly-A tail (see the docstring)."""
+    if info.get("MEI_lbp") in ("pA", "pT") or info.get("MEI_rbp") in ("pA", "pT"):
+        return "yes"
+    mei = info.get("MEI")
+    if not isinstance(mei, str):
+        return "."
+    parts = mei.split("|")[0].split(",")
+    if len(parts) < 2 or parts[0] not in tails:
+        return "."
+    ends = parts[1].split("/")
+    if len(ends) != 2 or not (ends[0].isdigit() and ends[1].isdigit()):
+        return "."
+    start = tails[parts[0]]
+    if start is None:
+        return "."
+    return "yes" if max(int(ends[0]), int(ends[1])) >= start - POLYA_SLACK else "no"
+
+
 HUMAN_SPECIFIC = {"L1HS", "AluYa5", "AluYa8", "AluYb8", "AluYb9", "SVA_E", "SVA_F", "SVA_F1"}
 
 
@@ -512,6 +553,18 @@ def read_gnomad(path):
     return out
 
 
+def read_tails(path):
+    """subfamily -> its consensus's poly-A tail start, None for one without a tail."""
+    out = {}
+    with opener(path) as fh:
+        for line in fh:
+            if not line.strip() or line.startswith("#"):
+                continue
+            f = line.rstrip("\n").split("\t")
+            out[f[0]] = int(f[3]) if int(f[4]) > 0 else None
+    return out
+
+
 def read_longread(path):
     """(chrom, class) -> (positions, frequencies) of the long-read catalogs' insertions."""
     rows = {}
@@ -564,6 +617,8 @@ def main():
     ap.add_argument("--mask", required=True, help="BED of the regions where calls are unreliable")
     ap.add_argument("--longread", required=True,
                     help="long-read catalogs' insertions: chrom pos mei_class subfamily af ...")
+    ap.add_argument("--tails", required=True,
+                    help="poly-A tail start of each consensus: subfamily dfam_class length tail_start tail_length")
     ap.add_argument("--known", required=True,
                     help="BED of known pathogenic insertions: chrom start end mei_class clinvar_id ...")
     ap.add_argument("--transmission-dir",
@@ -628,6 +683,7 @@ def main():
     mask = read_mask(a.mask)
     known = read_known(a.known)
     longread = read_longread(a.longread)
+    tails = read_tails(a.tails)
     tables = sorted(Path(a.transmission_dir).glob("*.%s.transmission.tsv" % a.label)) if a.transmission_dir else []
     transmission = read_transmission(tables)
     annotated = {}
@@ -659,7 +715,8 @@ def main():
         rescue = info.get("RESCUE")
         is_masked = 1 if any(s < pos <= e for s, e in mask.get(chrom, ())) else 0
         row = [barcode, chrom, pos, cls, subfamily, subfamily_age(subfamily), gene, tid, cons, location, distance,
-               me_strand, orientation, span, length, full_length(cls, info), impact,
+               me_strand, orientation, span, length, full_length(cls, info),
+               tsd_length(info), polya(info, tails), impact,
                round(g_af, 6), round(lr_af, 6), round(i_af, 6), flt, cn_conf,
                rescue if isinstance(rescue, str) else ".", CN_GT.get(cn, "./."),
                transmission.get((barcode, chrom, pos, cls), "."), is_masked,
