@@ -18,6 +18,10 @@ With --json it prints all of it as one JSON document instead, for programs (GHFC
 process, the counts, what was asked for, peaks, run times, the heaviest tasks, the same figures
 per cohort (the launch directory a trace is in), and the suggestion. --modules points at a
 pipeline checkout's modules/ when this script is not run from one (piped to `python3 -`).
+--cohorts points at the project's cohorts/ directory: its pedigrees give each family's size and
+each cohort's, and the JSON then holds, for a process run once per family, peak memory by family
+size and a size formula when the peak grows with it; for one run once per cohort, peak memory
+against the cohort's size and an estimate for the cohorts it has not run for yet.
 
 Traces written before the trace fields were extended have no cpus, memory, attempt or tag
 columns. They still give peak memory and run time; the process and tag are read from the task
@@ -225,6 +229,9 @@ def summarise(tasks):
         times = [t['realtime'] for t in done if t['realtime'] is not None]
         asked = [t['memory'] for t in rows if t['memory'] is not None and t['attempt'] in (1, None)]
         effs = [t['pcpu'] / (100 * t['cpus']) for t in done if t['pcpu'] is not None and t['cpus']]
+        # Cores busy, on average over a task's run: %cpu / 100
+        cores = [t['pcpu'] / 100 for t in done if t['pcpu'] is not None]
+        asked_cpus = [t['cpus'] for t in rows if t['cpus'] is not None and t['attempt'] in (1, None)]
         summaries[process] = {
             'tasks': len(rows),
             'completed': len(done),
@@ -237,6 +244,8 @@ def summarise(tasks):
             'peak_p99': percentile(peaks, 99) if peaks else None,
             'peak_max': max(peaks) if peaks else None,
             'cpu_eff': percentile(effs, 50) if effs else None,
+            'asked_cpus': max(set(asked_cpus), key=asked_cpus.count) if asked_cpus else None,
+            'cores_p95': percentile(cores, 95) if cores else None,
             'time_p95': percentile(times, 95) if times else None,
             'time_max': max(times) if times else None,
             'rows': rows,
@@ -287,14 +296,31 @@ def gb_up(n, margin):
     return max(1, math.ceil(n * margin / GB))
 
 
+def cpu_suggestion(s, margin):
+    """(cpus, bound) for one process. cpus: the cores 95% of its tasks kept busy on average, with
+    the margin, rounded up, when that is fewer than it asks for; else None. A trace cannot show
+    a task wanting more cores than it had, so nothing above what is asked is ever suggested:
+    bound says the tasks used nearly all of two or more (95th percentile at 90% or more), where
+    only a benchmark says whether more would help; a task given one CPU is not called bound, as
+    most such tools have one thread. %cpu is an average over the run: a task busy on
+    all its cores for a short phase reads low, and runs longer with fewer."""
+    if s['cores_p95'] is None or not s['asked_cpus']:
+        return None, False
+    need = max(1, math.ceil(s['cores_p95'] * margin))
+    bound = s['asked_cpus'] > 1 and s['cores_p95'] >= 0.9 * s['asked_cpus']
+    return (need if need < s['asked_cpus'] else None), bound
+
+
 def suggestion(s, patterns, margin):
-    """What --suggest says for one process: memory (whole GB) covering its 99th percentile with
-    the margin, time (whole hours) twice its longest run, and the ids whose own peak needs more
-    than that memory, as {(section, id): (GB, heaviest task)}. None without a completed task."""
+    """What --suggest says for one process, as a dict: memory_gb (whole GB) covering its 99th
+    percentile with the margin, time_h (whole hours) twice its longest run, cpus and cpu_bound
+    (cpu_suggestion), and the ids whose own peak needs more than that memory, as outliers
+    {(section, id): (GB, heaviest task)}. None without a completed task."""
     if s['peak_p99'] is None or s['completed'] == 0:
         return None
     base = gb_up(s['peak_p99'], margin)
     hours = max(1, math.ceil(2 * s['time_max'] / 3600)) if s['time_max'] else None
+    cpus, bound = cpu_suggestion(s, margin)
     # Peak of each id over every attempt and config, above what the process now asks
     outliers = {}
     for t in s['rows']:
@@ -304,7 +330,7 @@ def suggestion(s, patterns, margin):
         need = gb_up(t['peak_rss'], margin)
         if need > base and need > outliers.get((section, ident), (0, None))[0]:
             outliers[(section, ident)] = (need, t)
-    return base, hours, outliers
+    return {'memory_gb': base, 'time_h': hours, 'cpus': cpus, 'cpu_bound': bound, 'outliers': outliers}
 
 
 def print_suggestion(summaries, patterns, margin):
@@ -317,7 +343,7 @@ def print_suggestion(summaries, patterns, margin):
         sized = suggestion(s, patterns, margin)
         if sized is None:
             continue
-        base, hours, outliers = sized
+        base, hours, outliers = sized['memory_gb'], sized['time_h'], sized['outliers']
         print(f"  {process}:")
         # Old traces have no memory column, so there may be nothing to say it "was"
         notes = [f"was {fmt_memory(s['asked'])}"] if s['asked'] else []
@@ -325,6 +351,11 @@ def print_suggestion(summaries, patterns, margin):
         print(f"    memory: {base}.GB    # {'; '.join(notes)}")
         if hours:
             print(f"    time: {hours}.h    # twice the longest run, {fmt_duration(s['time_max'])}")
+        if sized['cpus']:
+            print(f"    cpus: {sized['cpus']}    # was {s['asked_cpus']}; 95% of tasks kept "
+                  f"{s['cores_p95']:.1f} cores busy on average")
+        elif sized['cpu_bound']:
+            print(f"    # cpus: {s['asked_cpus']} kept busy; more may help, only a benchmark says")
         for section in ('families', 'samples', None):
             items = sorted((k[1], v) for k, v in outliers.items() if k[0] == section)
             if not items:
@@ -370,6 +401,7 @@ def figures(rows):
     first = [t for t in rows if t['attempt'] in (1, None)]
     latest = max(first, key=lambda t: t['submit']) if first else None
     effs = [t['pcpu'] / (100 * t['cpus']) for t in done if t['pcpu'] is not None and t['cpus']]
+    cores = [t['pcpu'] / 100 for t in done if t['pcpu'] is not None]
     return {
         'tasks': len(rows),
         'completed': len(done),
@@ -385,12 +417,138 @@ def figures(rows):
         'peak': {'p50': percentile(peaks, 50), 'p95': percentile(peaks, 95), 'p99': percentile(peaks, 99),
                  'max': max(peaks)} if peaks else None,
         'cpu_busy': percentile(effs, 50) if effs else None,
+        'cores': {'p50': percentile(cores, 50), 'p95': percentile(cores, 95), 'max': max(cores)} if cores else None,
         'time': {'p50': percentile(times, 50), 'p95': percentile(times, 95), 'max': max(times)} if times else None,
     }
 
 
-def print_json(summaries, patterns, margin, top, traces):
+def suggest_json(sized):
+    if sized is None:
+        return None
+    return {'memory_gb': sized['memory_gb'], 'time_h': sized['time_h'], 'cpus': sized['cpus'],
+            'cpu_bound': sized['cpu_bound'],
+            'outliers': [{'section': k[0], 'id': k[1] if k[0] else None, 'tag': v[1]['tag'],
+                          'cohort': v[1]['cohort'], 'memory_gb': v[0], 'peak_rss': v[1]['peak_rss']}
+                         for k, v in sorted(sized['outliers'].items(), key=lambda kv: (kv[0][0] or '~', kv[0][1]))]}
+
+
+def read_cohorts(cohorts_dir):
+    """From cohorts/<C>/<C>.pedigree.tsv (FID, IID, ... with no header): each family's members
+    over every cohort ({fid: count}), and each cohort's {'families', 'individuals'}."""
+    members, cohorts = defaultdict(set), {}
+    for path in sorted(glob.glob(os.path.join(cohorts_dir, '*', '*.pedigree.tsv'))):
+        cohort = os.path.basename(os.path.dirname(path))
+        if os.path.basename(path) != cohort + '.pedigree.tsv':
+            continue
+        fams, inds = set(), set()
+        try:
+            with open(path) as fh:
+                for line in fh:
+                    cols = line.split()
+                    if len(cols) < 2 or cols[0].startswith('#') or cols[0].lower() in ('fid', 'family_id'):
+                        continue
+                    members[cols[0]].add(cols[1])
+                    fams.add(cols[0])
+                    inds.add(cols[1])
+        except (OSError, UnicodeDecodeError):
+            continue
+        cohorts[cohort] = {'families': len(fams), 'individuals': len(inds)}
+    return dict((f, len(m)) for f, m in members.items()), cohorts
+
+
+def size_formula(points, margin):
+    """(size, value) points -> value = base + per × size, the least-squares line raised to cover
+    99% of the points and times the margin; with r² and how many points. None for fewer than
+    three distinct sizes."""
+    xs = [x for x, _ in points]
+    if len(set(xs)) < 3:
+        return None
+    n = len(points)
+    mx, my = sum(xs) / n, sum(y for _, y in points) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    slope = sum((x - mx) * (y - my) for x, y in points) / sxx
+    intercept = my - slope * mx
+    ss_tot = sum((y - my) ** 2 for _, y in points)
+    ss_res = sum((y - intercept - slope * x) ** 2 for x, y in points)
+    lift = percentile([y - intercept - slope * x for x, y in points], 99)
+    return {'points': n, 'r2': 1 - ss_res / ss_tot if ss_tot > 0 else 0.0, 'slope': slope,
+            'base': max(0.0, intercept + lift) * margin, 'per': max(0.0, slope) * margin}
+
+
+def grows(formula, points):
+    """Whether size explains the values well enough for a formula to beat one value: r² of 0.5
+    or more, and size spanning at least a quarter of the largest value."""
+    if not formula or formula['slope'] <= 0 or formula['r2'] < 0.5:
+        return False
+    xs = [x for x, _ in points]
+    return formula['slope'] * (max(xs) - min(xs)) >= 0.25 * max(y for _, y in points)
+
+
+def family_sizes(rows, patterns, sizes, margin):
+    """For a process run once per family: its families' peaks by number of members, and the
+    size formula. Each family counts once, at its largest peak over completed tasks."""
+    peak, took, unsized = {}, {}, set()
+    for t in rows:
+        if t['status'] != 'COMPLETED' or t['peak_rss'] is None:
+            continue
+        section, fid = task_id(t, patterns)
+        if section != 'families':
+            continue
+        if fid not in sizes:
+            unsized.add(fid)
+            continue
+        peak[fid] = max(peak.get(fid, 0), t['peak_rss'])
+        took[fid] = max(took.get(fid, 0), t['realtime'] or 0)
+    by_members = defaultdict(list)
+    for fid, p in peak.items():
+        by_members[sizes[fid]].append((p, took[fid]))
+    table = [{'members': m, 'families': len(v), 'p50': percentile([p for p, _ in v], 50),
+              'max': max(p for p, _ in v), 'time_max': max(t for _, t in v)} for m, v in sorted(by_members.items())]
+    points = [(sizes[f], p) for f, p in peak.items()]
+    formula = size_formula(points, margin)
+    if formula:
+        formula['grows'] = grows(formula, points)
+    return {'rows': table, 'unsized': len(unsized), 'formula': formula}
+
+
+def cohort_sizes(rows, cohorts, margin):
+    """For a process run once per cohort: each cohort's peak and longest run against its
+    individuals, and an estimate for the cohorts with a pedigree and no task of it yet: from the
+    size formula when the peaks grow with the cohort's size, else the largest peak seen, with
+    the margin (and twice the longest run)."""
+    per = defaultdict(lambda: [0, 0])
+    for t in rows:
+        if t['status'] == 'COMPLETED' and t['peak_rss'] is not None and t['cohort'] in cohorts:
+            per[t['cohort']][0] = max(per[t['cohort']][0], t['peak_rss'])
+            per[t['cohort']][1] = max(per[t['cohort']][1], t['realtime'] or 0)
+    table = [{'cohort': c, 'individuals': cohorts[c]['individuals'], 'peak': v[0], 'time': v[1]}
+             for c, v in sorted(per.items())]
+    memory = size_formula([(r['individuals'], r['peak']) for r in table], margin)
+    time = size_formula([(r['individuals'], r['time']) for r in table], 1.0)
+    points = [(r['individuals'], r['peak']) for r in table]
+    if memory:
+        memory['grows'] = grows(memory, points)
+    timed = [(r['individuals'], r['time']) for r in table]
+    estimates = {}
+    if table:
+        floor = min(r['peak'] for r in table) * margin
+        for c, size in sorted(cohorts.items()):
+            if c in per:
+                continue
+            n = size['individuals']
+            need = (max(floor, memory['base'] + memory['per'] * n) if memory and memory['grows']
+                    else max(r['peak'] for r in table) * margin)
+            longest = (time['base'] + time['per'] * n if time and grows(time, timed)
+                       else max(r['time'] for r in table))
+            hours = max(1, math.ceil(2 * longest / 3600))
+            estimates[c] = {'individuals': size['individuals'], 'memory_gb': max(1, math.ceil(need / GB)),
+                            'time_h': hours}
+    return {'rows': table, 'formula': memory, 'estimates': estimates}
+
+
+def print_json(summaries, patterns, margin, top, traces, cohorts_dir=None):
     """Everything above as one JSON document. Memory in bytes, times in seconds."""
+    sizes, cohorts = read_cohorts(cohorts_dir) if cohorts_dir else ({}, {})
     processes = {}
     for process in sorted(summaries):
         s = summaries[process]
@@ -405,7 +563,8 @@ def print_json(summaries, patterns, margin, top, traces):
             # A cohort's own sizing: what a process run once per cohort should ask in its file
             entry['cohorts'][c] = figures(r)
             own = suggestion(summarise(r)[process], patterns, margin)
-            entry['cohorts'][c]['suggest'] = None if own is None else {'memory_gb': own[0], 'time_h': own[1]}
+            entry['cohorts'][c]['suggest'] = None if own is None else {
+                'memory_gb': own['memory_gb'], 'time_h': own['time_h'], 'cpus': own['cpus'], 'cpu_bound': own['cpu_bound']}
         measured = [t for t in rows if t['peak_rss'] is not None]
         heavy = [t for t in measured if t['exit'] in KILLED] + \
             sorted(measured, key=lambda t: t['peak_rss'], reverse=True)[:top]
@@ -416,15 +575,16 @@ def print_json(summaries, patterns, margin, top, traces):
                 seen.add(key)
                 listed.append(task_json(t, patterns))
         entry['top'] = listed
-        sized = suggestion(s, patterns, margin)
-        entry['suggest'] = None if sized is None else {
-            'memory_gb': sized[0], 'time_h': sized[1],
-            'outliers': [{'section': k[0], 'id': k[1] if k[0] else None, 'tag': v[1]['tag'],
-                          'cohort': v[1]['cohort'], 'memory_gb': v[0], 'peak_rss': v[1]['peak_rss']}
-                         for k, v in sorted(sized[2].items(), key=lambda kv: (kv[0][0] or '~', kv[0][1]))]}
+        entry['suggest'] = suggest_json(suggestion(s, patterns, margin))
+        entry['by_size'] = None
+        if sizes and entry['level'] == 'families':
+            entry['by_size'] = family_sizes(rows, patterns, sizes, margin)
+        elif cohorts and entry['level'] == 'cohort':
+            entry['by_size'] = cohort_sizes(rows, cohorts, margin)
         processes[process] = entry
     json.dump({'traces': len(traces), 'tasks': sum(len(s['rows']) for s in summaries.values()),
-               'margin': margin, 'levels_known': bool(patterns), 'processes': processes}, sys.stdout)
+               'margin': margin, 'levels_known': bool(patterns), 'cohort_sizes': cohorts,
+               'processes': processes}, sys.stdout)
 
 
 def main():
@@ -442,6 +602,8 @@ def main():
     parser.add_argument('--modules', metavar='DIR', default=MODULES,
                         help="a pipeline checkout's modules/, to read families and samples out of tags "
                              '(default: the one beside this script)')
+    parser.add_argument('--cohorts', metavar='DIR',
+                        help="the project's cohorts/: with --json, sizes from its pedigrees")
     args = parser.parse_args()
 
     traces = find_traces(args.paths)
@@ -450,7 +612,7 @@ def main():
         wanted = re.compile(args.process)
         tasks = [t for t in tasks if wanted.fullmatch(t['process'])]
     if args.json:
-        print_json(summarise(tasks), tag_patterns(args.modules), args.margin, args.top, traces)
+        print_json(summarise(tasks), tag_patterns(args.modules), args.margin, args.top, traces, args.cohorts)
         return
     if not tasks:
         sys.exit(f"ERROR: no task that ran in {len(traces)} trace file(s)")
