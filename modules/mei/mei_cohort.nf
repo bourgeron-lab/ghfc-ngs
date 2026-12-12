@@ -42,6 +42,8 @@ process MEI_COHORT {
     BED of ClinVar's pathogenic mobile element insertions
   longread : path
     The long-read MEI catalogs' insertions and their frequencies
+  tails : path
+    Where each consensus of MEGAnE's library starts its poly-A tail
   label : val
     mei_label, identifying the calls in input and output file names
   cohort_score : path
@@ -62,7 +64,7 @@ process MEI_COHORT {
 
   input:
   // In their own directory, so that a sample named after the cohort cannot collide with an output
-  tuple val(cohort_name), path(vcfs, stageAs: 'input_vcfs/*'), path(transmissions, stageAs: 'transmission/*'), val(snapshot), path(gnomad_sv), path(gtf), path(mask), path(known), path(longread), val(label), path(cohort_score)
+  tuple val(cohort_name), path(vcfs, stageAs: 'input_vcfs/*'), path(transmissions, stageAs: 'transmission/*'), val(snapshot), path(gnomad_sv), path(gtf), path(mask), path(known), path(longread), path(tails), val(label), path(cohort_score)
 
   output:
   tuple val(cohort_name), path("${prefix}.internal_af.bed"), path("${prefix}.candidates.tsv.gz"), path("${prefix}.samples.tsv"), path("${prefix}.inputs.tsv"), emit: tables
@@ -90,6 +92,7 @@ process MEI_COHORT {
       --mask ${mask} \\
       --known ${known} \\
       --longread ${longread} \\
+      --tails ${tails} \\
       --transmission-dir transmission \\
       --gnomad gnomad_mei.tsv
   ${InputsSnapshot.decodeCommand(snapshot, "${prefix}.inputs.tsv")}

@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+
+# Tests build_megane_polya_tails on a made-up MEGAnE library: the classes kept, a tail
+# with a short interruption, a tail of N, a consensus too short-tailed to count, the
+# sequence lines joined and upper-cased, the output sorted by name.
+
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+script="${here}/build_megane_polya_tails"
+work=$(mktemp -d)
+trap 'rm -rf "${work}"' EXIT
+cd "${work}"
+
+{
+    printf '>ZAlu\tSINE/Alu\t.\n'
+    # 20 bases of body, then a 15 A tail split over two lines and in lower case
+    printf 'GGCCGGGCGCGGTGGCTCAC\naaaaaaaaaa\nAAAAA\n'
+    printf '>L1frag_5end\tLINE/L1\t.\n'
+    # no tail: ends in TTA
+    printf 'GGGGGAGGAGCCAAGATGGCCGAATAGGAACAGCTCCGTTA\n'
+    printf '>L1short\tLINE/L1\t.\n'
+    # a 4 A run is not a tail
+    printf 'GGGGGAGGAGCCAAGATGGCCGAATAGGAACAGCTCCGCAAAA\n'
+    printf '>SVA_X\tRetroposon/SVA\t.\n'
+    # body, then AAAAAAAAAC + AAAAAAAAAA: the C is inside a 10-base window of 9 A
+    printf 'CTCTCCCTCTCCCTCTCCCTGGTCAAAAAAAAACAAAAAAAAAANN\n'
+    printf '>MER1\tDNA/hAT-Charlie\t.\n'
+    printf 'CAGGGTCTCAAAAAAAAAAAAAAAAAAA\n'
+} > lib.rep
+
+python3 "${script}" lib.rep > out.tsv
+
+fail=0
+check() {
+    if eval "$2"; then printf '  ok    %s\n' "$1"; else printf '  FAIL  %s\n' "$1"; fail=1; fi
+}
+
+row() { awk -F'\t' -v n="$1" '$1 == n { print $2 "|" $3 "|" $4 "|" $5 }' out.tsv; }
+
+check "the header" '[ "$(head -1 out.tsv)" = "$(printf "#subfamily\tdfam_class\tlength\ttail_start\ttail_length")" ]'
+check "only Alu, L1 and SVA, sorted by name" \
+    '[ "$(tail -n +2 out.tsv | cut -f1 | tr "\n" " ")" = "L1frag_5end L1short SVA_X ZAlu " ]'
+check "an A tail over two lines and in lower case starts after the body" '[ "$(row ZAlu)" = "SINE/Alu|35|20|15" ]'
+check "a consensus without a tail has tail_length 0 and tail_start at its end" \
+    '[ "$(row L1frag_5end)" = "LINE/L1|41|41|0" ]'
+check "a run of 4 A is not a tail" '[ "$(row L1short)" = "LINE/L1|43|43|0" ]'
+check "N count as tail, and one base inside a 10-base window of 8 A or more does not end it" \
+    '[ "$(row SVA_X)" = "Retroposon/SVA|46|24|22" ]'
+check "with no argument it prints its usage and fails" '! python3 "${script}" > /dev/null 2>&1'
+
+[ "${fail}" -eq 0 ] && echo "build_megane_polya_tails: all checks passed" || { echo "build_megane_polya_tails: FAILURES"; exit 1; }

@@ -48,6 +48,7 @@ workflow MEI {
     def mask = file("${projectDir}/modules/mei/resources/GRCh38.mei_mask.bed", checkIfExists: true)
     def known = file("${projectDir}/modules/mei/resources/GRCh38.clinvar_pathogenic_mei.bed", checkIfExists: true)
     def longread = file("${projectDir}/modules/mei/resources/GRCh38.longread_mei.tsv", checkIfExists: true)
+    def tails = file("${projectDir}/modules/mei/resources/megane_dfam32_polya_tails.tsv", checkIfExists: true)
 
     // A family's VCF holds every member that has, or gets in this run, a call; a member with
     // neither a call nor a CRAM is left out of it, as the plan already warned
@@ -184,7 +185,7 @@ workflow MEI {
                       cohort_snapshot,
                       file(params.mei_gnomad_sv),
                       file(gtf),
-                      mask, known, longread,
+                      mask, known, longread, tails,
                       label, cohort_score)
             }
 
