@@ -114,8 +114,8 @@ process MEI_FAMILY {
     echo "\$(pwd)/\${d}" >> absent_dirs.txt
   done < member_vcfs.txt
 
-  joint_calling_hs -merge_mei -f mei_dirs.txt -fa ${ref} -cohort_name fam -outdir joint_mei -p ${task.cpus}
-  joint_calling_hs -merge_absent_me -f absent_dirs.txt -fa ${ref} -cohort_name fam -outdir joint_absent -p ${task.cpus}
+  joint_calling_hs -merge_mei -f mei_dirs.txt -fa ${ref} -cohort_name fam -outdir joint_mei -p ${task.ext.sized.threads}
+  joint_calling_hs -merge_absent_me -f absent_dirs.txt -fa ${ref} -cohort_name fam -outdir joint_absent -p ${task.ext.sized.threads}
 
   # Sorted as text, as in MEI_CALL: bcftools refuses MEGAnE's VCFs (CN 1.5 under an Integer CN).
   # Joint calling drops a member it cannot read, with a warning only, so the samples are counted.

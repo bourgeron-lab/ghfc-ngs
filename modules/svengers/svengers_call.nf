@@ -86,7 +86,7 @@ process SVENGERS_CALL {
       --config ${config} \\
       --resources ${resources} \\
       --fasta ${ref} \\
-      --threads ${task.cpus} \\
+      --threads ${task.ext.sized.threads} \\
       --cram ${cram} \\
       --depth-bedgraph ${depth} \\
       --depth-allmq-bedgraph ${allmq} \\

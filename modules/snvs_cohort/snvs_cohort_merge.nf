@@ -72,7 +72,7 @@ process SNVS_COHORT_MERGE {
 
   # Merge all family BCF files into cohort BCF
   bcftools merge \\
-      --threads ${task.cpus} \\
+      --threads ${task.ext.sized.threads} \\
       --merge none \\
       --force-single \\
       --missing-to-ref \\

@@ -29,7 +29,7 @@ process NORMALIZE {
     # Normalize the VCF file and output as BCF
     zcat ${vcf} | \\
         sed -e 's/ID=AD,Number=\\./ID=AD,Number=R/' | \\
-        bcftools norm -m - -w 1000 -c s -f ${params.ref} --threads ${task.cpus} -Ob -o ${fid}.norm.bcf
+        bcftools norm -m - -w 1000 -c s -f ${params.ref} --threads ${task.ext.sized.threads} -Ob -o ${fid}.norm.bcf
 
     # Index the normalized BCF
     bcftools index ${fid}.norm.bcf

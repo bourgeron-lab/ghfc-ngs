@@ -71,7 +71,7 @@ process CNV_COVERAGE_SAMPLE {
   set -euo pipefail
 
   echo "${barcode}: mosdepth started at \$(date)"
-  mosdepth -t ${task.cpus} -n --fast-mode --by ${bin} -Q ${mapq} -f ${ref} mosdepth_out ${cram}
+  mosdepth -t ${task.ext.sized.threads} -n --fast-mode --by ${bin} -Q ${mapq} -f ${ref} mosdepth_out ${cram}
   echo "${barcode}: mosdepth done at \$(date)"
 
   python3 ${script} sample \\

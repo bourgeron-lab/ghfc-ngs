@@ -55,7 +55,7 @@ process FASTVEP_LOFTEE {
   loftee_args = params.loftee_args ?: ''
 
   """
-  export RAYON_NUM_THREADS=${task.cpus}
+  export RAYON_NUM_THREADS=${task.ext.sized.threads}
 
   fastvep annotate \\
       --input ${vcf} \\

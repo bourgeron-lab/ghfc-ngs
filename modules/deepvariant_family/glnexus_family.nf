@@ -34,7 +34,7 @@ process GLNEXUS_FAMILY {
     # Run GLnexus
     glnexus_cli \\
         --config ${params.glnexus_config ?: 'DeepVariant_unfiltered'} \\
-${bed_line}        --threads ${task.cpus} \\
+${bed_line}        --threads ${task.ext.sized.threads} \\
         --mem-gbytes ${task.memory.toGiga()} \\
         --dir tmp_glnexus_${fid} \\
         ${gvcf_list} \\

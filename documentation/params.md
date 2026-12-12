@@ -1646,7 +1646,7 @@ resources:
     cpus: 4
 ```
 
-**Settings.** `cpus` (a whole number), `memory` and `memory_step` (with a unit: `8.GB`,
+**Settings.** `cpus` and `threads` (whole numbers), `memory` and `memory_step` (with a unit: `8.GB`,
 `500.MB`), `time` and `time_step` (with a unit: `4.h`, `30.m`). Any of them can be given for the process, for
 a glob, or for an id. `families:` applies to the processes that run once per family, keyed by
 `fid`, and `samples:` to those that run once per sample, keyed by `barcode`. A process that
@@ -1658,6 +1658,15 @@ first glob that matches it (in the order of the file), then the process, then th
 `nextflow.config`. A level that leaves a setting out keeps the one from the level below, so
 `FAM042: { memory: 200.GB }` keeps the process's `cpus`, `time` and `memory_step`. Ids are
 compared as text, so a numeric fid matches whether or not it is quoted.
+
+**CPUs and threads.** `cpus` is what each task asks Slurm for. `threads` is the thread count
+the process starts its tool with (`--threads`, `-@`, `--fork`...), read in its module as
+`task.ext.sized.threads`: as many as its cpus (clamped to `max_cpus` like them) unless set. Set
+both to ask for fewer cores without starting fewer threads, e.g. for a tool that waits on I/O:
+`VEP_MNV_ANNOTATION: { cpus: 4, threads: 18 }` runs 18 VEP forks on 4 cores. Slurm confines the
+threads to the cores asked for, so a tool with a parallel phase runs that phase slower. A
+`threads` setting for a process whose tool takes no thread count from it (DeepVariant's, which
+follow `deepvariant_threads`) is refused at startup.
 
 **Retries.** Memory on attempt *n* is `memory + (n - 1) × memory_step`, and time
 `time + (n - 1) × time_step`. Every default keeps its memory step — `{ 8.GB * task.attempt }`
@@ -1695,11 +1704,18 @@ scripts/resources_report /pasteur/helix/projects/ghfc_wgs/WGS/GHFC-GRCh38/runs/C
 
 `--suggest` prints a `resources:` block to review: each process sized to cover 99% of its
 tasks with a 25% margin, and the families and samples above that listed by id. `cpus` is
-suggested only downwards: the cores 95% of the tasks kept busy on average (`%cpu`), with the
+suggested downwards from `%cpu`: the cores 95% of the tasks kept busy on average, with the
 margin, when that is fewer than they asked for. A trace cannot show a task wanting more cores
 than it had, so a process whose tasks kept nearly all of two or more busy is only said to be
-CPU-bound. `%cpu` is an average over the run: a tool busy on every core for a short phase reads
-low, and runs longer with fewer. The block is printed, never written anywhere.
+CPU-bound. For a process whose tool runs one thread per CPU, fewer CPUs alone would start fewer
+threads, and a tool that keeps a tenth of its threads busy likely keeps a tenth of the fewer
+busy: each round would cut again. So a `threads` line keeps the thread count at the most CPUs
+its tasks have had, and only the request goes down. `%cpu` is an average over the run: a tool
+busy on every core for a short phase reads low, and runs longer with fewer, so treat a lower
+`cpus` as a trial. The report then compares: when the tasks that ran with the CPUs asked now
+all ran after those with more, and took more than 1.25 times as long (median), it suggests
+going back, with both run times. Tasks with other CPUs that ran side by side are other families
+or cohorts and are not compared. The block is printed, never written anywhere.
 
 `--json` prints the same figures and suggestion, per process and per cohort, as one JSON
 document. With `--cohorts DIR` (the project's `cohorts/`), the pedigrees give each family's

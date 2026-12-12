@@ -15,19 +15,28 @@ import nextflow.util.MemoryUnit
  */
 class ResourceOverrides {
 
-    static final List<String> FIELDS = ['cpus', 'memory', 'memory_step', 'time', 'time_step']
+    static final List<String> FIELDS = ['cpus', 'threads', 'memory', 'memory_step', 'time', 'time_step']
     static final List<String> SECTIONS = ['families', 'samples']
 
     /**
      * The names a `resources:` key can address, mapped to the process each one runs: every
      * process of modules/, plus every `include { X as Y }` alias, kept in `aliases` too. A task
      * of an aliased process reports the alias as its name, and that is all ext.sized can see.
+     * `threaded`: the processes that start their tool with `task.ext.sized.threads`, the only
+     * ones a `threads` setting changes anything for.
      */
     static Map processNames(File projectDir) {
         def declared = [] as Set
+        def threaded = [] as Set
         new File(projectDir, 'modules').eachFileRecurse { f ->
             if (f.name.endsWith('.nf')) {
-                (f.text =~ /(?m)^\s*process\s+(\w+)\s*\{/).each { m -> declared << m[1] }
+                def blocks = f.text.split(/(?m)^(?=\s*process\s+\w+\s*\{)/)
+                blocks.each { block ->
+                    def m = block =~ /^\s*process\s+(\w+)\s*\{/
+                    if (!m.find()) return
+                    declared << m.group(1)
+                    if (block.contains('task.ext.sized.threads')) threaded << m.group(1)
+                }
             }
         }
         def aliases = [:]
@@ -46,7 +55,7 @@ class ResourceOverrides {
         def names = [:]
         declared.each { names[it] = it }
         aliases.each { alias, process -> names[alias] = process }
-        return [names: names, aliases: aliases]
+        return [names: names, aliases: aliases, threaded: threaded]
     }
 
     /**
@@ -113,6 +122,15 @@ class ResourceOverrides {
                 }
             }
             checkFields(where, entry.findAll { k, v -> k.toString() in FIELDS }, ceilings, errors, warnings)
+            def setsThreads = entry.containsKey('threads') || SECTIONS.any { s ->
+                entry.get(s) instanceof Map && entry.get(s).values().any { it instanceof Map && it.containsKey('threads') }
+            }
+            if (setsThreads && known.threaded != null) {
+                def targets = names.containsKey(name) ? [names[name]] : names.findAll { k, _v -> k ==~ name }.values()
+                if (!targets.any { it in known.threaded }) {
+                    errors << "${where}: threads changes nothing for ${name}: its tool's thread count is not taken from task.ext.sized.threads"
+                }
+            }
         }
         return [errors: errors, warnings: warnings]
     }
@@ -146,6 +164,11 @@ class ResourceOverrides {
             def f = field.toString()
             def at = "${where}.${f}"
             switch (f) {
+                case 'threads':
+                    if (!(value instanceof Integer || value instanceof Long) || value < 1) {
+                        errors << "${at}: expected a whole number of threads, got ${describe(value)}"
+                    }
+                    break
                 case 'cpus':
                     if (!(value instanceof Integer || value instanceof Long) || value < 1) {
                         errors << "${at}: expected a whole number of CPUs, got ${describe(value)}"

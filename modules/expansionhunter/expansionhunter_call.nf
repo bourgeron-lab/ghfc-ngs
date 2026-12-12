@@ -81,7 +81,7 @@ process EXPANSIONHUNTER_CALL {
       --reference ${ref} \\
       --variant-catalog ${catalog} \\
       --output-prefix ${prefix} \\
-      --threads ${task.cpus} ${sex_arg}
+      --threads ${task.ext.sized.threads} ${sex_arg}
 
   for f in ${prefix}.vcf ${prefix}.json ${prefix}_realigned.bam; do
     if [ ! -s "\$f" ]; then
@@ -99,7 +99,7 @@ process EXPANSIONHUNTER_CALL {
 
   # ExpansionHunter writes the realigned reads unsorted; sorted and indexed they open in IGV
   # (or REViewer) as they are
-  samtools sort -@ ${task.cpus} -T sort_tmp -o ${prefix}_realigned.sorted.bam ${prefix}_realigned.bam
+  samtools sort -@ ${task.ext.sized.threads} -T sort_tmp -o ${prefix}_realigned.sorted.bam ${prefix}_realigned.bam
   mv ${prefix}_realigned.sorted.bam ${prefix}_realigned.bam
   samtools index ${prefix}_realigned.bam
   """

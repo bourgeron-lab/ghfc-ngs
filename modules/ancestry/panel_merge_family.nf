@@ -86,7 +86,7 @@ process PANEL_MERGE_FAMILY {
   #
   # --missing-to-ref stays absent; see the note above.
   bcftools merge \\
-      --threads ${task.cpus} \\
+      --threads ${task.ext.sized.threads} \\
       --merge none \\
       --force-single \\
       --file-list bcf_file_list.txt \\

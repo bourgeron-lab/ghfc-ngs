@@ -58,7 +58,7 @@ process DENOVO_ORIGIN {
     --family ${fid} \\
     --unfazed-dir unfazed \\
     --ref ${params.ref} \\
-    --threads ${task.cpus} \\
+    --threads ${task.ext.sized.threads} \\
     --out ${prefix}.origin.tsv
   """
 

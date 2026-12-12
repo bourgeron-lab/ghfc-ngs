@@ -73,7 +73,7 @@ process EXPANSIONHUNTER_COHORT {
   if [ "\$(wc -l < vcf_list.txt)" -eq 1 ]; then
     cp "\$(cat vcf_list.txt)" ${prefix}.vcf.gz
   else
-    bcftools merge --threads ${task.cpus} --merge all --file-list vcf_list.txt -Oz -o ${prefix}.vcf.gz
+    bcftools merge --threads ${task.ext.sized.threads} --merge all --file-list vcf_list.txt -Oz -o ${prefix}.vcf.gz
   fi
   bcftools index -t ${prefix}.vcf.gz
 

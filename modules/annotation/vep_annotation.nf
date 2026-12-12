@@ -55,7 +55,7 @@ process VEP_ANNOTATION {
       --output_file ${output_vcf} \\
       --config ${vep_config} \\
       --compress_output bgzip \\
-      --fork ${(1.3 * task.cpus).round()} \\
+      --fork ${(1.3 * task.ext.sized.threads).round()} \\
       --format vcf \\
       --vcf \\
       --force_overwrite

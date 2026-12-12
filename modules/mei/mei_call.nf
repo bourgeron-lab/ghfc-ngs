@@ -99,7 +99,7 @@ process MEI_CALL {
       -mk ${kmer_mk} \\
       -outdir megane \\
       -sample_name ${barcode} \\
-      -p ${task.cpus} 2> megane.err || megane_status=\$?
+      -p ${task.ext.sized.threads} 2> megane.err || megane_status=\$?
   cat megane.err >&2
   if [ "\${megane_status}" -ne 0 ]; then
     if grep -qE 'Non-zero return code (137|-9) from|MemoryError|std::bad_alloc' megane.err megane/for_debug.log 2> /dev/null; then

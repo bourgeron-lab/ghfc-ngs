@@ -47,7 +47,7 @@ process GNOMAD_FREQ_ANNOT {
   # Annotate BCF with gnomAD frequencies
   bcftools annotate \\
       -a ${gnomad_file} \\
-      --threads ${task.cpus} \\
+      --threads ${task.ext.sized.threads} \\
       -c INFO \\
       -O b \\
       -o ${output_bcf} \\

@@ -74,7 +74,7 @@ process GENOMEQC_SAMPLE {
     printf '%s\\t%s\\n' "\${contig}" "\${n}" >> counts.tsv
   done
 
-  samtools stats -@ ${task.cpus} --reference ${ref} ${cram} chr20 > ${prefix}.stats.txt
+  samtools stats -@ ${task.ext.sized.threads} --reference ${ref} ${cram} chr20 > ${prefix}.stats.txt
 
   python3 ${tables_script} sample --barcode ${barcode} --counts counts.tsv --stats ${prefix}.stats.txt \\
       --out ${prefix}.tsv

@@ -45,8 +45,8 @@ process REALIGN_CRAM {
     // cores beat cores - 4 by 9-15% (extraction, samblaster and sort need ~2 cores on average and
     // fit in) while more threads than cores gained nothing. The sort holds sort_threads x 4G,
     // which with bwa-mem2's ~30 GB sets the memory in nextflow.config (2026-11-30 benchmark).
-    def align_threads = task.cpus
-    def sort_threads = Math.min(12, task.cpus)
+    def align_threads = task.ext.sized.threads
+    def sort_threads = Math.min(12, task.ext.sized.threads)
     def align = Aligner.command(name: aligner, exe: aligner_exe, ref: ref, index: minibwa_index,
         threads: align_threads, read_group: read_group, reads: '-', options: '${insert_opt}')
     def cram = "${barcode}.${ref_name}.cram"

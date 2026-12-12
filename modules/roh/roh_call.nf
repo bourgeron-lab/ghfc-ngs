@@ -94,7 +94,7 @@ process ROH_CALL {
       --pedigree ${pedigree} \\
       ${genes_args} ${gene_ids_args} \\
       --out-prefix ${out_prefix} \\
-      --threads ${task.cpus}
+      --threads ${task.ext.sized.threads}
 
   ${InputsSnapshot.decodeCommand(snapshot, "${out_prefix}.inputs.tsv")}
   """

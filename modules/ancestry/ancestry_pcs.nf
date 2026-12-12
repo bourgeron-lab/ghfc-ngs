@@ -66,7 +66,7 @@ process ANCESTRY_PCS {
       --bcf ${bcf} \\
       --reference ${reference} \\
       --out-prefix ${out_prefix} \\
-      --threads ${task.cpus}
+      --threads ${task.ext.sized.threads}
   """
 
   stub:

@@ -14,7 +14,7 @@ process VEP_MNV_ANNOTATION {
     vep --input_file ${vcf} \
         --output_file ${fid}.mnv_annotations.${wombat_config_name}.tsv \
         --config ${params.vep_config} \
-        --fork ${(1.3 * task.cpus).round()} \
+        --fork ${(1.3 * task.ext.sized.threads).round()} \
         --format vcf \
         --tab \
         --force_overwrite

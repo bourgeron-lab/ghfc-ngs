@@ -40,7 +40,7 @@ process MERGE_UNITS {
     ${samtools_path} cat --no-PG -h header.sam ${units.join(' ')} \\
         | ${samtools_path} view --no-PG -h - \\
         | ${samblaster_path} --addMateTags \\
-        | ${samtools_path} sort -@ ${task.cpus} -m 2G -T sort.tmp --reference ${ref} \\
+        | ${samtools_path} sort -@ ${task.ext.sized.threads} -m 2G -T sort.tmp --reference ${ref} \\
             -O cram --write-index -o ${cram}##idx##${cram}.crai -
 
     # A pipe that lost its reads still ends in a valid, empty CRAM

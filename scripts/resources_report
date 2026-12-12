@@ -205,6 +205,40 @@ def tag_patterns(modules_dir):
     return patterns
 
 
+def threaded_processes(modules_dir):
+    """The processes whose tool is started with as many threads as the task has CPUs: their script
+    reads task.ext.sized.threads (or, in a checkout from before the threads setting, task.cpus).
+    None when there are no modules to read."""
+    if not os.path.isdir(modules_dir):
+        return None
+    found = set()
+    for root, _dirs, files in os.walk(modules_dir):
+        for name in files:
+            if not name.endswith('.nf'):
+                continue
+            with open(os.path.join(root, name)) as fh:
+                text = fh.read()
+            for block in re.split(r'(?m)^\s*process\s+', text)[1:]:
+                if 'task.ext.sized.threads' in block or 'task.cpus' in block:
+                    found.add(re.match(r'(\w+)', block).group(1))
+    return found
+
+
+def by_cpus(rows):
+    """The completed first attempts grouped by the CPUs they had: [{cpus, tasks, realtime_p50,
+    cores_p50, first, last}] (first and last: submit times), fewest CPUs first, to see what a
+    change of CPUs did to the run time."""
+    groups = defaultdict(list)
+    for t in rows:
+        if t['status'] == 'COMPLETED' and t['attempt'] in (1, None) and t['cpus'] and t['realtime'] is not None:
+            groups[t['cpus']].append(t)
+    return [{'cpus': n, 'tasks': len(g), 'realtime_p50': percentile([t['realtime'] for t in g], 50),
+             'cores_p50': percentile([t['pcpu'] / 100 for t in g if t['pcpu'] is not None], 50)
+             if any(t['pcpu'] is not None for t in g) else None,
+             'first': min(t['submit'] for t in g), 'last': max(t['submit'] for t in g)}
+            for n, g in sorted(groups.items())]
+
+
 def task_id(task, patterns):
     """(section, id) of a task, or (None, tag) when the tag cannot be read."""
     # An alias such as REALIGN_CRAM_37 has its module's tag
@@ -217,8 +251,8 @@ def task_id(task, patterns):
     return None, task['tag']
 
 
-def summarise(tasks):
-    """PROCESS -> summary dict."""
+def summarise(tasks, threaded=None):
+    """PROCESS -> summary dict. threaded: threaded_processes(), or None when unknown."""
     by_process = defaultdict(list)
     for task in tasks:
         by_process[task['process']].append(task)
@@ -248,6 +282,9 @@ def summarise(tasks):
             'cores_p95': percentile(cores, 95) if cores else None,
             'time_p95': percentile(times, 95) if times else None,
             'time_max': max(times) if times else None,
+            'cpus_max': max(asked_cpus) if asked_cpus else None,
+            'by_cpus': by_cpus(rows),
+            'threads_follow': None if threaded is None else process in threaded,
             'rows': rows,
         }
     return summaries
@@ -296,31 +333,69 @@ def gb_up(n, margin):
     return max(1, math.ceil(n * margin / GB))
 
 
+# A change of CPUs is judged by run time when both settings ran at least this many tasks
+MIN_COMPARED = 3
+# ... and called slower beyond this ratio of median run times
+SLOWER = 1.25
+
+
 def cpu_suggestion(s, margin):
-    """(cpus, bound) for one process. cpus: the cores 95% of its tasks kept busy on average, with
-    the margin, rounded up, when that is fewer than it asks for; else None. A trace cannot show
-    a task wanting more cores than it had, so nothing above what is asked is ever suggested:
-    bound says the tasks used nearly all of two or more (95th percentile at 90% or more), where
-    only a benchmark says whether more would help; a task given one CPU is not called bound, as
-    most such tools have one thread. %cpu is an average over the run: a task busy on
-    all its cores for a short phase reads low, and runs longer with fewer."""
+    """The CPUs and threads --suggest gives one process, as a dict:
+
+    - cpus: the cores 95% of its tasks kept busy on average (%cpu / 100), with the margin, rounded
+      up, when that is fewer than it asks for; else None. A trace cannot show a task wanting more
+      cores than it had, so nothing above what is asked is suggested from %cpu: bound says the
+      tasks used nearly all of two or more (95th percentile at 90% or more), where only a
+      benchmark says whether more would help; a task given one CPU is not called bound, as most
+      such tools have one thread.
+    - threads: for a process whose tool runs one thread per CPU (threads_follow), fewer CPUs alone
+      would start fewer threads, and a tool that keeps a tenth of its threads busy would likely
+      keep a tenth of the fewer busy: each round would cut again. So the thread count is kept at
+      the most CPUs its tasks have had, and only the Slurm request goes down. That is a trial
+      (trial): %cpu is an average over the run, and a tool busy on every core for a short phase
+      reads low and runs longer with fewer.
+    - slower: when the CPUs asked now are a cut (every task that had them ran after the last one
+      that had more) and those tasks took SLOWER times as long (median) as the ones before, cpus
+      goes back to the most such setting, and {'cpus', 'realtime', 'was_cpus', 'was_realtime'}
+      says why. Tasks that ran side by side with different CPUs say nothing of a cut: they may be
+      other families, or other cohorts.
+    """
+    out = {'cpus': None, 'threads': None, 'bound': False, 'trial': False, 'slower': None}
     if s['cores_p95'] is None or not s['asked_cpus']:
-        return None, False
+        return out
+    asked = s['asked_cpus']
+    out['bound'] = asked > 1 and s['cores_p95'] >= 0.9 * asked
+    groups = {g['cpus']: g for g in s.get('by_cpus') or [] if g['tasks'] >= MIN_COMPARED}
+    now = groups.get(asked)
+    if now:
+        before = [g for n, g in groups.items() if n > asked and g['last'] < now['first']
+                  and now['realtime_p50'] > SLOWER * g['realtime_p50']]
+        if before:
+            back = max(before, key=lambda g: g['cpus'])
+            out['slower'] = {'cpus': asked, 'realtime': now['realtime_p50'],
+                             'was_cpus': back['cpus'], 'was_realtime': back['realtime_p50']}
+            out['cpus'] = back['cpus']
+            out['bound'] = False
+            return out
     need = max(1, math.ceil(s['cores_p95'] * margin))
-    bound = s['asked_cpus'] > 1 and s['cores_p95'] >= 0.9 * s['asked_cpus']
-    return (need if need < s['asked_cpus'] else None), bound
+    if need < asked:
+        out['cpus'] = need
+        if s.get('threads_follow'):
+            out['threads'] = max(asked, s.get('cpus_max') or asked)
+            out['trial'] = True
+    return out
 
 
 def suggestion(s, patterns, margin):
     """What --suggest says for one process, as a dict: memory_gb (whole GB) covering its 99th
-    percentile with the margin, time_h (whole hours) twice its longest run, cpus and cpu_bound
-    (cpu_suggestion), and the ids whose own peak needs more than that memory, as outliers
+    percentile with the margin, time_h (whole hours) twice its longest run, cpus, threads,
+    cpu_bound, cpu_trial and cpu_slower (cpu_suggestion), and the ids whose own peak needs more than that memory, as outliers
     {(section, id): (GB, heaviest task)}. None without a completed task."""
     if s['peak_p99'] is None or s['completed'] == 0:
         return None
     base = gb_up(s['peak_p99'], margin)
     hours = max(1, math.ceil(2 * s['time_max'] / 3600)) if s['time_max'] else None
-    cpus, bound = cpu_suggestion(s, margin)
+    cpu = cpu_suggestion(s, margin)
     # Peak of each id over every attempt and config, above what the process now asks
     outliers = {}
     for t in s['rows']:
@@ -330,7 +405,25 @@ def suggestion(s, patterns, margin):
         need = gb_up(t['peak_rss'], margin)
         if need > base and need > outliers.get((section, ident), (0, None))[0]:
             outliers[(section, ident)] = (need, t)
-    return {'memory_gb': base, 'time_h': hours, 'cpus': cpus, 'cpu_bound': bound, 'outliers': outliers}
+    return {'memory_gb': base, 'time_h': hours, 'cpus': cpu['cpus'], 'threads': cpu['threads'],
+            'cpu_bound': cpu['bound'], 'cpu_trial': cpu['trial'], 'cpu_slower': cpu['slower'], 'outliers': outliers}
+
+
+def cpu_lines(s, sized):
+    """The cpus and threads lines of a suggestion, with why."""
+    slower = sized['cpu_slower']
+    if slower:
+        return [f"cpus: {slower['was_cpus']}    # back from {slower['cpus']}: its tasks took "
+                f"{fmt_duration(slower['realtime'])} (median) with {slower['cpus']}, "
+                f"{fmt_duration(slower['was_realtime'])} with {slower['was_cpus']}"]
+    if not sized['cpus']:
+        return []
+    lines = [f"cpus: {sized['cpus']}    # was {s['asked_cpus']}; 95% of tasks kept "
+             f"{s['cores_p95']:.1f} cores busy on average"]
+    if sized['threads']:
+        lines.append(f"threads: {sized['threads']}    # kept: its tool runs one thread per CPU; "
+                     "fewer CPUs is a trial, compare run times after")
+    return lines
 
 
 def print_suggestion(summaries, patterns, margin):
@@ -351,10 +444,9 @@ def print_suggestion(summaries, patterns, margin):
         print(f"    memory: {base}.GB    # {'; '.join(notes)}")
         if hours:
             print(f"    time: {hours}.h    # twice the longest run, {fmt_duration(s['time_max'])}")
-        if sized['cpus']:
-            print(f"    cpus: {sized['cpus']}    # was {s['asked_cpus']}; 95% of tasks kept "
-                  f"{s['cores_p95']:.1f} cores busy on average")
-        elif sized['cpu_bound']:
+        for line in cpu_lines(s, sized):
+            print(f"    {line}")
+        if not sized['cpus'] and sized['cpu_bound']:
             print(f"    # cpus: {s['asked_cpus']} kept busy; more may help, only a benchmark says")
         for section in ('families', 'samples', None):
             items = sorted((k[1], v) for k, v in outliers.items() if k[0] == section)
@@ -426,7 +518,8 @@ def suggest_json(sized):
     if sized is None:
         return None
     return {'memory_gb': sized['memory_gb'], 'time_h': sized['time_h'], 'cpus': sized['cpus'],
-            'cpu_bound': sized['cpu_bound'],
+            'threads': sized['threads'], 'cpu_bound': sized['cpu_bound'], 'cpu_trial': sized['cpu_trial'],
+            'cpu_slower': sized['cpu_slower'],
             'outliers': [{'section': k[0], 'id': k[1] if k[0] else None, 'tag': v[1]['tag'],
                           'cohort': v[1]['cohort'], 'memory_gb': v[0], 'peak_rss': v[1]['peak_rss']}
                          for k, v in sorted(sized['outliers'].items(), key=lambda kv: (kv[0][0] or '~', kv[0][1]))]}
@@ -546,7 +639,7 @@ def cohort_sizes(rows, cohorts, margin):
     return {'rows': table, 'formula': memory, 'estimates': estimates}
 
 
-def print_json(summaries, patterns, margin, top, traces, cohorts_dir=None):
+def print_json(summaries, patterns, margin, top, traces, cohorts_dir=None, threaded=None):
     """Everything above as one JSON document. Memory in bytes, times in seconds."""
     sizes, cohorts = read_cohorts(cohorts_dir) if cohorts_dir else ({}, {})
     processes = {}
@@ -555,6 +648,8 @@ def print_json(summaries, patterns, margin, top, traces, cohorts_dir=None):
         rows = s['rows']
         entry = figures(rows)
         entry['level'] = level(process, rows, patterns)
+        entry['threads_follow'] = s['threads_follow']
+        entry['by_cpus'] = s['by_cpus']
         by_cohort = defaultdict(list)
         for t in rows:
             by_cohort[t['cohort']].append(t)
@@ -562,9 +657,11 @@ def print_json(summaries, patterns, margin, top, traces, cohorts_dir=None):
         for c, r in sorted(by_cohort.items()):
             # A cohort's own sizing: what a process run once per cohort should ask in its file
             entry['cohorts'][c] = figures(r)
-            own = suggestion(summarise(r)[process], patterns, margin)
+            own = suggestion(summarise(r, threaded)[process], patterns, margin)
             entry['cohorts'][c]['suggest'] = None if own is None else {
-                'memory_gb': own['memory_gb'], 'time_h': own['time_h'], 'cpus': own['cpus'], 'cpu_bound': own['cpu_bound']}
+                'memory_gb': own['memory_gb'], 'time_h': own['time_h'], 'cpus': own['cpus'],
+                'threads': own['threads'], 'cpu_bound': own['cpu_bound'], 'cpu_trial': own['cpu_trial'],
+                'cpu_slower': own['cpu_slower']}
         measured = [t for t in rows if t['peak_rss'] is not None]
         heavy = [t for t in measured if t['exit'] in KILLED] + \
             sorted(measured, key=lambda t: t['peak_rss'], reverse=True)[:top]
@@ -612,13 +709,15 @@ def main():
         wanted = re.compile(args.process)
         tasks = [t for t in tasks if wanted.fullmatch(t['process'])]
     if args.json:
-        print_json(summarise(tasks), tag_patterns(args.modules), args.margin, args.top, traces, args.cohorts)
+        threaded = threaded_processes(args.modules)
+        print_json(summarise(tasks, threaded), tag_patterns(args.modules), args.margin, args.top, traces, args.cohorts,
+                   threaded)
         return
     if not tasks:
         sys.exit(f"ERROR: no task that ran in {len(traces)} trace file(s)")
     print(f"{len(tasks)} tasks from {len(traces)} trace file(s)\n")
 
-    summaries = summarise(tasks)
+    summaries = summarise(tasks, threaded_processes(args.modules))
     print_table(summaries)
     if args.top:
         print_top(summaries, args.top)
