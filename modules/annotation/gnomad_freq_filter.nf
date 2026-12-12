@@ -57,7 +57,7 @@ process GNOMAD_FREQ_FILTER {
 
   # Filter BCF for rare variants (frequency < threshold or missing) and output as VCF.gz
   bcftools view \\
-      --threads ${task.cpus} \\
+      --threads ${task.ext.sized.threads} \\
       -i 'INFO/${gnomad_filter_field}<${gnomad_filter_threshold} | INFO/${gnomad_filter_field}="."' \\
       -O z \\
       -o ${rare_vcf} \\
@@ -67,7 +67,7 @@ process GNOMAD_FREQ_FILTER {
 
   # Filter BCF for common variants (frequency >= threshold)
   bcftools view \\
-      --threads ${task.cpus} \\
+      --threads ${task.ext.sized.threads} \\
       -i 'INFO/${gnomad_filter_field}>=${gnomad_filter_threshold}' \\
       -O b \\
       -o ${common_bcf} \\

@@ -28,7 +28,7 @@ process MOSDEPTH {
     """
     echo "Starting mosdepth -Q ${mapq} for sample ${barcode} at \$(date)"
 
-    mosdepth -t ${task.cpus} -b ${bin} -n -f ${ref} -x -Q ${mapq} -m ${prefix} ${cram}
+    mosdepth -t ${task.ext.sized.threads} -b ${bin} -n -f ${ref} -x -Q ${mapq} -m ${prefix} ${cram}
 
     echo "Mosdepth completed for sample ${barcode} at \$(date)"
 

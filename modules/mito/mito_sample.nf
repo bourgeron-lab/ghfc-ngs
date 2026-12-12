@@ -66,7 +66,7 @@ process MITO_SAMPLE {
   // Java gets the task's memory less 512 MB for the JVM itself and the other tools
   def java_mb = Math.max(1024, (task.memory ? task.memory.toMega() : 4096) - 512)
   """
-  bash ${sample_script} ${barcode} ${cram} ${ref} ${label} ${task.cpus} ${java_mb} ${tables_script}
+  bash ${sample_script} ${barcode} ${cram} ${ref} ${label} ${task.ext.sized.threads} ${java_mb} ${tables_script}
   """
 
   stub:

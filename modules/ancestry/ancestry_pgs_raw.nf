@@ -66,7 +66,7 @@ process ANCESTRY_PGS_RAW {
       --reference ${reference} \\
       --catalog ${catalog} \\
       --out-prefix ${out_prefix} \\
-      --threads ${task.cpus}
+      --threads ${task.ext.sized.threads}
   """
 
   stub:

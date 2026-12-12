@@ -78,7 +78,7 @@ process ANCESTRY_ADMIXTURE {
       --bcf ${bcf} \\
       --reference ${reference} \\
       --out-prefix ${out_prefix} \\
-      --threads ${task.cpus} \\
+      --threads ${task.ext.sized.threads} \\
       ${min_coverage_arg}
   """
 

@@ -102,7 +102,7 @@ process PANEL_EXTRACT {
       --panel-name ${panel_name} \\
       --bundle-version "\${bundle_version}"
 
-  bcftools view --threads ${task.cpus} -O b -o ${output_bcf} ${barcode}.panel_gt.vcf
+  bcftools view --threads ${task.ext.sized.threads} -O b -o ${output_bcf} ${barcode}.panel_gt.vcf
   bcftools index ${output_bcf}
   rm -f ${barcode}.panel_gt.vcf
 

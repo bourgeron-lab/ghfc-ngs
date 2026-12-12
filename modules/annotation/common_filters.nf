@@ -51,7 +51,7 @@ process COMMON_FILTERS {
   """
   # Filter common variants: exclude variants with non-empty genomes_filters and keep only GT format field
   bcftools annotate \\
-      --threads ${task.cpus} \\
+      --threads ${task.ext.sized.threads} \\
       -i 'INFO/genomes_filters="." | INFO/genomes_filters=""' \\
       -x '^FORMAT/GT' \\
       -O b \\

@@ -68,7 +68,7 @@ process BCFTOOLS_ANNOTATE {
       echo '##INFO=<ID=${annotation_name},Number=0,Type=Flag,Description="Variant falls in ${annotation_name} region">' > ${annotation_name}_header.txt
       
       bcftools annotate \\
-        --threads ${task.cpus} \\
+        --threads ${task.ext.sized.threads} \\
         -a ${annotation_path}/${annot_file} \\
         -h ${annotation_name}_header.txt \\
         -c CHROM,FROM,TO \\
@@ -84,7 +84,7 @@ process BCFTOOLS_ANNOTATE {
       // Handle BCF files
       """
       bcftools annotate \\
-        --threads ${task.cpus} \\
+        --threads ${task.ext.sized.threads} \\
         -a ${annotation_path}/${annot_file} \\
         -c INFO \\
         -O b \\

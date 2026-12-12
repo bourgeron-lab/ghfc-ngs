@@ -70,7 +70,7 @@ process CNV_COVERAGE_FIT {
       --input-dir inputs \\
       --tag ${tag} \\
       --panel-dir ${panel_dir} \\
-      --threads ${task.cpus} \\
+      --threads ${task.ext.sized.threads} \\
       --out ${prefix}.tsv
 
   ${InputsSnapshot.decodeCommand(snapshot, "${prefix}.inputs.tsv")}

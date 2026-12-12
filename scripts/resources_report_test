@@ -69,6 +69,8 @@ grep -q 'cpus' <<<"${suggestion}" && fail "PYWOMBAT cpus: ${suggestion}"
 # GLNEXUS_FAMILY asked for 4 and kept 2 busy: 2 x 1.25, rounded up
 glsuggest=$(sed -n '/^  GLNEXUS_FAMILY:/,/^  [A-Z]/p' <<<"${out}")
 grep -q '^    cpus: 3    # was 4; 95% of tasks kept 2.0 cores busy on average$' <<<"${glsuggest}" || fail "GLNEXUS_FAMILY cpus: ${glsuggest}"
+# ... and its tool runs one thread per CPU (--threads in its module): the thread count stays
+grep -q '^    threads: 4    # kept: its tool runs one thread per CPU' <<<"${glsuggest}" || fail "GLNEXUS_FAMILY threads: ${glsuggest}"
 
 # Only what --process selects
 out=$("${report}" run --process 'GLNEXUS.*' --top 0)
@@ -79,7 +81,7 @@ grep -q '^1 tasks from 2 trace file(s)' <<<"${out}" || fail "--process count: ${
 out=$("${report}" run/reports/trace_20260101-100000.txt --suggest)
 grep -Eq '^    memory: 4\.GB    # p99 peak 3\.0 GB over 2 tasks$' <<<"${out}" \
   || fail "suggestion without asked memory: $(grep '^    memory:' <<<"${out}")"
-grep -E '^ +[a-z_]+: ' <<<"${out}" | grep -Ev '^ +([a-z_]+: [0-9]+\.(GB|h)|cpus: [0-9]+)( |$)' \
+grep -E '^ +[a-z_]+: ' <<<"${out}" | grep -Ev '^ +([a-z_]+: [0-9]+\.(GB|h)|(cpus|threads): [0-9]+)( |$)' \
   && fail "a suggested value is not just a number and a unit"
 
 "${report}" nowhere 2>/dev/null && fail "a missing path did not fail"
@@ -114,14 +116,51 @@ c = doc['processes']['SNVS_COHORT_MERGE']
 assert c['level'] == 'cohort' and list(c['cohorts']) == ['COH'], c
 assert c['cpu_busy'] == 0.95 and c['asked']['time'] == 86400, c
 # Two CPUs asked, 1.9 busy: bound
-assert c['cohorts']['COH']['suggest'] == {'memory_gb': 12, 'time_h': 2, 'cpus': None, 'cpu_bound': True}, c['cohorts']
+assert c['cohorts']['COH']['suggest'] == {'memory_gb': 12, 'time_h': 2, 'cpus': None, 'threads': None, 'cpu_bound': True,
+                                          'cpu_trial': False, 'cpu_slower': None}, c['cohorts']
 assert c['cores'] == {'p50': 1.9, 'p95': 1.9, 'max': 1.9}, c['cores']
 assert (p['suggest']['cpus'], p['suggest']['cpu_bound']) == (None, False), p['suggest']
 g = doc['processes']['GLNEXUS_FAMILY']['suggest']
-assert (g['cpus'], g['cpu_bound']) == (3, False), g
+assert (g['cpus'], g['threads'], g['cpu_trial'], g['cpu_bound']) == (3, 4, True, False), g
+assert doc['processes']['GLNEXUS_FAMILY']['threads_follow'] is True
+assert doc['processes']['PYWOMBAT']['threads_follow'] is False
+assert doc['processes']['GLNEXUS_FAMILY']['by_cpus'] == [{'cpus': 4, 'tasks': 1, 'realtime_p50': 240.0, 'cores_p50': 2.0,
+    'first': '2026-01-02 10:00:00.000', 'last': '2026-01-02 10:00:00.000'}]
 # Without --cohorts, no sizes
 assert doc['cohort_sizes'] == {} and p['by_size'] is None, doc['cohort_sizes']
 EOF
+
+# CPUs judged by run time. GLNEXUS_FAMILY ran 3 tasks with 8 CPUs (10 min), then 4 with 2
+# (30 min): the cut made it slower, so it goes back to 8. ODD_TOOL is in no module, so nothing
+# says its threads follow its CPUs: fewer CPUs, no threads line.
+mkdir -p SLOW/reports
+{
+  echo $'task_id\thash\tnative_id\tprocess\ttag\tname\tstatus\texit\tattempt\tcpus\tmemory\ttime\tsubmit\tduration\trealtime\t%cpu\tpeak_rss\tpeak_vmem\trchar\twchar'
+  for i in 1 2 3; do
+    printf '%s\n' "${i}"$'\ts/'"${i}"$'\t'"${i}"$'\tDEEPVARIANT_FAMILY:GLNEXUS_FAMILY\tF'"${i}"$'\tDEEPVARIANT_FAMILY:GLNEXUS_FAMILY (F'"${i}"$')\tCOMPLETED\t0\t1\t8\t8 GB\t1d\t2026-01-06 10:00:00.000\t11m\t10m\t150.0%\t1 GB\t1 GB\t1 MB\t1 MB'
+    printf '%s\n' "1${i}"$'\ts/1'"${i}"$'\t1'"${i}"$'\tDEEPVARIANT_FAMILY:GLNEXUS_FAMILY\tF'"${i}"$'\tDEEPVARIANT_FAMILY:GLNEXUS_FAMILY (F'"${i}"$')\tCOMPLETED\t0\t1\t2\t8 GB\t1d\t2026-01-07 10:00:00.000\t31m\t30m\t100.0%\t1 GB\t1 GB\t1 MB\t1 MB'
+    printf '%s\n' "2${i}"$'\ts/2'"${i}"$'\t2'"${i}"$'\tX:ODD_TOOL\tF'"${i}"$'\tX:ODD_TOOL (F'"${i}"$')\tCOMPLETED\t0\t1\t8\t8 GB\t1d\t2026-01-07 10:00:00.000\t2m\t1m\t100.0%\t1 GB\t1 GB\t1 MB\t1 MB'
+  done
+  # One more task with 2 CPUs, so 2 is what the process asks now
+  printf '%s\n' $'40\ts/40\t40\tDEEPVARIANT_FAMILY:GLNEXUS_FAMILY\tF4\tDEEPVARIANT_FAMILY:GLNEXUS_FAMILY (F4)\tCOMPLETED\t0\t1\t2\t8 GB\t1d\t2026-01-07 11:00:00.000\t31m\t30m\t100.0%\t1 GB\t1 GB\t1 MB\t1 MB'
+} > SLOW/reports/trace_20260106-100000.txt
+slow=$("${report}" SLOW --suggest)
+grep -q '^    cpus: 8    # back from 2: its tasks took 30m (median) with 2, 10m with 8$' <<<"${slow}" \
+  || fail "a cut that made GLNEXUS_FAMILY slower: $(sed -n '/^  GLNEXUS_FAMILY:/,/^  [A-Z]/p' <<<"${slow}")"
+odd=$(sed -n '/^  ODD_TOOL:/,/^  [A-Z]/p' <<<"${slow}")
+grep -q '^    cpus: 2    # was 8' <<<"${odd}" || fail "ODD_TOOL cpus: ${odd}"
+grep -q 'threads:' <<<"${odd}" && fail "ODD_TOOL has no module, yet a threads line: ${odd}"
+"${report}" SLOW --json > slow.json
+python3 - slow.json <<'PY' || fail "--json, slower: see above"
+import json, sys
+g = json.load(open(sys.argv[1]))['processes']['GLNEXUS_FAMILY']
+assert [(b['cpus'], b['tasks'], b['realtime_p50']) for b in g['by_cpus']] == [(2, 4, 1800.0), (8, 3, 600.0)], g['by_cpus']
+assert g['suggest']['cpu_slower'] == {'cpus': 2, 'realtime': 1800.0, 'was_cpus': 8, 'was_realtime': 600.0}, g['suggest']
+assert (g['suggest']['cpus'], g['suggest']['threads']) == (8, None), g['suggest']
+PY
+# The same tasks, but the 8-CPU ones ran after the 2-CPU ones: no cut to undo
+sed -i.bak 's/2026-01-06 10:00:00.000/2026-01-08 10:00:00.000/' SLOW/reports/trace_20260106-100000.txt
+grep -q 'back from' <<<"$("${report}" SLOW --suggest)" && fail "tasks with more CPUs that ran later were taken for a cut"
 
 # --cohorts: sizes from the pedigrees. PYWOMBAT in GRO peaks at 1 GB per member, so it grows
 # with family size; G9 has no pedigree row. SNVS_COHORT_MERGE ran in C1-C3, whose peaks grow

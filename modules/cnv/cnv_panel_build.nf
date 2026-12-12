@@ -67,7 +67,7 @@ process CNV_PANEL_BUILD {
       --cohort ${cohort_name} \\
       --version ${version} \\
       --max-fit-mad ${max_fit_mad} \\
-      --threads ${task.cpus} \\
+      --threads ${task.ext.sized.threads} \\
       --out-dir v${version}
   """
 

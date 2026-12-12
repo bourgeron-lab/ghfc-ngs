@@ -11,6 +11,20 @@ Check.that('processNames finds the modules and the include aliases') {
     assert known.names.ROH_CALL == 'ROH_CALL'
     assert known.aliases.values().every { it in known.names.keySet() }
 }
+Check.that('threads: a whole number, only for a process whose tool takes task.ext.sized.threads') {
+    assert 'GLNEXUS_FAMILY' in known.threaded
+    assert !('PYWOMBAT' in known.threaded)
+    assert check([GLNEXUS_FAMILY: [cpus: 2, threads: 4]]) == [errors: [], warnings: []]
+    assert check([GLNEXUS_FAMILY: [families: ['FAM*': [threads: 8]]]]).errors == []
+    assert check([GLNEXUS_FAMILY: [threads: 1.5]]).errors[0].contains('.threads: expected a whole number of threads')
+    assert check([PYWOMBAT: [threads: 8]]).errors[0].contains('threads changes nothing for PYWOMBAT')
+    assert check(['ANCESTRY_.*': [threads: 2]]).errors == []
+}
+Check.that('every module takes its thread count from task.ext.sized.threads, never task.cpus') {
+    def direct = []
+    new File(root, 'modules').eachFileRecurse { f -> if (f.name.endsWith('.nf') && f.text.contains('task.cpus')) direct << f.name }
+    assert direct == []
+}
 Check.that('nothing to check is fine') {
     assert check(null) == [errors: [], warnings: []]
     assert ResourceOverrides.check('', known, ceilings).errors == []

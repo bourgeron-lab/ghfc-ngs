@@ -69,7 +69,7 @@ process ANCESTRY_PGS_APPLY {
       --pcs ${pcs} \\
       --catalog ${catalog} \\
       --out-prefix ${out_prefix} \\
-      --threads ${task.cpus} \\
+      --threads ${task.ext.sized.threads} \\
       ${model_arg}
 
   ancestry-pgs pgs-zscore \\
@@ -78,7 +78,7 @@ process ANCESTRY_PGS_APPLY {
       --pcs ${pcs} \\
       --catalog ${catalog} \\
       --out-prefix ${out_prefix} \\
-      --threads ${task.cpus} \\
+      --threads ${task.ext.sized.threads} \\
       ${model_arg}
   """
 
