@@ -62,6 +62,19 @@ LTRs) are left out, as gnomAD-SV has none of them.
     5' end near 0 is a full-length element ('.' otherwise). The subfamily is the first
     candidate's, or a one-sided call's element junction's.
 
+    `full_length` says, for an L1, whether the insertion reaches the element's 5' end: yes,
+    no, or '.' (another class, or no consensus position at a junction). A full-length L1 is
+    6 kb of sequence with its own promoter and poly-A signals, so in a gene it can disturb
+    transcription well beyond its site; most L1 insertions are 5' truncated. The 5' end is
+    reached when a call with both junctions has its lower position below 50, or when a
+    one-sided call (poly-A at the other junction) has its element junction below 50 on the
+    + strand or below 150 on the - strand. MEGAnE reports a one-sided - junction at the far
+    end of its clipped reads on the consensus, not at the junction (after_processing.py
+    takes the alignment's end there and its start on +), so a full-length - insertion reads
+    about 40 to 149: on 729 genomes, + junctions clustered below 50 and - junctions at 40
+    to 149, both with almost none above until several hundred. Fragment consensuses (_3end,
+    _orf2) are not the element's 5' end and are not read.
+
     `subfamily_age` places the subfamily among the elements still active in humans, after
     MEGAnE's fragment suffixes (_3end, _5end, _orf2, _4d...) are set aside:
       human_specific  L1HS, AluYa5, AluYa8, AluYb8, AluYb9, SVA_E, SVA_F, SVA_F1
@@ -137,7 +150,7 @@ CLASSES = ("ALU", "LINE1", "SVA")
 SVTYPE_CLASS = {"SINE/Alu": "ALU", "LINE/L1": "LINE1", "Retroposon/SVA": "SVA"}
 WEIGHTS = {"gnomad": 2.0, "internal": 2.0, "genic": 1.0, "cn_conf": 0.5}
 COLUMNS = ["sample", "chrom", "pos", "mei_class", "subfamily", "subfamily_age", "gene", "transcript", "consequence",
-           "location", "splice_distance", "me_strand", "orientation", "element_span", "element_length", "impact", "gnomad_af", "longread_af", "internal_af", "filter", "cn_conf",
+           "location", "splice_distance", "me_strand", "orientation", "element_span", "element_length", "full_length", "impact", "gnomad_af", "longread_af", "internal_af", "filter", "cn_conf",
            "rescue", "gt", "transmission", "masked", "known_pathogenic", "sample_flag", "composite_score"]
 # Most severe first
 CONSEQUENCES = ("coding", "splice_region", "utr5", "utr3", "noncoding_exon", "intron", "upstream",
@@ -380,6 +393,36 @@ def element(info):
     return subfamily, strand, ".", "."
 
 
+FULL_LENGTH_5P = {"two_sided": 50, "+": 50, "-": 150}
+
+
+def full_length(cls, info):
+    """yes, no or '.': whether an L1 insertion reaches the element's 5' end (see the docstring)."""
+    if cls != "LINE1":
+        return "."
+    def candidates(value):
+        out = []
+        for cand in (value or "").split("|") if isinstance(value, str) else ():
+            parts = cand.split(",")
+            if len(parts) >= 3 and not re.search(r"_(3end|orf\d)", parts[0]):
+                out.append(parts)
+        return out
+    mei = candidates(info.get("MEI"))
+    if mei:
+        ends = mei[0][1].split("/")
+        if len(ends) == 2 and ends[0].isdigit() and ends[1].isdigit():
+            return "yes" if min(int(ends[0]), int(ends[1])) < FULL_LENGTH_5P["two_sided"] else "no"
+        return "."
+    lbp, rbp = info.get("MEI_lbp"), info.get("MEI_rbp")
+    for side, other in ((lbp, rbp), (rbp, lbp)):
+        if other not in ("pA", "pT"):
+            continue
+        for name, position, strand in (c[:3] for c in candidates(side)):
+            if position.isdigit() and strand in FULL_LENGTH_5P:
+                return "yes" if int(position) < FULL_LENGTH_5P[strand] else "no"
+    return "."
+
+
 HUMAN_SPECIFIC = {"L1HS", "AluYa5", "AluYa8", "AluYb8", "AluYb9", "SVA_E", "SVA_F", "SVA_F1"}
 
 
@@ -616,7 +659,7 @@ def main():
         rescue = info.get("RESCUE")
         is_masked = 1 if any(s < pos <= e for s, e in mask.get(chrom, ())) else 0
         row = [barcode, chrom, pos, cls, subfamily, subfamily_age(subfamily), gene, tid, cons, location, distance,
-               me_strand, orientation, span, length, impact,
+               me_strand, orientation, span, length, full_length(cls, info), impact,
                round(g_af, 6), round(lr_af, 6), round(i_af, 6), flt, cn_conf,
                rescue if isinstance(rescue, str) else ".", CN_GT.get(cn, "./."),
                transmission.get((barcode, chrom, pos, cls), "."), is_masked,

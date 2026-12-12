@@ -156,31 +156,31 @@ check "a VCF of another label is ignored" '[ "$(wc -l < "${bed}")" -eq 6 ]'
 
 # S1 chr1:1000 ALU, coding, CN_conf H: 2*(1-0.05) + 2*(1-1) + 1 + 0.5 = 3.4
 check "every term of the score of a coding insertion, on the MANE transcript" \
-    '[ "$(row S1 1000)" = "human_specific|GENEA|TA1|coding|exon 2/3|.|+|sense|12-281|269|exonic|0.05|0.3|1.0|PASS|H|.|0/1|.|0|.|.|3.4" ]'
+    '[ "$(row S1 1000)" = "human_specific|GENEA|TA1|coding|exon 2/3|.|+|sense|12-281|269|.|exonic|0.05|0.3|1.0|PASS|H|.|0/1|.|0|.|.|3.4" ]'
 # chr1:5000: AF 0.2 with no GRPMAX_AF; intergenic; CN_conf L: 2*0.8 + 2*(1-0.333333) = 2.933334
 check "AF stands in for a missing GRPMAX_AF; upstream of a minus-strand gene and CN_conf L score nothing" \
-    '[ "$(row S1 5000)" = "human_specific|GENED|TD1|upstream|.|.|+|antisense|12-281|269|intergenic|0.2|0.0|0.333333|PASS|L|.|0/1|.|0|.|.|2.9333" ]'
-check "gnomAD sites of another class are not matched" '[ "$(row S1 1000 | cut -d"|" -f12)" = "0.05" ]'
+    '[ "$(row S1 5000)" = "human_specific|GENED|TD1|upstream|.|.|+|antisense|12-281|269|.|intergenic|0.2|0.0|0.333333|PASS|L|.|0/1|.|0|.|.|2.9333" ]'
+check "gnomAD sites of another class are not matched" '[ "$(row S1 1000 | cut -d"|" -f13)" = "0.05" ]'
 check "an intronic insertion exactly --splice-window bp from an exon is splice_region, numbered along the minus strand, and scores 0.5" \
-    '[ "$(row S3 300)" = "young|GENEB|TB1|splice_region|intron 1/1|50|-|sense|.|.|genic|0.0|0.0|0.333333|PASS|H|.|0/1|.|0|VCV5|.|4.3333" ]'
+    '[ "$(row S3 300)" = "young|GENEB|TB1|splice_region|intron 1/1|50|-|sense|.|.|.|genic|0.0|0.0|0.333333|PASS|H|.|0/1|.|0|VCV5|.|4.3333" ]'
 check "33 bp into an intron is splice_region; the transmission is joined and the mask flags it" \
-    '[ "$(row S3 1133)" = "human_specific|GENEA|TA1|splice_region|intron 2/2|33|+|sense|12-281|269|genic|0.0|0.0|0.333333|PASS|L|.|0/1|inherited_mother|1|.|.|3.8333" ]'
-check "a transmission table of another label is not read" '[ "$(row S1 1000 | cut -d"|" -f19)" = "." ]'
+    '[ "$(row S3 1133)" = "human_specific|GENEA|TA1|splice_region|intron 2/2|33|+|sense|12-281|269|.|genic|0.0|0.0|0.333333|PASS|L|.|0/1|inherited_mother|1|.|.|3.8333" ]'
+check "a transmission table of another label is not read" '[ "$(row S1 1000 | cut -d"|" -f20)" = "." ]'
 check "deep in an intron is intron; the rescue rule and a de novo candidate's transmission are kept" \
-    '[ "$(row S1 70000)" = "human_specific|GENEC|TC1|intron|intron 1/1|9900|-|antisense|10-1500|1490|genic|0.0|0.05|0.333333|PASS|H|R3|0/1|absent_in_parents|0|VCV1,VCV2|.|4.3333" ]'
+    '[ "$(row S1 70000)" = "human_specific|GENEC|TC1|intron|intron 1/1|9900|-|antisense|10-1500|1490|.|genic|0.0|0.05|0.333333|PASS|H|R3|0/1|absent_in_parents|0|VCV1,VCV2|.|4.3333" ]'
 check "a known insertion of no named class matches any class; one of another class does not" \
-    '[ "$(row S2 5080 | cut -d"|" -f21)" = "VCV4" ] && [ "$(row S1 5000 | cut -d"|" -f21)" = "." ]'
+    '[ "$(row S2 5080 | cut -d"|" -f22)" = "VCV4" ] && [ "$(row S1 5000 | cut -d"|" -f22)" = "." ]'
 check "the long-read frequency is the same class's, within the window; another class's is not read" \
-    '[ "$(row S2 1030 | cut -d"|" -f13)" = "0.3" ] && [ "$(row S3 300 | cut -d"|" -f13)" = "0.0" ]'
-check "CN 2 is 1/1" '[ "$(row S2 1030 | cut -d"|" -f18)" = "1/1" ]'
+    '[ "$(row S2 1030 | cut -d"|" -f14)" = "0.3" ] && [ "$(row S3 300 | cut -d"|" -f14)" = "0.0" ]'
+check "CN 2 is 1/1" '[ "$(row S2 1030 | cut -d"|" -f19)" = "1/1" ]'
 check "the subfamily is MEGAnE's first MEI name, or a one-sided call's element junction's" \
     '[ "$(awk -F"\t" "\$1 == \"S1\" && \$3 == 1000 { print \$5 }" cand.tsv)" = "AluYa5" ] && [ "$(awk -F"\t" "\$1 == \"S3\" && \$3 == 300 { print \$5 }" cand.tsv)" = "AluYg6" ]'
-check "non-PASS insertions are not candidates" '! awk -F"\t" "\$20 != \"PASS\" && NR > 1" cand.tsv | grep -q .'
+check "non-PASS insertions are not candidates" '! awk -F"\t" "\$21 != \"PASS\" && NR > 1" cand.tsv | grep -q .'
 check "every PASS insertion is a candidate, a duplicated one twice" '[ "$(($(wc -l < cand.tsv) - 1))" -eq 9 ]'
 check "candidates are ranked by score, highest first, a tie by sample" \
-    '[ "$(tail -n +2 cand.tsv | cut -f28)" = "$(tail -n +2 cand.tsv | cut -f28 | sort -gr)" ] && [ "$(sed -n 2p cand.tsv | cut -f1,3)" = "S1	70000" ] && [ "$(sed -n 3p cand.tsv | cut -f1,3)" = "S3	300" ]'
+    '[ "$(tail -n +2 cand.tsv | cut -f29)" = "$(tail -n +2 cand.tsv | cut -f29 | sort -gr)" ] && [ "$(sed -n 2p cand.tsv | cut -f1,3)" = "S1	70000" ] && [ "$(sed -n 3p cand.tsv | cut -f1,3)" = "S3	300" ]'
 check "the header" \
-    '[ "$(head -1 cand.tsv)" = "sample	chrom	pos	mei_class	subfamily	subfamily_age	gene	transcript	consequence	location	splice_distance	me_strand	orientation	element_span	element_length	impact	gnomad_af	longread_af	internal_af	filter	cn_conf	rescue	gt	transmission	masked	known_pathogenic	sample_flag	composite_score" ]'
+    '[ "$(head -1 cand.tsv)" = "sample	chrom	pos	mei_class	subfamily	subfamily_age	gene	transcript	consequence	location	splice_distance	me_strand	orientation	element_span	element_length	full_length	impact	gnomad_af	longread_af	internal_af	filter	cn_conf	rescue	gt	transmission	masked	known_pathogenic	sample_flag	composite_score" ]'
 
 check "the samples table counts each sample's PASS calls and those it alone carries" \
     '[ "$(cat "C.${L}.samples.tsv")" = "$(printf "sample\tpass_calls\tprivate_calls\tprivate_excess\nS1\t3\t2\t0\nS2\t3\t1\t0\nS3\t3\t2\t0")" ]'
@@ -200,7 +200,7 @@ flagged() {
 }
 flagged 3
 check "a sample above the factor times the median is flagged, in the table, on every row and on stderr" \
-    '[ "$(awk -F"\t" "\$4 == 1 { print \$1 \"|\" \$3 }" f3/C.${L}.samples.tsv)" = "S4|5" ] && [ "$(gunzip -c f3/C.${L}.candidates.tsv.gz | awk -F"\t" "\$27 == \"private_excess\" { print \$1 }" | sort | uniq -c | tr -s " ")" = " 5 S4" ] && grep -q "WARNING: S4 has 5 private calls, above 4" f3/run.log'
+    '[ "$(awk -F"\t" "\$4 == 1 { print \$1 \"|\" \$3 }" f3/C.${L}.samples.tsv)" = "S4|5" ] && [ "$(gunzip -c f3/C.${L}.candidates.tsv.gz | awk -F"\t" "\$28 == \"private_excess\" { print \$1 }" | sort | uniq -c | tr -s " ")" = " 5 S4" ] && grep -q "WARNING: S4 has 5 private calls, above 4" f3/run.log'
 flagged 5
 check "a sample at the cut-off itself is not flagged" '! grep -q "	1$" f5/C.${L}.samples.tsv && ! gunzip -c f5/C.${L}.candidates.tsv.gz | grep -q private_excess'
 
@@ -214,6 +214,34 @@ if command -v bedtools > /dev/null 2>&1; then
 else
     echo "  skip  bedtools is not on PATH: no comparison with bedtools merge"
 fi
+
+# Full-length L1: both junctions, and one-sided calls at each strand's threshold. The rows
+# are LINE1 at chr6 <pos>; an Alu keeps '.'
+mkdir l1in
+vcf S1 "chr6 1000 PASS LINE/L1 1 H - MEI=L1HS,6032/2,-/-" \
+       "chr6 2000 PASS LINE/L1 1 H - MEI=L1HS,2345/6032,+/+" \
+       "chr6 3000 PASS LINE/L1 1 H - MEI=L1P1,NA/NA,+/+" \
+       "chr6 4000 PASS LINE/L1 1 H - MEI_lbp=L1HS,49,+;MEI_rbp=pA" \
+       "chr6 5000 PASS LINE/L1 1 H - MEI_lbp=L1HS,50,+;MEI_rbp=pA" \
+       "chr6 6000 PASS LINE/L1 1 H - MEI_lbp=pT;MEI_rbp=L1HS,149,-" \
+       "chr6 7000 PASS LINE/L1 1 H - MEI_lbp=pT;MEI_rbp=L1HS,150,-" \
+       "chr6 8000 PASS LINE/L1 1 H - MEI_lbp=pT;MEI_rbp=L1PA2_3end,43,+|L1HS,5173,+" \
+       "chr6 9000 PASS LINE/L1 1 H - MEI_lbp=pT;MEI_rbp=L1PA2_3end,43,+" \
+       "chr6 10000 PASS LINE/L1 1 H - MEI_lbp=L1HS,1,+;MEI_rbp=L1HS,900,+" \
+       "chr6 11000 PASS SINE/Alu 1 H - MEI_lbp=AluYa5,1,+;MEI_rbp=pA"
+mv "vcfs/S1.${L}.mei.vcf.gz" l1in/
+(mkdir l1 && cd l1 && python3 "${script}" --input-dir ../l1in --cohort C --label "${L}" --gtf ../genes.gtf.gz \
+    --mask ../mask.bed --known ../known.bed --longread ../longread.tsv --gnomad ../gnomad.tsv > run.log 2>&1)
+fl() { gunzip -c l1/C.${L}.candidates.tsv.gz | awk -F'\t' -v p="$1" '$3 == p { print $16 }'; }
+check "an L1 whose lower junction is near 0 is full-length; one 5' truncated is not; NA is unknown" \
+    '[ "$(fl 1000)|$(fl 2000)|$(fl 3000)" = "yes|no|." ]'
+check "a one-sided + junction is the 5' end below 50" '[ "$(fl 4000)|$(fl 5000)" = "yes|no" ]'
+check "a one-sided - junction, reported at the clipped reads' far end, is the 5' end below 150" \
+    '[ "$(fl 6000)|$(fl 7000)" = "yes|no" ]'
+check "a 3' fragment is not the 5' end: the next candidate is read, or nothing is known" \
+    '[ "$(fl 8000)|$(fl 9000)" = "no|." ]'
+check "with no poly-A junction a one-sided reading does not apply" '[ "$(fl 10000)" = "." ]'
+check "full_length is for L1 only" '[ "$(fl 11000)" = "." ]'
 
 check "the gene-set arguments are gone" \
     '! python3 "${script}" --help | grep -q -- "--ndd"'
