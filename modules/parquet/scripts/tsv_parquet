@@ -126,6 +126,9 @@ def main():
     parser.add_argument("--family-rows", help="family ID and row count per family table, in order")
     args = parser.parse_args()
 
+    if not args.parquet.endswith(".parquet") or os.path.abspath(args.parquet) == os.path.abspath(args.tsv):
+        die(f"the copy must be a .parquet file other than the table: {args.parquet}")
+
     first, has_rows = header_state(args.tsv)
     if not first.strip():
         if has_rows:

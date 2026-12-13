@@ -62,7 +62,7 @@ process MERGE_WOMBAT {
   // per-family naming; without it the plan never finds this file and the cohort is
   // re-merged on every single run
   output_tsv = "${cohort_name}.rare.${vep_config_name}.annotated.${wombat_config_name}.${output_name}.tsv"
-  output_parquet = output_tsv.replaceAll(/\.tsv\$/, '.parquet')
+  output_parquet = output_tsv.replaceAll(/\.tsv$/, '.parquet')
   family_suffix = ".rare.${vep_config_name}.annotated.${wombat_config_name}.tsv"
 
   """
@@ -97,7 +97,7 @@ process MERGE_WOMBAT {
 
   stub:
   output_tsv = "${cohort_name}.rare.${vep_config_name}.annotated.${wombat_config_name}.${output_name}.tsv"
-  output_parquet = output_tsv.replaceAll(/\.tsv\$/, '.parquet')
+  output_parquet = output_tsv.replaceAll(/\.tsv$/, '.parquet')
   """
   echo "header" > ${output_tsv}
   touch ${output_parquet}

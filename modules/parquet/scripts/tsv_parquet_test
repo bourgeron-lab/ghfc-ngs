@@ -113,6 +113,9 @@ check "a missing sort column is refused" \
 "${python}" "${script}" table.tsv optional.parquet --sort 'family_id,barcode?' 2> /dev/null
 check "a missing optional sort column is skipped" \
     'pq_true optional.parquet "df[\"family_id\"].to_list() == [\"0042\",\"7\",\"7\",\"7\"] and df[\"pos\"].to_list() == [20,30,10,5]"'
+cp table.tsv same.tsv
+check "a copy named like the table is refused, and the table left as it is" \
+    '! "${python}" "${script}" same.tsv same.tsv --sort family_id 2> /dev/null && cmp -s same.tsv table.tsv'
 check "nothing left behind by a refusal" '[ ! -e bad.parquet ] && [ ! -e bad.parquet.tmp ]'
 
 if (( fail )); then echo "tsv_parquet: FAILED"; exit 1; fi
