@@ -35,7 +35,10 @@ workflow WISECONDORX {
     families           // collection: family IDs in the current pedigree - scopes the cohort merge
 
     main:
-    
+
+    // Staged as a process input: the pipeline directory is not mounted inside the task container
+    def tsv_parquet = file("${projectDir}/modules/parquet/scripts/tsv_parquet", checkIfExists: true)
+
     // Run NPZ conversion for samples that need it (cram_files already filtered by main.nf).
     // No reference FASTA: WisecondorX >= 2.2.0 decodes only the CRAM fields it counts.
     NPZ_CONVERT(cram_files)
@@ -178,7 +181,7 @@ workflow WISECONDORX {
                 }
                 return true
             }
-            .map { bed_files -> tuple(params.cohort_name, bed_files) }
+            .map { bed_files -> tuple(params.cohort_name, bed_files, tsv_parquet) }
 
         MERGE_COHORT_ABERRATIONS(cohort_input)
         cohort_output = MERGE_COHORT_ABERRATIONS.out.cohort_aberrations_bed

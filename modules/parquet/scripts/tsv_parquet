@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+
+"""Write a Parquet copy of a cohort TSV, for readers that want a few columns or a few families.
+
+    tsv_parquet <table.tsv> <table.parquet> --sort family_id,sample [--ids a,b] [--family-rows F]
+
+The cohort tables genetics-viz reads are large (a Wombat de novo table is ~150 MB) and read over
+SMB, where the transfer is the cost. The Parquet copy is ~10 times smaller, and a reader can take
+only the columns it needs and skip the row groups of other families. The TSV is left as it is:
+other tools and people read it. Called in the task that writes the TSV, so the two never differ.
+
+The copy:
+  - has the TSV's columns, in its order, under its names;
+  - types each column from all its values: Int64 when every value is an integer that reads back
+    as written (so 007 or +5 stay text), else Float64 when every value is a number, else String.
+    The ID columns (ID_COLUMNS and --ids) are always String: some family and sample IDs look
+    numeric. A column with no value is String. An empty cell and `.` are null;
+  - is sorted by the --sort columns, stably (rows of one sample keep the TSV's order), nulls last
+    (a column named with a trailing ? is used when the table has it, and skipped otherwise),
+    in row groups of ROW_GROUP rows with statistics, zstd-compressed: a reader filtering on one
+    family reads the few row groups whose family_id range holds it.
+
+--family-rows names, for a table with no family column (a cohort Wombat table), the family of
+each row: a TSV of family ID and row count, one line per family table in the order the rows were
+concatenated. The copy gets a family_id column, first. The counts must add up to the table's rows.
+
+A TSV with no line, or a blank line only (a cohort Wombat table where no family had anything to
+report), gives a Parquet with no columns and no rows. A TSV whose first line is blank but that has
+rows is refused: its columns cannot be named. So is a row with another number of fields than the
+header.
+
+Needs Python 3.8+ and polars >= 1.17 (the pipeline's default container); the copy is readable by
+polars >= 1.17.
+"""
+
+import argparse
+import os
+import sys
+
+import polars as pl
+
+ROW_GROUP = 20_000
+
+# Always text, whatever they hold: IDs of families, samples and their parents, and chromosomes
+ID_COLUMNS = {
+    "family_id", "FID", "fid", "sample", "sample_id", "IID", "IID1", "IID2", "child", "father",
+    "mother", "barcode", "#CHROM", "CHROM", "chrom", "chr",
+}
+
+INT_PATTERN = r"^[+-]?[0-9]+$"
+
+
+def die(msg):
+    print(f"tsv_parquet: ERROR: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def split_list(value):
+    return [v for v in (value or "").split(",") if v]
+
+
+def header_state(path):
+    """(first line, whether any later line has content)."""
+    with open(path, encoding="utf-8") as fh:
+        first = fh.readline().rstrip("\r\n")
+        rest = any(line.strip() for line in fh)
+    return first, rest
+
+
+def data_lines(path):
+    """The lines with content after the header: the rows the TSV holds."""
+    with open(path, encoding="utf-8") as fh:
+        fh.readline()
+        return sum(1 for line in fh if line.strip())
+
+
+def typed(column):
+    """The column cast to Int64 or Float64 when every value is one, else as it is."""
+    values = column.drop_nulls()
+    if values.len() == 0:
+        return column
+    ints = values.cast(pl.Int64, strict=False)
+    if ints.null_count() == 0 and (ints.cast(pl.String) == values).all():
+        return column.cast(pl.Int64)
+    if values.str.contains(INT_PATTERN).all():
+        # Integers that do not fit an Int64 or do not read back as written: text, not a float
+        # that would round them
+        return column
+    floats = values.cast(pl.Float64, strict=False)
+    if floats.null_count() == 0:
+        return column.cast(pl.Float64)
+    return column
+
+
+def family_column(path, height):
+    names, counts = [], []
+    with open(path, encoding="utf-8") as fh:
+        for n, line in enumerate(fh, 1):
+            if not line.strip():
+                continue
+            fields = line.rstrip("\r\n").split("\t")
+            if len(fields) != 2 or not fields[1].isdigit():
+                die(f"{path}: line {n} is not a family ID and a row count")
+            names.append(fields[0])
+            counts.append(int(fields[1]))
+    if sum(counts) != height:
+        die(f"{path}: the families' row counts add up to {sum(counts)}, the table has {height} rows")
+    return pl.Series("family_id", [name for name, n in zip(names, counts) for _ in range(n)],
+                     dtype=pl.String)
+
+
+def write(df, out):
+    tmp = f"{out}.tmp"
+    df.write_parquet(tmp, compression="zstd", row_group_size=ROW_GROUP, statistics=True)
+    os.replace(tmp, out)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("tsv")
+    parser.add_argument("parquet")
+    parser.add_argument("--sort", required=True,
+                        help="comma-separated columns to sort by, e.g. family_id,sample; "
+                             "a trailing ? makes one optional")
+    parser.add_argument("--ids", default="", help="more comma-separated columns kept as text")
+    parser.add_argument("--family-rows", help="family ID and row count per family table, in order")
+    args = parser.parse_args()
+
+    first, has_rows = header_state(args.tsv)
+    if not first.strip():
+        if has_rows:
+            die(f"{args.tsv}: the first line is blank but rows follow: the columns have no names")
+        write(pl.DataFrame(), args.parquet)
+        print(f"tsv_parquet: {args.tsv} has no columns: {args.parquet} has none either", file=sys.stderr)
+        return
+
+    # Everything as text first: the types are decided from all the values, not the first rows
+    df = pl.read_csv(args.tsv, separator="\t", infer_schema=False, quote_char=None,
+                     null_values=[".", ""])
+    expected = data_lines(args.tsv)
+    if df.height != expected:
+        die(f"{args.tsv}: read {df.height} rows, the file has {expected}")
+
+    if args.family_rows:
+        if "family_id" in df.columns:
+            die(f"{args.tsv} already has a family_id column")
+        df = df.with_columns(family_column(args.family_rows, df.height)).select(
+            ["family_id", *df.columns])
+
+    ids = ID_COLUMNS | set(split_list(args.ids))
+    df = df.with_columns([typed(df[c]) for c in df.columns if c not in ids])
+
+    keys = [k[:-1] if k.endswith("?") else k for k in split_list(args.sort)
+            if not (k.endswith("?") and k[:-1] not in df.columns)]
+    missing = [k for k in keys if k not in df.columns]
+    if missing:
+        die(f"{args.tsv}: no column {', '.join(missing)} to sort by")
+    df = df.sort(keys, maintain_order=True, nulls_last=True)
+
+    write(df, args.parquet)
+    print(f"tsv_parquet: {args.parquet}: {df.height} rows, {df.width} columns, sorted by {', '.join(keys)}",
+          file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
