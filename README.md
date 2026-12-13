@@ -1170,7 +1170,7 @@ All sample and family output paths include two shard levels (`{S1}/{S2}`) comput
 
 ### Parquet copies of the large cohort tables
 
-The largest cohort tables have a Parquet copy beside them, at the same path with `.parquet` in place of `.tsv` (or `.bed`). Readers that want a few columns, or a few families, read it instead: over SMB a 144 MB cohort Wombat table is a 14 MB Parquet file, and one family's rows are a few row groups of it. The TSV is unchanged, for other tools and people. Both are written by the same task (`modules/parquet/scripts/tsv_parquet`), so they never differ, and the plan merges a cohort table again when its copy is missing.
+The largest cohort tables have a Parquet copy beside them, at the same path with `.parquet` in place of `.tsv` (or `.bed`). Readers that want a few columns, or a few families, read it instead: over SMB a 144 MB cohort Wombat table is a 14 MB Parquet file, and one family's rows are a few row groups of it. The TSV is unchanged, for other tools and people. Both are written in the same run, by `modules/parquet/scripts/tsv_parquet`: the Wombat and WisecondorX merges write the copy themselves; the ROH, ExpansionHunter and denovo merges run in their tools' images, which have no polars, so `COHORT_PARQUET` writes their copy right after, in the default image, from the table just made. The plan merges a cohort table again when its copy is missing, so a copy that failed is made on the next run.
 
 | Step | Parquet copy | Sorted by |
 |---|---|---|
@@ -1542,7 +1542,7 @@ The pipeline uses the following containers by default:
 - **Genome QC**: `fcliquet/genomeqc:1.0.0` (samtools, bcftools and htslib 1.24, python3; see `containers/genomeqc/Dockerfile`)
 - **UPD**: `fcliquet/sampleqc:1.0.0`, for its bcftools 1.24 and python3
 - **Cohort frequencies**: the default swissknife image, for numpy, polars, pyarrow, zstandard, bcftools and pywombat (>= 1.8.0, `wombat freq`)
-- **Cohort merges with a Parquet copy** (`MERGE_WOMBAT`, `MERGE_COHORT_ABERRATIONS`, and the denovo, ROH and ExpansionHunter cohort tasks): the default swissknife image, for python3 and polars
+- **Parquet copies of the cohort tables** (`MERGE_WOMBAT`, `MERGE_COHORT_ABERRATIONS`, `COHORT_PARQUET`): the default swissknife image, for python3 and polars. The other images have no polars: a `container` set for one of these in a `withName` block breaks the copy
 
 ### Container Profiles
 

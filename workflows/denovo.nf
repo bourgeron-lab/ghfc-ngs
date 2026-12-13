@@ -16,6 +16,7 @@ include { DENOVO_EVIDENCE } from '../modules/denovo/denovo_evidence'
 include { DENOVO_ORIGIN } from '../modules/denovo/denovo_origin'
 include { DENOVO_FAMILY } from '../modules/denovo/denovo_family'
 include { DENOVO_COHORT } from '../modules/denovo/denovo_cohort'
+include { COHORT_PARQUET } from '../modules/parquet/cohort_parquet'
 
 workflow DENOVO {
 
@@ -163,11 +164,16 @@ workflow DENOVO {
             .combine(genomeqc.map { files -> [files] })
             .map { rows, qc_flags, gq_samples ->
                 tuple(params.cohort_name, rows.collectMany { row -> row[1] }, qc_flags, gq_samples,
-                      denovo.cohort_snapshot, label, tables_script, tsv_parquet)
+                      denovo.cohort_snapshot, label, tables_script)
             }
 
         DENOVO_COHORT(cohort_input)
         cohort_tables_output = DENOVO_COHORT.out.tables
+
+        // The dnm table's Parquet copy, in the default image
+        COHORT_PARQUET(
+            DENOVO_COHORT.out.tables.map { _cohort, dnm, _qc, _inputs -> tuple('denovo', dnm, 'family_id,child', tsv_parquet) }
+        )
     } else {
         cohort_tables_output = channel.empty()
     }

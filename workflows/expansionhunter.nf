@@ -12,6 +12,7 @@
 include { EXPANSIONHUNTER_CALL } from '../modules/expansionhunter/expansionhunter_call'
 include { EXPANSIONHUNTER_FAMILY } from '../modules/expansionhunter/expansionhunter_family'
 include { EXPANSIONHUNTER_COHORT } from '../modules/expansionhunter/expansionhunter_cohort'
+include { COHORT_PARQUET } from '../modules/parquet/cohort_parquet'
 include { EXPANSIONHUNTER_REVIEWER } from '../modules/expansionhunter/expansionhunter_reviewer'
 
 workflow EXPANSIONHUNTER {
@@ -153,12 +154,20 @@ workflow EXPANSIONHUNTER {
                       rows.collect { _fid, table, _vcf, _tbi -> table },
                       rows.collect { _fid, _table, vcf, _tbi -> vcf },
                       rows.collect { _fid, _table, _vcf, tbi -> tbi },
-                      catalog_name, cohort_merge, tsv_parquet)
+                      catalog_name, cohort_merge)
             }
 
         EXPANSIONHUNTER_COHORT(cohort_input)
         cohort_vcf_output = EXPANSIONHUNTER_COHORT.out.vcf
         cohort_tables_output = EXPANSIONHUNTER_COHORT.out.tables
+
+        // The genotype table's Parquet copy, in the default image
+        COHORT_PARQUET(
+            EXPANSIONHUNTER_COHORT.out.tables
+                .flatMap { _cohort, tables -> tables }
+                .filter { tsv -> tsv.name.endsWith('.genotypes.tsv') }
+                .map { tsv -> tuple('str/expansionhunter', tsv, 'family_id,sample', tsv_parquet) }
+        )
     } else {
         cohort_vcf_output = channel.empty()
         cohort_tables_output = channel.empty()
