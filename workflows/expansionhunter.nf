@@ -42,6 +42,7 @@ workflow EXPANSIONHUNTER {
     // directory is not mounted inside the task container.
     def family_table = file("${projectDir}/modules/expansionhunter/scripts/eh_family_table", checkIfExists: true)
     def cohort_merge = file("${projectDir}/modules/expansionhunter/scripts/eh_cohort_merge", checkIfExists: true)
+    def tsv_parquet = file("${projectDir}/modules/parquet/scripts/tsv_parquet", checkIfExists: true)
 
     // A family's table holds every member that has, or gets in this run, a call; a member
     // with neither a call nor a CRAM is left out of it, as the plan already warned
@@ -152,7 +153,7 @@ workflow EXPANSIONHUNTER {
                       rows.collect { _fid, table, _vcf, _tbi -> table },
                       rows.collect { _fid, _table, vcf, _tbi -> vcf },
                       rows.collect { _fid, _table, _vcf, tbi -> tbi },
-                      catalog_name, cohort_merge)
+                      catalog_name, cohort_merge, tsv_parquet)
             }
 
         EXPANSIONHUNTER_COHORT(cohort_input)

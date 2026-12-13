@@ -34,26 +34,31 @@ process DENOVO_COHORT {
     denovo_label
   tables_script : path
     denovo_tables
+  tsv_parquet : path
+    modules/parquet/scripts/tsv_parquet, which writes the dnm table's Parquet copy
 
   Returns
   -------
-  Tuple of cohort name, its dnm and qc tables, and the snapshot
+  Tuple of cohort name, its dnm and qc tables, and the snapshot; and the dnm table's Parquet
+  copy (<cohort>.<label>.dnm.parquet), typed, sorted by family_id then child
   */
 
   tag "${cohort}"
 
   publishDir "${params.data}/cohorts/${cohort}/denovo",
     mode: 'copy',
-    pattern: "${cohort}.${label}.{dnm,qc,inputs}.tsv"
+    pattern: "${cohort}.${label}.{dnm.tsv,dnm.parquet,qc.tsv,inputs.tsv}"
 
   label 'denovo_cohort'
 
   input:
   tuple val(cohort), path(tables, stageAs: 'families/*'), path(sampleqc_flags, stageAs: 'sampleqc/*'),
-        path(genomeqc_samples, stageAs: 'genomeqc/*'), val(snapshot), val(label), path(tables_script)
+        path(genomeqc_samples, stageAs: 'genomeqc/*'), val(snapshot), val(label), path(tables_script),
+        path(tsv_parquet)
 
   output:
   tuple val(cohort), path("${prefix}.dnm.tsv"), path("${prefix}.qc.tsv"), path("${prefix}.inputs.tsv"), emit: tables
+  path "${prefix}.dnm.parquet", emit: parquet
 
   script:
   prefix = "${cohort}.${label}"
@@ -70,6 +75,8 @@ process DENOVO_COHORT {
     ${flags ? "--sampleqc-flags ${flags[0]}" : ''} \\
     ${gq ? "--genomeqc-samples ${gq[0]}" : ''} \\
     --out-prefix ${prefix}
+
+  python3 ${tsv_parquet} ${prefix}.dnm.tsv ${prefix}.dnm.parquet --sort family_id,child
   """
 
   stub:
@@ -78,5 +85,6 @@ process DENOVO_COHORT {
   ${InputsSnapshot.decodeCommand(snapshot, "${prefix}.inputs.tsv")}
   printf 'family_id\\tchild\\tchrom\\tpos\\tref\\talt\\tflags\\tstrict\\trecurrence_families\\n' > ${prefix}.dnm.tsv
   printf 'family_id\\tchild\\tn_candidates\\tn_strict\\tqc\\n' > ${prefix}.qc.tsv
+  touch ${prefix}.dnm.parquet
   """
 }

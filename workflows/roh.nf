@@ -33,6 +33,7 @@ workflow ROH {
     // Staged as a process input rather than referenced through projectDir: the
     // pipeline directory is not mounted inside the task container.
     def roh_cohort_merge = file("${projectDir}/modules/roh/scripts/roh_cohort_merge", checkIfExists: true)
+    def tsv_parquet = file("${projectDir}/modules/parquet/scripts/tsv_parquet", checkIfExists: true)
 
     // =====================================================================
     // Step 1: Call and score each family
@@ -90,7 +91,7 @@ workflow ROH {
                 return !have.isEmpty()
             }
             .map { rows ->
-                tuple(params.cohort_name, rows.collect { _fid, tsv -> tsv }, panel_name, roh_cohort_merge)
+                tuple(params.cohort_name, rows.collect { _fid, tsv -> tsv }, panel_name, roh_cohort_merge, tsv_parquet)
             }
 
         ROH_COHORT_MERGE(cohort_merge_input)
