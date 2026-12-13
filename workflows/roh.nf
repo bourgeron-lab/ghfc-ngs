@@ -101,7 +101,7 @@ workflow ROH {
         // Parquet copies of the two large tables (roh_genes when written), in the default image
         COHORT_PARQUET(
             ROH_COHORT_MERGE.out.cohort_tables
-                .flatMap { _cohort, tables -> tables instanceof List ? tables : [tables] }
+                .flatMap { _cohort, tables -> tables }  // froh, roh and roh_windows at least: always a list
                 .filter { tsv -> tsv.name.endsWith('.roh.tsv') || tsv.name.endsWith('.roh_genes.tsv') }
                 .map { tsv -> tuple('roh', tsv, 'family_id,IID', tsv_parquet) }
         )
