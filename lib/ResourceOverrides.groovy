@@ -23,7 +23,9 @@ class ResourceOverrides {
      * process of modules/, plus every `include { X as Y }` alias, kept in `aliases` too. A task
      * of an aliased process reports the alias as its name, and that is all ext.sized can see.
      * `threaded`: the processes that start their tool with `task.ext.sized.threads`, the only
-     * ones a `threads` setting changes anything for.
+     * ones a `threads` setting changes anything for. `direct`: the processes included under their
+     * own name somewhere, which therefore also run under it (MAKE_EXAMPLES, as well as its alias
+     * MAKE_EXAMPLES_SEX).
      */
     static Map processNames(File projectDir) {
         def declared = [] as Set
@@ -40,6 +42,7 @@ class ResourceOverrides {
             }
         }
         def aliases = [:]
+        def direct = [] as Set
         def scripts = [new File(projectDir, 'main.nf'), new File(projectDir, 'migrate.nf')]
         new File(projectDir, 'workflows').eachFile { f -> if (f.name.endsWith('.nf')) scripts << f }
         scripts.findAll { it.exists() }.each { f ->
@@ -47,6 +50,7 @@ class ResourceOverrides {
                 m[1].split(';').each { item ->
                     def parts = item.trim().split(/\s+as\s+/)
                     if (parts.size() == 2) aliases[parts[1].trim()] = parts[0].trim()
+                    else if (parts.size() == 1 && parts[0]) direct << parts[0]
                 }
             }
         }
@@ -55,7 +59,7 @@ class ResourceOverrides {
         def names = [:]
         declared.each { names[it] = it }
         aliases.each { alias, process -> names[alias] = process }
-        return [names: names, aliases: aliases, threaded: threaded]
+        return [names: names, aliases: aliases, threaded: threaded, direct: direct.findAll { it in declared } as Set]
     }
 
     /**
@@ -81,10 +85,11 @@ class ResourceOverrides {
             def name = key.toString()
             def where = "resources.${name}"
             // REALIGN_CRAM runs only as its _37 and _38 aliases, so an entry under its
-            // own name would silently never apply. withName in a config file matches both, which
+            // own name would silently never apply. MAKE_EXAMPLES runs under its own name too, and
+            // its entry applies there only, not to MAKE_EXAMPLES_SEX. withName in a config file matches both, which
             // makes this the one place the two kinds of key differ.
             def runs_as = aliases.findAll { alias, process -> process == name }.keySet().sort()
-            if (runs_as) {
+            if (runs_as && !(known.direct != null && name in known.direct)) {
                 errors << "${where}: ${name} runs as ${runs_as.join(' and ')}, and an entry here has to name the process as it runs. Give those names, or the regex '${name}_.*'"
                 return
             }

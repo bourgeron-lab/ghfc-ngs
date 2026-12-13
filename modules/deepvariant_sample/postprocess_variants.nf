@@ -39,7 +39,6 @@ process POSTPROCESS_VARIANTS {
     tuple val(barcode), path(called_variants), path(gvcf_records), path(call_variant_outputs), val(decision)
     val ref
     path par_bed
-    val shards    // the number of make_examples shards
     val regions   // '' for the whole genome, or the contigs called, as --regions takes them
     val suffix    // '' for the sample's own files, '.sexrecall' for a call of chrX and chrY alone
 
@@ -49,7 +48,8 @@ process POSTPROCESS_VARIANTS {
     tuple val(barcode), path("${prefix}.ploidy.json"), emit: record
 
     script:
-    num_threads = shards as int
+    // The number of shards MAKE_EXAMPLES wrote, from their names; --cpus is this task's threads
+    shards = DeepVariantShards.count(gvcf_records)
     prefix = "${barcode}${suffix}"
     def haploid = Karyotype.contigsArg(decision)
     def haploid_args = haploid ? "--haploid_contigs \"${haploid}\" --par_regions_bed ${par_bed}" : ''
@@ -65,10 +65,10 @@ process POSTPROCESS_VARIANTS {
         --ref ${ref} \\
         --infile call_variants_output@1.tfrecord.gz \\
         --outfile ${prefix}.vcf.gz \\
-        --cpus "${num_threads}" \\
-        --small_model_cvo_records make_examples_call_variant_outputs.tfrecord@${num_threads}.gz \\
+        --cpus "${task.ext.sized.threads}" \\
+        --small_model_cvo_records make_examples_call_variant_outputs.tfrecord@${shards}.gz \\
         --gvcf_outfile ${prefix}.g.vcf.gz \\
-        --nonvariant_site_tfrecord_path gvcf.tfrecord@${num_threads}.gz ${haploid_args} ${regions_arg}
+        --nonvariant_site_tfrecord_path gvcf.tfrecord@${shards}.gz ${haploid_args} ${regions_arg}
     
     # Index the output files only if index doesn't exist
     if [[ ! -f ${prefix}.vcf.gz.tbi ]]; then

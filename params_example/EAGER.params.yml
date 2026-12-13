@@ -54,11 +54,7 @@ old_cram_37: "/pasteur/helix/projects/ghfc_wgs/WGS/GHFC-GRCh38/old_cram_37/"
 fastq_pattern: ""
 
 ## Sample calling - SNVs cohort parameters
-# DeepVariant configuration
-# WARNING: Update DeepVariant process settings accordingly to the number of threads
-# WARNING: This overrides the slurm max_cpus setting for DeepVariant processes but not the slurm allocation itself
-# NOTE: this exist because DV performances can be suboptimal on some hardware: i.e. library made for Intel CPU, not AMD
-deepvariant_threads: 96 # Number of parallel tasks for DeepVariant make_examples
+# DeepVariant: make_examples runs as many shards as MAKE_EXAMPLES has threads (resources:)
 
 ## Family calling - SNVs cohort parameters
 # GLnexus configuration used for joint genotyping

@@ -104,7 +104,6 @@ old_cram_38: "${data}/old_cram_38"
 old_ref_38: "${refs}/old38.fa"
 old_cram_37: "${data}/old_cram_37"
 old_ref_37: "${refs}/old37.fa"
-deepvariant_threads: 2
 vep_config: "${refs}/vep.ini"
 vep_config_name: "vep_stub"
 gnomad_file: "${refs}/gnomad.vcf.gz"

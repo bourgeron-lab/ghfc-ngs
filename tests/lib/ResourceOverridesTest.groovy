@@ -20,6 +20,13 @@ Check.that('threads: a whole number, only for a process whose tool takes task.ex
     assert check([PYWOMBAT: [threads: 8]]).errors[0].contains('threads changes nothing for PYWOMBAT')
     assert check(['ANCESTRY_.*': [threads: 2]]).errors == []
 }
+Check.that('DeepVariant: threads set the make_examples shards and postprocess --cpus; call_variants takes none') {
+    assert 'MAKE_EXAMPLES' in known.threaded && 'POSTPROCESS_VARIANTS' in known.threaded
+    assert !('CALL_VARIANTS' in known.threaded)
+    assert check([MAKE_EXAMPLES: [cpus: 95, threads: 96, samples: ['IP*': [threads: 48]]]]).errors == []
+    assert check([MAKE_EXAMPLES_SEX: [threads: 4]]).errors == []
+    assert check([CALL_VARIANTS: [threads: 8]]).errors[0].contains('threads changes nothing for CALL_VARIANTS')
+}
 Check.that('every module takes its thread count from task.ext.sized.threads, never task.cpus') {
     def direct = []
     new File(root, 'modules').eachFileRecurse { f -> if (f.name.endsWith('.nf') && f.text.contains('task.cpus')) direct << f.name }
@@ -38,9 +45,14 @@ Check.that('an unknown process, and a regex matching none, are errors') {
     assert check(['PY.*': [cpus: 2]]).errors == []
     assert check(['[': [cpus: 2]]).errors[0].contains('not a valid regex')
 }
-Check.that('an aliased process must be named as it runs') {
-    def aliased = known.aliases.values().find()
-    if (aliased) assert check([(aliased): [cpus: 2]]).errors[0].contains('runs as')
+Check.that('a process that runs only under aliases must be named as it runs') {
+    assert 'REALIGN_CRAM' in known.aliases.values() && !('REALIGN_CRAM' in known.direct)
+    assert check([REALIGN_CRAM: [cpus: 2]]).errors[0].contains('runs as')
+    assert check([REALIGN_CRAM_38: [cpus: 2]]).errors == []
+}
+Check.that('a process included under its own name as well as an alias may be named') {
+    assert 'MAKE_EXAMPLES' in known.direct && known.aliases.MAKE_EXAMPLES_SEX == 'MAKE_EXAMPLES'
+    assert check([MAKE_EXAMPLES: [cpus: 48]]).errors == []
 }
 Check.that('bad values are errors: unitless memory, bad duration, fractional cpus, unknown field') {
     def errors = check([PYWOMBAT: [memory: 64, time: 'soon', cpus: 1.5, ram: '1.GB']]).errors

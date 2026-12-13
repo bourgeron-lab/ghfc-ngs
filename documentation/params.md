@@ -101,7 +101,7 @@ The example files are full of `""`, and it means three different things:
 
 ## Every key, A to Z
 
-109 keys are read by the code; 22 more are in circulation and do nothing. Everything either
+107 keys are read by the code; 24 more are in circulation and do nothing. Everything either
 program can see is in this table. A key that is not here is not read by anything.
 
 **Scope** says whose decision a key is. The cohorts of a data directory share one `samples/` and
@@ -153,8 +153,8 @@ The run warns when it finds otherwise ([Parameters two cohorts disagree on](#par
 | `deepvariant_haploid` | `deepvariant_sample` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) | project |
 | `deepvariant_sex_recall` | `deepvariant_sample` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) | run |
 | `deepvariant_sex_recall_limit` | `deepvariant_sample` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) | run |
-| `deepvariant_sex_recall_threads` | `deepvariant_sample` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) | project |
-| `deepvariant_threads` | `deepvariant_sample` | [DeepVariant and GLnexus](#deepvariant-and-glnexus) | project |
+| `deepvariant_sex_recall_threads` ✗ | never — the threads of `MAKE_EXAMPLES_SEX` | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
+| `deepvariant_threads` ✗ | never — the threads of `MAKE_EXAMPLES` | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
 | `denovo_label` 📄 | `denovo` | [De novo](#de-novo) | project |
 | `denovo_masks` | `denovo` — **required** | [De novo](#de-novo) | project |
 | `denovo_wombat_config` | `denovo` | [De novo](#de-novo) | project |
@@ -695,21 +695,24 @@ handle ALT contigs: use it only with a reference without them, such as the GIAB 
 
 | Key | Type | Default | Effect |
 |---|---|---|---|
-| `deepvariant_threads` | integer | `96` | Number of `make_examples` shards, each a process of its own in the one `MAKE_EXAMPLES` task (`--task <i>` on `@<n>` sharded files), which `call_variants` and `postprocess_variants` then read; also `postprocess_variants --cpus`. |
 | `deepvariant_haploid` | boolean | `true` | Call chrX and chrY haploid, outside the PARs, on the contigs each sample's coverage sex gives. `false` calls every sample diploid everywhere, as before. GRCh38 only: the run is refused on another reference. See below. |
 | `deepvariant_sex_recall` | boolean | `false` | Call chrX and chrY again, haploid, for the samples already called that are diploid where their coverage says haploid, and splice them into their gVCF and VCF. See below. |
-| `deepvariant_sex_recall_threads` | integer | `8` | Number of `make_examples` shards of such a call; keep it at the CPUs of `MAKE_EXAMPLES_SEX`. |
 | `deepvariant_sex_recall_limit` | integer | `0` | At most this many samples called again in a run, the first by barcode; `0` for all. For a pilot. |
 | `clean_ploidy_stale_families` | boolean | `false` | Delete the joint call, annotation and Wombat outputs of the families built before a member's chrX and chrY were called again, so that they are rebuilt. A choice for one run. See below. |
 | `glnexus_config` | string | `"DeepVariant_unfiltered"` | GLnexus preset for joint calling. `DeepVariant` applies quality filters; `gatk` is for GATK gVCFs. |
 | `glnexus_bed` | path | `""` | BED of the ranges to joint-call, passed to GLnexus as `--bed`. Empty calls the whole genome. For exome cohorts. |
 | `vaf_bedgraph` | boolean | `true` | Whether a sample's VAF bedgraph is one of its `deepvariant_sample` outputs. Set `false` for a cohort that arrives as gVCFs only. |
 
-`deepvariant_threads` is **independent of `max_cpus` and of the SLURM allocation**. It exists
-because DeepVariant's throughput is hardware-sensitive, and it overrides the process CPU
-setting without changing what SLURM actually reserves. Setting it above the cores you were
-allocated oversubscribes the node. Keep it, `max_cpus`, and the `withName` blocks in
-`nextflow.config` consistent by hand.
+**How many shards.** `MAKE_EXAMPLES` runs one `make_examples` process per thread of its task,
+each writing its shard of every file (`--task <i>` on `@<n>` sharded files): its
+[`threads`](#resources-per-cohort-cpus-memory-and-time), as many as its cpus (95) unless set.
+`CALL_VARIANTS` and `POSTPROCESS_VARIANTS` read the shard count back from the file names, so
+the three stages cannot disagree on it; `POSTPROCESS_VARIANTS --cpus` is its own threads. To
+run more processes than cores, as DeepVariant's throughput on some hardware may call for, set
+both: `MAKE_EXAMPLES: { cpus: 95, threads: 96 }`. Slurm confines the processes to the cores
+asked for. The call of chrX and chrY again runs as `MAKE_EXAMPLES_SEX`, 8 cpus and so 8 shards.
+`deepvariant_threads` and `deepvariant_sex_recall_threads`, which set the count before, are
+[inert](#keys-that-look-live-but-are-inert).
 
 #### The DeepVariant versions
 
@@ -1665,8 +1668,8 @@ the process starts its tool with (`--threads`, `-@`, `--fork`...), read in its m
 both to ask for fewer cores without starting fewer threads, e.g. for a tool that waits on I/O:
 `VEP_MNV_ANNOTATION: { cpus: 4, threads: 18 }` runs 18 VEP forks on 4 cores. Slurm confines the
 threads to the cores asked for, so a tool with a parallel phase runs that phase slower. A
-`threads` setting for a process whose tool takes no thread count from it (DeepVariant's, which
-follow `deepvariant_threads`) is refused at startup.
+`threads` setting for a process whose tool takes no thread count from it (`PYWOMBAT`,
+`CALL_VARIANTS`...) is refused at startup.
 
 **Retries.** Memory on attempt *n* is `memory + (n - 1) × memory_step`, and time
 `time + (n - 1) × time_step`. Every default keeps its memory step — `{ 8.GB * task.attempt }`
@@ -1678,7 +1681,9 @@ fails again on every retry, so leave a generous margin on `time`.
 **Process names.** A process key is a name as the process runs, matched in full, or a regex
 matched against the whole name. A process included under another name runs under that name:
 `REALIGN_CRAM` runs only as `REALIGN_CRAM_37` and `_38`, so those (or
-`'REALIGN_CRAM_.*'`) are what an entry has to say. This is the one place where an
+`'REALIGN_CRAM_.*'`) are what an entry has to say. A process that also runs under its own name
+may be named by it, and the entry applies to that name only: `MAKE_EXAMPLES` is the whole-genome
+call, `MAKE_EXAMPLES_SEX` the call of chrX and chrY again. This is the one place where an
 entry differs from a `withName` block in a config file, which matches both.
 
 **Checked before anything runs.** An unknown setting, a process name that matches nothing, a
@@ -1689,8 +1694,8 @@ the full list. Nothing else in the parameters file is checked this way.
 `-resume` after changing `resources` keeps every task that already succeeded, and the new
 values apply to the rest.
 
-**DeepVariant.** `MAKE_EXAMPLES` shards its work over `deepvariant_threads`, not over its
-cpus. Change one and change the other; see
+**DeepVariant.** `MAKE_EXAMPLES` shards its work over its threads: a sample given fewer cpus
+there runs fewer shards, and the next two stages follow. See
 [DeepVariant and GLnexus](#deepvariant-and-glnexus).
 
 **Sizing it from the cohort's own runs.** Every run leaves a trace in
@@ -1807,6 +1812,7 @@ them.
 | `enable_conda`, `singularity_pull_docker_container`, `skip_alignment`, `skip_deepvariant` | Defined in `nextflow.config` and never read. |
 | `scratch` | Held each unit's CRAM and the sort temporaries of alignment, which now stay in the task's work directory. |
 | `mei_ndd_genes`, `mei_ndd_columns` | Fed the NDD gene term of the MEI cohort scoring, which is gone: gene sets are genetics-viz's, from GeneTrek. The production project file still sets both. |
+| `deepvariant_threads`, `deepvariant_sex_recall_threads` | The number of `make_examples` shards is the threads of `MAKE_EXAMPLES` (and `MAKE_EXAMPLES_SEX`), set under `resources:` like any other process's; the next stages read it from the file names. Cohort and project files from before 2026-12-13 set `deepvariant_threads: 96`. |
 | `bazam`, `sambamba` | Realignment re-extracts read pairs with `samtools collate` and `samtools fastq` instead of bazam, and samtools sorts instead of sambamba. Every cohort file still sets both. |
 
 ## Examples
@@ -1853,7 +1859,6 @@ old_ref_37: "/pasteur/helix/projects/ghfc_wgs/references/GRCh37/chr/hs37d5.fa"
 old_cram_37: "/pasteur/helix/projects/ghfc_wgs/WGS/GHFC-GRCh38/old_cram_37/"
 fastq_pattern: ""
 
-deepvariant_threads: 96
 glnexus_config: "DeepVariant_unfiltered"
 
 gnomad_file: "/pasteur/appa/scratch/ghfc/scratch-cache/gnomad/gnomad_v4.1_allChroms.bcf"
