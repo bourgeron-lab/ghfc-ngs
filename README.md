@@ -859,17 +859,17 @@ The pipeline automatically detects existing files and skips unnecessary work. Al
 - **WisecondorX aberrations**: `${data}/samples/{S1}/{S2}/${barcode}/svs/wisecondorx/${barcode}_aberrations.chr.bed`
 - **WisecondorX run record**: `${data}/samples/{S1}/{S2}/${barcode}/svs/wisecondorx/${barcode}.wisecondorx.json`
 - **Cohort BCF files**: `${data}/cohorts/${cohort_name}/vcfs/${cohort_name}.common_gt.bcf` (and `.csi`)
-- **Cohort Wombat tables**: `${data}/cohorts/${cohort_name}/wombat/${cohort_name}.rare.${vep_config_name}.annotated.${config_name}.results.tsv`
-- **Cohort WisecondorX aberrations**: `${data}/cohorts/${cohort_name}/svs/wisecondorx/${cohort_name}_aberrations.bed`
+- **Cohort Wombat tables**: `${data}/cohorts/${cohort_name}/wombat/${cohort_name}.rare.${vep_config_name}.annotated.${config_name}.results.{tsv,parquet}`
+- **Cohort WisecondorX aberrations**: `${data}/cohorts/${cohort_name}/svs/wisecondorx/${cohort_name}_aberrations.{bed,parquet}`
 - **Panel genotype files (sample)**: `${data}/samples/{S1}/{S2}/${barcode}/ancestry/${barcode}.panel_gt.${ancestry_panel_name}.bcf` (and `.csi`)
 - **Panel genotype files (family)**: `${data}/families/{S1}/{S2}/${FID}/ancestry/${FID}.panel_gt.${ancestry_panel_name}.bcf` (and `.csi`)
 - **Ancestry/PGS tables (family)**: `${data}/families/{S1}/{S2}/${FID}/ancestry/${FID}.${ancestry_panel_name}.{pcs,ancestry,Q,pgs_raw,pgs_adjusted,pgs_zscore}.tsv`
 - **Ancestry/PGS tables (cohort)**: `${data}/cohorts/${cohort_name}/ancestry/${cohort_name}.${ancestry_panel_name}.{pcs,ancestry,Q,pgs_raw,pgs_adjusted,pgs_zscore}.tsv`
 - **ROH tables (family)**: `${data}/families/{S1}/{S2}/${FID}/roh/${FID}.${ancestry_panel_name}.{froh,roh}.tsv`, plus `roh_genes.tsv` when `annotation_gencode` is set, and `inputs.tsv` identical to the snapshot the run builds, or with none, `froh.tsv` naming the pedigree's parents
-- **ROH tables (cohort)**: `${data}/cohorts/${cohort_name}/roh/${cohort_name}.${ancestry_panel_name}.{froh,roh,roh_windows}.tsv`, plus `roh_genes.tsv` when `annotation_gencode` is set
+- **ROH tables (cohort)**: `${data}/cohorts/${cohort_name}/roh/${cohort_name}.${ancestry_panel_name}.{froh,roh,roh_windows}.tsv` and `roh.parquet`, plus `roh_genes.tsv` and `roh_genes.parquet` when `annotation_gencode` is set
 - **ExpansionHunter calls (sample)**: `${data}/samples/{S1}/{S2}/${barcode}/str/expansionhunter/${barcode}.${expansionhunter_catalog_name}.{vcf,json}` (both non-empty)
 - **ExpansionHunter files (family)**: `${data}/families/{S1}/{S2}/${FID}/str/expansionhunter/${FID}.${expansionhunter_catalog_name}.{vcf.gz,vcf.gz.tbi,genotypes.tsv}`, and `inputs.tsv` identical to the snapshot the run builds
-- **ExpansionHunter files (cohort)**: `${data}/cohorts/${cohort_name}/str/expansionhunter/${cohort_name}.${expansionhunter_catalog_name}.{vcf.gz,vcf.gz.tbi,genotypes.tsv,loci.tsv,flags.tsv}`
+- **ExpansionHunter files (cohort)**: `${data}/cohorts/${cohort_name}/str/expansionhunter/${cohort_name}.${expansionhunter_catalog_name}.{vcf.gz,vcf.gz.tbi,genotypes.tsv,genotypes.parquet,loci.tsv,flags.tsv}`
 - **MEI calls (sample)**: `${data}/samples/{S1}/{S2}/${barcode}/mei/megane/${barcode}.${mei_label}.{mei.vcf.gz,absent.vcf.gz,breakpoint_pairs_pooled_all.txt.gz,overhang_to_MEI_list.txt.gz,absent.txt.gz}` (all non-empty)
 - **MEI files (family)**: `${data}/families/{S1}/{S2}/${FID}/mei/megane/${FID}.${mei_label}.{mei.vcf.gz,mei.vcf.gz.tbi,absent.vcf.gz,absent.vcf.gz.tbi,transmission.tsv}`, and `inputs.tsv` identical to the snapshot the run builds
 - **MEI files (cohort)**: `${data}/cohorts/${cohort_name}/mei/megane/${cohort_name}.${mei_label}.{internal_af.bed,candidates.tsv.gz,samples.tsv}`
@@ -1072,22 +1072,24 @@ data/
 │       │   ├── COHORT_NAME.common_gt.bcf            # Cohort common variants
 │       │   └── COHORT_NAME.common_gt.bcf.csi
 │       ├── wombat/
-│       │   ├── COHORT_NAME.rare.ensembl_vep_115.annotated.de_novo_mutations.results.tsv
-│       │   └── COHORT_NAME.rare.ensembl_vep_115.annotated.rare_variants_high_impact.results.tsv
+│       │   ├── COHORT_NAME.rare.ensembl_vep_115.annotated.de_novo_mutations.results.{tsv,parquet}
+│       │   └── COHORT_NAME.rare.ensembl_vep_115.annotated.rare_variants_high_impact.results.{tsv,parquet}
 │       ├── svs/
 │       │   └── wisecondorx/
-│       │       └── COHORT_NAME_aberrations.bed      # Cohort merged aberrations
+│       │       └── COHORT_NAME_aberrations.{bed,parquet}  # Cohort merged aberrations
 │       └── ancestry/
 │           ├── apgs_b1.0.0_dp10gq20.sites.tsv.gz    # Union panel site list
 │           ├── apgs_b1.0.0_dp10gq20.regions.tsv.gz  # bcftools targets file
 │           ├── apgs_b1.0.0_dp10gq20.bundle.json     # Reference bundle check
 │           └── COHORT_NAME.apgs_b1.0.0_dp10gq20.{pcs,ancestry,Q,pgs_raw,pgs_adjusted,pgs_zscore}.tsv
 │       └── roh/
-│           └── COHORT_NAME.apgs_b1.0.0_dp10gq20.{froh,roh,roh_genes,kinship,roh_windows}.tsv
+│           ├── COHORT_NAME.apgs_b1.0.0_dp10gq20.{froh,roh,roh_genes,kinship,roh_windows}.tsv
+│           └── COHORT_NAME.apgs_b1.0.0_dp10gq20.{roh,roh_genes}.parquet
 │       └── str/
 │           └── expansionhunter/
 │               ├── COHORT_NAME.jmsa50.vcf.gz                  # Every family merged
 │               ├── COHORT_NAME.jmsa50.genotypes.tsv           # Family tables + cohort percentile
+│               ├── COHORT_NAME.jmsa50.genotypes.parquet       # ... its Parquet copy
 │               ├── COHORT_NAME.jmsa50.loci.tsv                # Per-locus distribution and counts
 │               └── COHORT_NAME.jmsa50.flags.tsv               # Pathogenic, carrier, intermediate
 │       └── mei/
@@ -1113,6 +1115,7 @@ data/
 │           └── COHORT_NAME.upd_v5.inputs.tsv
 │       └── denovo/
 │           ├── COHORT_NAME.dnm_v2.dnm.tsv                     # The family tables in one, with recurrence
+│           ├── COHORT_NAME.dnm_v2.dnm.parquet                 # ... its Parquet copy
 │           ├── COHORT_NAME.dnm_v2.qc.tsv                      # ... with the cohort's QC range and sampleqc flags
 │           └── COHORT_NAME.dnm_v2.inputs.tsv
 │       └── cnv_panel/                                         # Controls cohort only
@@ -1165,6 +1168,27 @@ The pipeline generates:
 
 All sample and family output paths include two shard levels (`{S1}/{S2}`) computed from the entity ID. See [Sharding scheme](#sharding-scheme).
 
+### Parquet copies of the large cohort tables
+
+The largest cohort tables have a Parquet copy beside them, at the same path with `.parquet` in place of `.tsv` (or `.bed`). Readers that want a few columns, or a few families, read it instead: over SMB a 144 MB cohort Wombat table is a 14 MB Parquet file, and one family's rows are a few row groups of it. The TSV is unchanged, for other tools and people. Both are written in the same run, by `modules/parquet/scripts/tsv_parquet`: the Wombat and WisecondorX merges write the copy themselves; the ROH, ExpansionHunter and denovo merges run in their tools' images, which have no polars, so `COHORT_PARQUET` writes their copy right after, in the default image, from the table just made. The plan merges a cohort table again when its copy is missing, so a copy that failed is made on the next run.
+
+| Step | Parquet copy | Sorted by |
+|---|---|---|
+| `wombat_cohort` | `cohorts/${cohort_name}/wombat/${cohort_name}.rare.${vep_config_name}.annotated.${config_name}.results.parquet` | `family_id`, `sample` |
+| `denovo` | `cohorts/${cohort_name}/denovo/${cohort_name}.${denovo_label}.dnm.parquet` | `family_id`, `child` |
+| `roh` | `cohorts/${cohort_name}/roh/${cohort_name}.${ancestry_panel_name}.roh.parquet`, and `.roh_genes.parquet` when `roh_genes.tsv` is written | `family_id`, `IID` |
+| `expansionhunter` | `cohorts/${cohort_name}/str/expansionhunter/${cohort_name}.${expansionhunter_catalog_name}.genotypes.parquet` | `family_id`, `sample` |
+| `wisecondorx` | `cohorts/${cohort_name}/svs/wisecondorx/${cohort_name}_aberrations.parquet` | `family_id`, `barcode` (when the family BEDs have it) |
+
+Each copy:
+
+- has the TSV's columns, in its order and under its names. The Wombat copy adds a `family_id` column first, the family whose table each row came from: the TSV has only `sample`;
+- types each column from all its values: `Int64` when every value is an integer that reads back as written, else `Float64` when every value is a number, else `String`. The ID columns are always `String`, as some family and sample IDs look numeric: `family_id FID fid sample sample_id IID IID1 IID2 child father mother barcode #CHROM CHROM chrom chr`. An empty cell and `.` are null;
+- is sorted by the columns above, stably (a sample's rows keep the TSV's order), in row groups of about 20,000 rows with statistics, zstd-compressed: a reader filtering on one family (`pl.scan_parquet(path).filter(pl.col("family_id") == fid)`) skips the row groups of the others;
+- is readable by polars 1.17 or newer.
+
+A cohort Wombat table where no family had anything to report is a blank line; its copy has no columns and no rows.
+
 ### Alignment Outputs
 
 - **Final CRAM files**: `${data}/samples/{S1}/{S2}/${barcode}/sequences/${barcode}.${ref_name}.cram`
@@ -1210,6 +1234,7 @@ All sample and family output paths include two shard levels (`{S1}/{S2}`) comput
 
 - **Cohort Wombat results**: `${data}/cohorts/${cohort_name}/wombat/${cohort_name}.rare.${vep_config_name}.annotated.${config_name}.results.tsv`
   - One file per configuration in `wombat_config_list`
+  - Its Parquet copy, `....results.parquet`: `family_id` (the family whose table the row came from), then the TSV's columns, sorted by `family_id` then `sample`. See [Parquet copies](#parquet-copies-of-the-large-cohort-tables)
 
 ### SNVs Cohort Outputs
 
@@ -1222,7 +1247,8 @@ All sample and family output paths include two shard levels (`{S1}/{S2}`) comput
 - **Individual aberrations (chr format)**: `${data}/samples/{S1}/{S2}/${barcode}/svs/wisecondorx/${barcode}_aberrations.chr.bed`
 - **Family merged aberrations**: `${data}/families/{S1}/{S2}/${FID}/svs/wisecondorx/${FID}_aberrations.bed`
 - **Family annotated aberrations**: `${data}/families/{S1}/{S2}/${FID}/svs/wisecondorx/${FID}_aberrations.annotated.bed`
-- **Cohort merged aberrations**: `${data}/cohorts/${cohort_name}/svs/wisecondorx/${cohort_name}_aberrations.bed`
+- **Cohort merged aberrations**: `${data}/cohorts/${cohort_name}/svs/wisecondorx/${cohort_name}_aberrations.bed`, the family BEDs with a `family_id` column, sorted by chromosome and start; a family BED without a header line (WisecondorX writes one) is refused
+  - Its Parquet copy, `${cohort_name}_aberrations.parquet`, sorted by `family_id` then `barcode` (when the family BEDs have it). See [Parquet copies](#parquet-copies-of-the-large-cohort-tables)
 
 ### Extractor Outputs
 
@@ -1274,6 +1300,7 @@ Paths use `${P}` as shorthand for `${ancestry_panel_name}`.
 - **Family QC report**: `${data}/families/{S1}/{S2}/${FID}/roh/${FID}.${P}.roh.qc.json`
 - **Inputs snapshot**: `${FID}.${P}.inputs.tsv` beside them - `#` header lines, then `family_id sample father mother` per member
 - **Cohort tables**: `${data}/cohorts/${cohort_name}/roh/${cohort_name}.${P}.{froh,roh,roh_genes,kinship}.tsv`, the family tables with a `family_id` column, and `${cohort_name}.${P}.roh_windows.tsv`, the number of founders in ROH per 100 kb window, pooled and per region
+  - `roh.parquet` and `roh_genes.parquet` (when `roh_genes.tsv` is written): Parquet copies of the two large tables, sorted by `family_id` then `IID`. See [Parquet copies](#parquet-copies-of-the-large-cohort-tables)
 
 **What to check in the QC report:**
 - `site_coverage` - should be 1.0 on a panel from the ancestry step
@@ -1290,7 +1317,7 @@ Paths use `${L}` as shorthand for `${expansionhunter_catalog_name}`.
 - **Family genotype table**: `${data}/families/{S1}/{S2}/${FID}/str/expansionhunter/${FID}.${L}.genotypes.tsv`, and `${FID}.${L}.inputs.tsv`, the snapshot it was built from
 - **Cohort VCF**: `${data}/cohorts/${cohort_name}/str/expansionhunter/${cohort_name}.${L}.vcf.gz` (and `.tbi`)
 - **Cohort tables**: `${data}/cohorts/${cohort_name}/str/expansionhunter/${cohort_name}.${L}.{genotypes,loci,flags}.tsv`
-  - `genotypes` - the family tables concatenated, plus `cohort_percentile`
+  - `genotypes` - the family tables concatenated, plus `cohort_percentile`; with a Parquet copy, `genotypes.parquet`, sorted by `family_id` then `sample` (see [Parquet copies](#parquet-copies-of-the-large-cohort-tables))
   - `loci` - per locus: thresholds, the founders' median, 95th, 99th and 99.9th percentile and maximum, and the number of members per status, per severity, and not passing ExpansionHunter's filter
   - `flags` - the genotypes of severity high or medium, high first, with the founders' median, 99.9th percentile and maximum
 
@@ -1389,6 +1416,7 @@ Paths use `${D}` as shorthand for `${denovo_label}`. Missing values are `.`. Fla
 - **Family candidates**: `${data}/families/{S1}/{S2}/${FID}/denovo/${FID}.${D}.dnm.tsv` - one row per child and candidate: `family_id child father mother child_sex chrom pos ref alt var_type inheritance_model genes consequences wombat_child_gt wombat_child_dp wombat_child_gq wombat_child_vaf cluster_n nearby_calls child_ref child_alt child_alt_fwd child_alt_rev child_ref_fwd child_ref_rev child_alt_raw child_vaf child_binom_p strand_p father_ref father_alt father_alt_raw mother_ref mother_alt mother_alt_raw sibs_called sibs_with_alt origin origin_evidence origin_status flags strict`. Read counts are at mapping and base quality 20, `*_raw` of every read; `origin` is `paternal` or `maternal` when phased, `origin_status` `phased`, `unphased`, `not_run` or `error`
 - **Family QC**: `${data}/families/{S1}/{S2}/${FID}/denovo/${FID}.${D}.qc.tsv` - one row per child whose two parents have a CRAM: `family_id child father mother child_sex n_candidates n_strict n_strict_snv n_strict_indel ti_fraction median_vaf_strict n_parent_alt n_child_mosaic n_sib_shared n_paternal n_maternal callable_bp callable_unmasked_bp rate_per_gb callable_status`, the strict counts on the autosomes
 - **Inputs snapshot**: `${FID}.${D}.inputs.tsv` beside them - `#` header lines, then `family_id sample father mother sex cram bedgraph` per member
+- **Cohort Parquet copy**: `${data}/cohorts/${cohort_name}/denovo/${cohort_name}.${D}.dnm.parquet` - `dnm.tsv`, typed, sorted by `family_id` then `child`. See [Parquet copies](#parquet-copies-of-the-large-cohort-tables)
 - **Cohort tables**: `${data}/cohorts/${cohort_name}/denovo/${cohort_name}.${D}.{dnm,qc}.tsv` - the family tables concatenated; `dnm.tsv` adds `recurrence_families` (and the flag `RECURRENT`), `qc.tsv` recomputes the strict counts with it and adds `sampleqc_flags seq_class genomeqc_flags qc_reference qc_low qc_high qc n_phased_strict_snv paternal_share paternal_p snv_c_a snv_c_g snv_c_t snv_t_a snv_t_c snv_t_g spectrum_cosine n_indel_candidates indel_per_snv indel_1bp_share indel_ins_share indel_tr_share expected_germline_share qc_flags`: with the cohort's genome QC table, each child is held to the children of its `seq_class`, a cell-line child (`CELL_LINE`) and one with a wrong recorded parent (`NOT_PARENT`) left out
 
 ### Pipeline Reports
@@ -1514,6 +1542,7 @@ The pipeline uses the following containers by default:
 - **Genome QC**: `fcliquet/genomeqc:1.0.0` (samtools, bcftools and htslib 1.24, python3; see `containers/genomeqc/Dockerfile`)
 - **UPD**: `fcliquet/sampleqc:1.0.0`, for its bcftools 1.24 and python3
 - **Cohort frequencies**: the default swissknife image, for numpy, polars, pyarrow, zstandard, bcftools and pywombat (>= 1.8.0, `wombat freq`)
+- **Parquet copies of the cohort tables** (`MERGE_WOMBAT`, `MERGE_COHORT_ABERRATIONS`, `COHORT_PARQUET`): the default swissknife image, for python3 and polars. The other images have no polars: a `container` set for one of these in a `withName` block breaks the copy
 
 ### Container Profiles
 

@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+
+# Self-contained check of tsv_parquet. Needs python3 with polars and pyarrow (PYTHON to use
+# another interpreter).
+#
+# Asserts that the Parquet copy of a small cohort table:
+#   - has the TSV's columns in its order, and its rows;
+#   - types integers as Int64, numbers as Float64, `.` and empty cells as null, keeps as text the
+#     ID columns (a numeric family ID, a parent column), an integer with a leading zero, and an
+#     integer too large for an Int64;
+#   - is sorted by family then sample, keeping the TSV's order within a sample;
+#   - is zstd-compressed, in row groups of about 20,000 rows, with statistics on family_id;
+#   - with --family-rows, gets a family_id column first, from the families' row counts, and is
+#     refused when they do not add up;
+#   - for a table without columns (a blank line), has no columns; one with a blank first line
+#     and rows is refused, as is a row with too many fields or a missing sort column (a column
+#     marked optional, barcode?, is skipped when missing).
+#
+#   modules/parquet/scripts/tsv_parquet_test
+
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+script="${here}/tsv_parquet"
+python=${PYTHON:-python3}
+if ! "${python}" -c 'import polars, pyarrow' 2> /dev/null; then
+    echo "tsv_parquet_test: ${python} needs polars and pyarrow (pip install polars pyarrow)" >&2
+    exit 1
+fi
+work=$(mktemp -d)
+trap 'rm -rf "${work}"' EXIT
+cd "${work}"
+
+fail=0
+check() {
+    if eval "$2"; then printf '  ok    %s\n' "$1"; else printf '  FAIL  %s\n' "$1"; fail=1; fi
+}
+# A Python expression on the copy (df: polars frame, meta: pyarrow metadata) must be true
+pq_true() {
+    "${python}" - "$1" "$2" <<'EOF'
+import sys
+import polars as pl
+import pyarrow.parquet as pq
+path, expr = sys.argv[1], sys.argv[2]
+df = pl.read_parquet(path)
+meta = pq.ParquetFile(path).metadata
+ok = eval(expr)
+if not ok:
+    print(df, file=sys.stderr)
+sys.exit(0 if ok else 1)
+EOF
+}
+
+# family_id 0042 and 7 look numeric; sample S1 of 7 has two rows, in TSV order (pos 30 then 10)
+{
+    printf 'chrom\tpos\tfamily_id\tsample\tfather\tdp\tvaf\tgene\tcode\tbig\tnote\n'
+    printf 'chr1\t30\t7\tS1\t12\t15\t0.5\tSHANK3\t007\t99999999999999999999\t.\n'
+    printf 'chr2\t20\t0042\tS9\t13\t.\t1e-3\t.\t008\t1\t\n'
+    printf 'chr1\t10\t7\tS1\t12\t20\t.\tNRXN1\t009\t2\tx\n'
+    printf 'chrX\t5\t7\tS0\t12\t9\t0.25\tMECP2\t010\t3\ty\n'
+} > table.tsv
+"${python}" "${script}" table.tsv table.parquet --sort family_id,sample --ids father 2> log.txt
+
+check "the TSV's columns, in its order" \
+    'pq_true table.parquet "df.columns == [\"chrom\",\"pos\",\"family_id\",\"sample\",\"father\",\"dp\",\"vaf\",\"gene\",\"code\",\"big\",\"note\"]"'
+check "every row" 'pq_true table.parquet "df.height == 4"'
+check "integers as Int64, numbers as Float64" \
+    'pq_true table.parquet "df.schema[\"pos\"] == pl.Int64 and df.schema[\"dp\"] == pl.Int64 and df.schema[\"vaf\"] == pl.Float64"'
+check "ID columns as text, a numeric family ID kept as written" \
+    'pq_true table.parquet "df.schema[\"family_id\"] == pl.String and df.schema[\"father\"] == pl.String and \"0042\" in df[\"family_id\"].to_list()"'
+check "a leading zero or an integer past Int64 stays text" \
+    'pq_true table.parquet "df.schema[\"code\"] == pl.String and df.schema[\"big\"] == pl.String"'
+check ". and empty cells are null" \
+    'pq_true table.parquet "df[\"note\"].null_count() == 2 and df[\"gene\"].null_count() == 1 and df[\"dp\"].null_count() == 1"'
+check "sorted by family then sample, TSV order kept within a sample" \
+    'pq_true table.parquet "df.select(\"family_id\",\"sample\",\"pos\").rows() == [(\"0042\",\"S9\",20),(\"7\",\"S0\",5),(\"7\",\"S1\",30),(\"7\",\"S1\",10)]"'
+check "zstd-compressed, with family_id statistics" \
+    'pq_true table.parquet "meta.row_group(0).column(2).compression == \"ZSTD\" and meta.row_group(0).column(2).statistics.has_min_max"'
+
+# 45,000 rows: row groups of about 20,000 (polars 2 cuts at 20,000, polars 1 evens them out)
+"${python}" - <<'EOF'
+with open("long.tsv", "w") as fh:
+    fh.write("family_id\tsample\tpos\n")
+    for i in range(45000):
+        fh.write(f"F{i // 1000:03d}\tS{i % 3}\t{i}\n")
+EOF
+"${python}" "${script}" long.tsv long.parquet --sort family_id,sample 2> /dev/null
+check "row groups of about 20,000 rows" \
+    'pq_true long.parquet "meta.num_row_groups >= 2 and max(meta.row_group(i).num_rows for i in range(meta.num_row_groups)) <= 23000"'
+
+# A cohort Wombat table: no family column; two families, one with nothing to report
+printf '#CHROM\tPOS\tsample\tsample_gt\nchr1\t100\tB1\t0/1\nchr1\t50\tA2\t0/1\nchr2\t10\tA1\t1/1\n' > wombat.tsv
+printf 'FAM_B\t1\nFAM_EMPTY\t0\nFAM_A\t2\n' > rows.tsv
+"${python}" "${script}" wombat.tsv wombat.parquet --sort family_id,sample --family-rows rows.tsv 2> /dev/null
+check "--family-rows: family_id first, each row its family's, sorted" \
+    'pq_true wombat.parquet "df.columns[0] == \"family_id\" and df.select(\"family_id\",\"sample\").rows() == [(\"FAM_A\",\"A1\"),(\"FAM_A\",\"A2\"),(\"FAM_B\",\"B1\")]"'
+printf 'FAM_B\t1\nFAM_A\t1\n' > short.tsv
+check "--family-rows that do not add up are refused" \
+    '! "${python}" "${script}" wombat.tsv bad.parquet --sort family_id --family-rows short.tsv 2> /dev/null'
+
+printf '\n' > empty.tsv
+"${python}" "${script}" empty.tsv empty.parquet --sort family_id,sample 2> /dev/null
+check "a table without columns gives a Parquet without columns" \
+    'pq_true empty.parquet "df.width == 0 and df.height == 0"'
+printf '\nchr1\t100\tB1\t0/1\n' > headerless.tsv
+check "a blank first line with rows is refused" \
+    '! "${python}" "${script}" headerless.tsv bad.parquet --sort family_id 2> /dev/null'
+printf 'family_id\tsample\nF1\tS1\textra\n' > ragged.tsv
+check "a row with too many fields is refused" \
+    '! "${python}" "${script}" ragged.tsv bad.parquet --sort family_id 2> /dev/null'
+check "a missing sort column is refused" \
+    '! "${python}" "${script}" table.tsv bad.parquet --sort family_id,IID 2> /dev/null'
+"${python}" "${script}" table.tsv optional.parquet --sort 'family_id,barcode?' 2> /dev/null
+check "a missing optional sort column is skipped" \
+    'pq_true optional.parquet "df[\"family_id\"].to_list() == [\"0042\",\"7\",\"7\",\"7\"] and df[\"pos\"].to_list() == [20,30,10,5]"'
+cp table.tsv same.tsv
+check "a copy named like the table is refused, and the table left as it is" \
+    '! "${python}" "${script}" same.tsv same.tsv --sort family_id 2> /dev/null && cmp -s same.tsv table.tsv'
+check "nothing left behind by a refusal" '[ ! -e bad.parquet ] && [ ! -e bad.parquet.tmp ]'
+
+if (( fail )); then echo "tsv_parquet: FAILED"; exit 1; fi
+echo "tsv_parquet: all checks passed"

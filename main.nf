@@ -2571,8 +2571,11 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             }
         }
 
+        // With the Parquet copies of roh and roh_genes: tables merged before the copies get them
         def cohort_tables_exist = (kinds + ['roh_windows']).every { kind ->
             new File("${params.data}/cohorts/${params.cohort_name}/roh/${params.cohort_name}.${panel_name}.${kind}.tsv").exists()
+        } && kinds.findAll { kind -> kind in ['roh', 'roh_genes'] }.every { kind ->
+            new File("${params.data}/cohorts/${params.cohort_name}/roh/${params.cohort_name}.${panel_name}.${kind}.parquet").exists()
         }
         plan.roh.need_cohort_merge = !cohort_tables_exist || plan.roh.needed.size() > 0
     }
@@ -2726,7 +2729,8 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         }
 
         def cohort_prefix = "${params.data}/cohorts/${params.cohort_name}/str/expansionhunter/${params.cohort_name}.${label}"
-        def cohort_exist = ['vcf.gz', 'vcf.gz.tbi', 'genotypes.tsv', 'loci.tsv', 'flags.tsv'].every { ext ->
+        // With the genotype table's Parquet copy: files merged before the copies get one
+        def cohort_exist = ['vcf.gz', 'vcf.gz.tbi', 'genotypes.tsv', 'genotypes.parquet', 'loci.tsv', 'flags.tsv'].every { ext ->
             new File("${cohort_prefix}.${ext}").exists()
         }
         def any_family = plan.expansionhunter.need_family || plan.expansionhunter.family_existing
@@ -3217,7 +3221,9 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         // Check existing WisecondorX cohort aberrations file. Merged again whenever a family's
         // annotated aberrations are (re)built in this run, as the cohort BCF is.
         def cohort_aberrations_path = "${params.data}/cohorts/${params.cohort_name}/svs/wisecondorx/${params.cohort_name}_aberrations.bed"
-        def cohort_aberrations_exists = new File(cohort_aberrations_path).exists()
+        // With its Parquet copy: a cohort file merged before the copies were written gets one
+        def cohort_aberrations_exists = new File(cohort_aberrations_path).exists() &&
+            new File(cohort_aberrations_path.replaceAll(/\.bed$/, '.parquet')).exists()
         def family_annotated = plan.wisecondorx.need_family_annotate.any { _fid, needed -> needed == true }
 
         if (family_annotated) {
@@ -3721,11 +3727,14 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
     }
 
     // Check the existing cohort wombat tables, one per config. Like the cohort BCF, every table
-    // is merged again whenever a family's wombat tables are (re)built in this run.
+    // is merged again whenever a family's wombat tables are (re)built in this run, and when its
+    // Parquet copy is missing: a table merged before the copies were written gets one.
     (params.wombat_config_list ?: []).each { config_file ->
         def config_name = config_file.replaceAll(/\.ya?ml$/, '')
         def cohort_wombat_path = "${params.data}/cohorts/${params.cohort_name}/wombat/${params.cohort_name}.rare.${params.vep_config_name}.annotated.${config_name}.results.tsv"
+        def cohort_wombat_parquet = cohort_wombat_path.replaceAll(/\.tsv$/, '.parquet')
         plan.wombat_cohort.need_merges[config_name] = !new File(cohort_wombat_path).exists() ||
+            !new File(cohort_wombat_parquet).exists() ||
             plan.wombat.needed.size() > 0
     }
     if (plan.wombat_cohort.need_merges) {
@@ -3872,7 +3881,9 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
                                               genomeqc_samples: gq_key, cohort_qc: 'v3']
             denovo.cohort_snapshot = InputsSnapshot.render(cohort_settings, cohort_rows)
             def cohort_prefix = "${params.data}/cohorts/${params.cohort_name}/denovo/${params.cohort_name}.${label}"
-            def cohort_exist = ['dnm', 'qc'].every { kind -> new File("${cohort_prefix}.${kind}.tsv").length() > 0 }
+            // The dnm table's Parquet copy too: tables gathered before the copies were written get one
+            def cohort_exist = ['dnm', 'qc'].every { kind -> new File("${cohort_prefix}.${kind}.tsv").length() > 0 } &&
+                new File("${cohort_prefix}.dnm.parquet").exists()
             def cohort_same = InputsSnapshot.matches("${cohort_prefix}.inputs.tsv", denovo.cohort_snapshot)
             denovo.cohort_edited = cohort_exist && new File("${cohort_prefix}.inputs.tsv").exists() && !cohort_same
             denovo.need_cohort = !cohort_exist || !cohort_same || denovo.need_family.size() > 0

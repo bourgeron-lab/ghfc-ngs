@@ -12,6 +12,7 @@
 // Include modules
 include { ROH_CALL } from '../modules/roh/roh_call'
 include { ROH_COHORT_MERGE } from '../modules/roh/roh_cohort_merge'
+include { COHORT_PARQUET } from '../modules/parquet/cohort_parquet'
 
 workflow ROH {
 
@@ -33,6 +34,7 @@ workflow ROH {
     // Staged as a process input rather than referenced through projectDir: the
     // pipeline directory is not mounted inside the task container.
     def roh_cohort_merge = file("${projectDir}/modules/roh/scripts/roh_cohort_merge", checkIfExists: true)
+    def tsv_parquet = file("${projectDir}/modules/parquet/scripts/tsv_parquet", checkIfExists: true)
 
     // =====================================================================
     // Step 1: Call and score each family
@@ -95,6 +97,14 @@ workflow ROH {
 
         ROH_COHORT_MERGE(cohort_merge_input)
         cohort_tables_output = ROH_COHORT_MERGE.out.cohort_tables
+
+        // Parquet copies of the two large tables (roh_genes when written), in the default image
+        COHORT_PARQUET(
+            ROH_COHORT_MERGE.out.cohort_tables
+                .flatMap { _cohort, tables -> tables }  // froh, roh and roh_windows at least: always a list
+                .filter { tsv -> tsv.name.endsWith('.roh.tsv') || tsv.name.endsWith('.roh_genes.tsv') }
+                .map { tsv -> tuple('roh', tsv, 'family_id,IID', tsv_parquet) }
+        )
     } else {
         cohort_tables_output = channel.empty()
     }

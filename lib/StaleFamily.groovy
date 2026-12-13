@@ -119,8 +119,10 @@ class StaleFamily {
         common << "${cohort_dir}/vcfs/${cohortName}.common_gt.bcf".toString()
         common << "${cohort_dir}/vcfs/${cohortName}.common_gt.bcf.csi".toString()
 
-        def wombat = configNames(wombatConfigNames).collect { cfg ->
-            "${cohort_dir}/wombat/${cohortName}.rare.${vepConfigName}.annotated.${cfg}.results.tsv".toString()
+        // Each cohort table with its Parquet copy, so a clean never leaves a copy of a deleted table
+        def wombat = configNames(wombatConfigNames).collectMany { cfg ->
+            def base = "${cohort_dir}/wombat/${cohortName}.rare.${vepConfigName}.annotated.${cfg}.results"
+            ["${base}.tsv".toString(), "${base}.parquet".toString()]
         }
 
         def groups = [[steps: ['annotation', 'snvs_cohort'], paths: common]]
@@ -128,7 +130,8 @@ class StaleFamily {
         // Rebuilt from the family BEDs familyOutputs deletes, by the wisecondorx step alone
         if (includeWisecondorx) {
             groups << [steps: ['wisecondorx'],
-                       paths: ["${cohort_dir}/svs/wisecondorx/${cohortName}_aberrations.bed".toString()]]
+                       paths: ["${cohort_dir}/svs/wisecondorx/${cohortName}_aberrations.bed".toString(),
+                               "${cohort_dir}/svs/wisecondorx/${cohortName}_aberrations.parquet".toString()]]
         }
         return groups
     }

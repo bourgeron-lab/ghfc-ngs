@@ -12,6 +12,7 @@
 include { EXPANSIONHUNTER_CALL } from '../modules/expansionhunter/expansionhunter_call'
 include { EXPANSIONHUNTER_FAMILY } from '../modules/expansionhunter/expansionhunter_family'
 include { EXPANSIONHUNTER_COHORT } from '../modules/expansionhunter/expansionhunter_cohort'
+include { COHORT_PARQUET } from '../modules/parquet/cohort_parquet'
 include { EXPANSIONHUNTER_REVIEWER } from '../modules/expansionhunter/expansionhunter_reviewer'
 
 workflow EXPANSIONHUNTER {
@@ -42,6 +43,7 @@ workflow EXPANSIONHUNTER {
     // directory is not mounted inside the task container.
     def family_table = file("${projectDir}/modules/expansionhunter/scripts/eh_family_table", checkIfExists: true)
     def cohort_merge = file("${projectDir}/modules/expansionhunter/scripts/eh_cohort_merge", checkIfExists: true)
+    def tsv_parquet = file("${projectDir}/modules/parquet/scripts/tsv_parquet", checkIfExists: true)
 
     // A family's table holds every member that has, or gets in this run, a call; a member
     // with neither a call nor a CRAM is left out of it, as the plan already warned
@@ -158,6 +160,14 @@ workflow EXPANSIONHUNTER {
         EXPANSIONHUNTER_COHORT(cohort_input)
         cohort_vcf_output = EXPANSIONHUNTER_COHORT.out.vcf
         cohort_tables_output = EXPANSIONHUNTER_COHORT.out.tables
+
+        // The genotype table's Parquet copy, in the default image
+        COHORT_PARQUET(
+            EXPANSIONHUNTER_COHORT.out.tables
+                .flatMap { _cohort, tables -> tables }
+                .filter { tsv -> tsv.name.endsWith('.genotypes.tsv') }
+                .map { tsv -> tuple('str/expansionhunter', tsv, 'family_id,sample', tsv_parquet) }
+        )
     } else {
         cohort_vcf_output = channel.empty()
         cohort_tables_output = channel.empty()

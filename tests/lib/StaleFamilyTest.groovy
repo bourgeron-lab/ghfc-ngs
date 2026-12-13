@@ -25,8 +25,10 @@ Check.that('cohort outputs are grouped by the steps that rebuild them') {
     def groups = StaleFamily.cohortOutputs('/d', 'C', 'v', ['dnm.yaml'], true)
     assert groups*.steps == [['annotation', 'snvs_cohort'], ['annotation', 'wombat', 'wombat_cohort'], ['wisecondorx']]
     assert groups[0].paths == ['/d/cohorts/C/vcfs/C.common_gt.bcf', '/d/cohorts/C/vcfs/C.common_gt.bcf.csi']
-    assert groups[1].paths == ['/d/cohorts/C/wombat/C.rare.v.annotated.dnm.results.tsv']
-    assert groups[2].paths == ['/d/cohorts/C/svs/wisecondorx/C_aberrations.bed']
+    assert groups[1].paths == ['/d/cohorts/C/wombat/C.rare.v.annotated.dnm.results.tsv',
+                               '/d/cohorts/C/wombat/C.rare.v.annotated.dnm.results.parquet']
+    assert groups[2].paths == ['/d/cohorts/C/svs/wisecondorx/C_aberrations.bed',
+                               '/d/cohorts/C/svs/wisecondorx/C_aberrations.parquet']
     assert StaleFamily.cohortOutputs('/d', 'C', 'v', [], false)*.steps == [['annotation', 'snvs_cohort']]
 }
 Check.that('the wisecondorx cohort merge waits on its own step, not on snvs_cohort') {

@@ -16,6 +16,7 @@ include { DENOVO_EVIDENCE } from '../modules/denovo/denovo_evidence'
 include { DENOVO_ORIGIN } from '../modules/denovo/denovo_origin'
 include { DENOVO_FAMILY } from '../modules/denovo/denovo_family'
 include { DENOVO_COHORT } from '../modules/denovo/denovo_cohort'
+include { COHORT_PARQUET } from '../modules/parquet/cohort_parquet'
 
 workflow DENOVO {
 
@@ -37,6 +38,7 @@ workflow DENOVO {
     // Staged as a process input rather than referenced through projectDir: the pipeline
     // directory is not mounted inside the task container.
     def tables_script = file("${projectDir}/modules/denovo/scripts/denovo_tables", checkIfExists: true)
+    def tsv_parquet = file("${projectDir}/modules/parquet/scripts/tsv_parquet", checkIfExists: true)
     def masks = file(params.denovo_masks.toString(), checkIfExists: true)
 
     // =====================================================================
@@ -167,6 +169,11 @@ workflow DENOVO {
 
         DENOVO_COHORT(cohort_input)
         cohort_tables_output = DENOVO_COHORT.out.tables
+
+        // The dnm table's Parquet copy, in the default image
+        COHORT_PARQUET(
+            DENOVO_COHORT.out.tables.map { _cohort, dnm, _qc, _inputs -> tuple('denovo', dnm, 'family_id,child', tsv_parquet) }
+        )
     } else {
         cohort_tables_output = channel.empty()
     }
