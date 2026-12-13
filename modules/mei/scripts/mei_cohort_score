@@ -23,10 +23,15 @@ LTRs) are left out, as gnomAD-SV has none of them.
       + 1   * impact                1 exonic, 0.5 genic, 0 intergenic
       + 0.5 * high-confidence CN    1 when MEGAnE's CN_conf is H
 
-    The gene, transcript and consequence are read from the gencode GTF (--gtf): of every
-    transcript the insertion falls in, or within 1 kb upstream of, the one with the most
-    severe consequence, ties going to the MANE Select transcript, then the Ensembl canonical
-    one, then the transcript ID. From most to least severe:
+    The gene, transcript and consequence are read from the gencode GTF (--gtf), over every
+    transcript the insertion falls in or lies within 1 kb upstream of. For each gene touched,
+    its MANE Select transcript when the insertion falls in it (an exon or an intron, not only
+    upstream of it), else its most severe transcript
+    (ties to the Ensembl canonical one, then the transcript ID); of those genes, the one with
+    the most severe consequence. An insertion in a minor transcript's exon but in the intron
+    of the gene's MANE transcript is thus intron, not utr5 or coding. `worst_consequence` is
+    the most severe consequence over every transcript touched, MANE or not. From most to
+    least severe:
 
       coding          in a CDS
       splice_region   in an intron, at most --splice-window bp (50) from an exon: the donor,
@@ -38,7 +43,7 @@ LTRs) are left out, as gnomAD-SV has none of them.
       upstream        within 1 kb upstream of the transcript's start
       intergenic      none of these ('.' for gene and transcript)
 
-    `impact`, the score's term, is exonic for the four exon consequences, genic for
+    `impact`, the score's term, follows `consequence`: exonic for the four exon consequences, genic for
     splice_region and intron, intergenic for the others. `location` is the exon or intron
     and how many the transcript has ("exon 3/12", "intron 2/11"), counted along the
     transcript; `splice_distance` the bases between an intronic insertion and the nearer
@@ -163,7 +168,7 @@ CLASSES = ("ALU", "LINE1", "SVA")
 SVTYPE_CLASS = {"SINE/Alu": "ALU", "LINE/L1": "LINE1", "Retroposon/SVA": "SVA"}
 WEIGHTS = {"gnomad": 2.0, "internal": 2.0, "genic": 1.0, "cn_conf": 0.5}
 COLUMNS = ["sample", "chrom", "pos", "mei_class", "subfamily", "subfamily_age", "gene", "transcript", "consequence",
-           "location", "splice_distance", "me_strand", "orientation", "element_span", "element_length", "full_length", "tsd_length", "polya", "impact", "gnomad_af", "longread_af", "internal_af", "filter", "cn_conf",
+           "location", "splice_distance", "worst_consequence", "me_strand", "orientation", "element_span", "element_length", "full_length", "tsd_length", "polya", "impact", "gnomad_af", "longread_af", "internal_af", "filter", "cn_conf",
            "rescue", "gt", "transmission", "masked", "known_pathogenic", "sample_flag", "composite_score"]
 # Most severe first
 CONSEQUENCES = ("coding", "splice_region", "utr5", "utr3", "noncoding_exon", "intron", "upstream",
@@ -361,8 +366,13 @@ def consequence_in(t, pos):
 
 
 def annotate(index, chrom, pos, splice_window):
-    """(gene, transcript, consequence, location, splice_distance, strand) of the most severe transcript."""
-    best = None
+    """(gene, transcript, consequence, location, splice_distance, strand, worst_consequence).
+
+    For each gene the insertion touches, its MANE Select transcript when the insertion is on it
+    (in an exon or intron), else its most severe transcript; of those, the most severe gene's. worst_consequence is
+    the most severe consequence over every transcript touched.
+    """
+    per_gene, worst = {}, None
     for t in index.get(chrom, {}).get(pos // BIN, ()):
         found = consequence_in(t, pos)
         if found is None:
@@ -370,10 +380,19 @@ def annotate(index, chrom, pos, splice_window):
         cons, location, distance = found
         if cons == "intron" and distance <= splice_window:
             cons = "splice_region"
-        key = (CONSEQUENCES.index(cons), t.rank, t.gene)
+        severity = CONSEQUENCES.index(cons)
+        worst = severity if worst is None else min(worst, severity)
+        # Within a gene, the MANE transcript first when the insertion is on it (not just
+        # upstream of it); then severity, canonical, ID
+        on_mane = 0 if t.rank[0] == 0 and cons != "upstream" else 1
+        key = (on_mane, severity, t.rank, t.gene)
+        best = per_gene.get(t.gene)
         if best is None or key < best[0]:
-            best = (key, (t.gene, t.tid, cons, location, distance, t.strand))
-    return best[1] if best else (".", ".", "intergenic", ".", ".", ".")
+            per_gene[t.gene] = (key, severity, (t.gene, t.tid, cons, location, distance, t.strand))
+    if not per_gene:
+        return (".", ".", "intergenic", ".", ".", ".", "intergenic")
+    _, _, chosen = min(per_gene.values(), key=lambda v: (v[1], v[0][2], v[0][3]))
+    return chosen + (CONSEQUENCES[worst],)
 
 
 def element(info):
@@ -696,7 +715,7 @@ def main():
         ann = annotated.get((chrom, pos))
         if ann is None:
             ann = annotated[(chrom, pos)] = annotate(index, chrom, pos, a.splice_window)
-        gene, tid, cons, location, distance, tx_strand = ann
+        gene, tid, cons, location, distance, tx_strand, worst = ann
         impact = IMPACT[cons]
         g_af = max_near(gnomad.get((chrom, cls)), pos, a.window)
         lr_af = max_near(longread.get((chrom, cls)), pos, a.window)
@@ -715,7 +734,7 @@ def main():
         rescue = info.get("RESCUE")
         is_masked = 1 if any(s < pos <= e for s, e in mask.get(chrom, ())) else 0
         row = [barcode, chrom, pos, cls, subfamily, subfamily_age(subfamily), gene, tid, cons, location, distance,
-               me_strand, orientation, span, length, full_length(cls, info),
+               worst, me_strand, orientation, span, length, full_length(cls, info),
                tsd_length(info), polya(info, tails), impact,
                round(g_af, 6), round(lr_af, 6), round(i_af, 6), flt, cn_conf,
                rescue if isinstance(rescue, str) else ".", CN_GT.get(cn, "./."),
