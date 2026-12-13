@@ -30,7 +30,6 @@ workflow DEEPVARIANT_SEX_RECALL {
     main:
 
     def regions = 'chrX chrY'
-    def shards = params.deepvariant_sex_recall_threads
 
     // Staged as process inputs rather than referenced through projectDir: the pipeline
     // directory is not mounted inside the task container.
@@ -44,8 +43,8 @@ workflow DEEPVARIANT_SEX_RECALL {
     // =====================================================================
     // Step 1: chrX and chrY, called as the sample's first call was
     // =====================================================================
-    MAKE_EXAMPLES_SEX(crams, params.ref, regions, shards)
-    CALL_VARIANTS_SEX(MAKE_EXAMPLES_SEX.out.examples, MAKE_EXAMPLES_SEX.out.examples_info, shards)
+    MAKE_EXAMPLES_SEX(crams, params.ref, regions)
+    CALL_VARIANTS_SEX(MAKE_EXAMPLES_SEX.out.examples, MAKE_EXAMPLES_SEX.out.examples_info)
 
     // Under <barcode>.sexrecall.*, which is never published: the sample's own names would put
     // two contigs in the place of its whole-genome files
@@ -56,7 +55,6 @@ workflow DEEPVARIANT_SEX_RECALL {
             .map { barcode, called, gvcf_records, outputs -> tuple(barcode, called, gvcf_records, outputs, decisions[barcode]) },
         params.ref,
         par_bed,
-        shards,
         regions,
         '.sexrecall'
     )

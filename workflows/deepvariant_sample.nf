@@ -74,15 +74,13 @@ workflow DEEPVARIANT_SAMPLE {
     MAKE_EXAMPLES(
         crams_need_deepvariant,
         params.ref,
-        '',
-        params.deepvariant_threads
+        ''
     )
     
     // Call variants using the examples
     CALL_VARIANTS(
         MAKE_EXAMPLES.out.examples,
-        MAKE_EXAMPLES.out.examples_info,
-        params.deepvariant_threads
+        MAKE_EXAMPLES.out.examples_info
     )
     
     // Each sample's decision on chrX and chrY: the plan's, or taken here from the coverage
@@ -105,7 +103,6 @@ workflow DEEPVARIANT_SAMPLE {
             .join(ploidy),
         params.ref,
         par_bed,
-        params.deepvariant_threads,
         '',
         ''
     )

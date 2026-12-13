@@ -7,7 +7,6 @@ process MAKE_EXAMPLES {
     tuple val(barcode), path(cram_file), path(crai_file)
     val ref
     val regions   // '' for the whole genome, or the contigs to call, as --regions takes them
-    val shards    // the number of make_examples processes, and of the files each stage reads
     
     output:
     tuple val(barcode), path("make_examples.tfrecord-*-of-*.gz"), emit: examples
@@ -16,7 +15,10 @@ process MAKE_EXAMPLES {
     tuple val(barcode), path("make_examples_call_variant_outputs.tfrecord-*-of-*.gz"), emit: call_variant_outputs
     
     script:
-    num_threads = shards as int
+    // One make_examples process per thread, each writing its shard of every file: the task's
+    // threads (resources: in the params file), as many as its cpus unless set. CALL_VARIANTS
+    // and POSTPROCESS_VARIANTS read the shard count back from the file names.
+    num_threads = task.ext.sized.threads as int
     num_threads_str = String.format("%05d", num_threads)
     max_task_id = num_threads - 1
     def regions_arg = regions ? "--regions \"${regions}\"" : ''
@@ -68,7 +70,7 @@ process MAKE_EXAMPLES {
     """
     
     stub:
-    num_threads = shards as int
+    num_threads = task.ext.sized.threads as int
     num_threads_str = String.format("%05d", num_threads)
     max_task_id = num_threads - 1
     """
