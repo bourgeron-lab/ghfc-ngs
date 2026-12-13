@@ -30,33 +30,28 @@ process EXPANSIONHUNTER_COHORT {
     Label identifying the catalog in output file names
   cohort_merge : path
     The merge script, staged in so it is reachable inside the container
-  tsv_parquet : path
-    modules/parquet/scripts/tsv_parquet, which writes the genotype table's Parquet copy
 
   Returns
   -------
-  Tuple of cohort name, merged VCF and its index, and the three tables; and the genotype table's
-  Parquet copy (<cohort>.<catalog>.genotypes.parquet), typed, sorted by family_id then sample
+  Tuple of cohort name, merged VCF and its index, and the three tables
   */
 
   tag "${cohort_name}"
 
   publishDir "${params.data}/cohorts/${cohort_name}/str/expansionhunter",
     mode: 'copy',
-    pattern: "${cohort_name}.${catalog_name}{.vcf.gz,.vcf.gz.tbi,.genotypes.tsv,.genotypes.parquet,.loci.tsv,.flags.tsv}"
+    pattern: "${cohort_name}.${catalog_name}{.vcf.gz,.vcf.gz.tbi,.genotypes.tsv,.loci.tsv,.flags.tsv}"
 
   label 'expansionhunter_cohort'
 
   input:
   // Inputs live in their own directories: a cohort named after its only family would
   // otherwise stage a file under the very name of an output
-  tuple val(cohort_name), path(tables, stageAs: 'input_tables/*'), path(vcfs, stageAs: 'input_vcfs/*'), path(tbis, stageAs: 'input_vcfs/*'), val(catalog_name), path(cohort_merge),
-        path(tsv_parquet)
+  tuple val(cohort_name), path(tables, stageAs: 'input_tables/*'), path(vcfs, stageAs: 'input_vcfs/*'), path(tbis, stageAs: 'input_vcfs/*'), val(catalog_name), path(cohort_merge)
 
   output:
   tuple val(cohort_name), path("${prefix}.vcf.gz"), path("${prefix}.vcf.gz.tbi"), emit: vcf
   tuple val(cohort_name), path("${prefix}.{genotypes,loci,flags}.tsv"), emit: tables
-  path "${prefix}.genotypes.parquet", emit: parquet
 
   script:
   prefix = "${cohort_name}.${catalog_name}"
@@ -93,8 +88,6 @@ process EXPANSIONHUNTER_COHORT {
       --input-dir input_tables \\
       --cohort ${cohort_name} \\
       --label ${catalog_name}
-
-  python3 ${tsv_parquet} ${prefix}.genotypes.tsv ${prefix}.genotypes.parquet --sort family_id,sample
   """
 
   stub:
@@ -105,6 +98,5 @@ process EXPANSIONHUNTER_COHORT {
   for kind in genotypes loci flags; do
     printf 'locus\\tfamily_id\\nHTT\\tFAM1\\n' > ${prefix}.\${kind}.tsv
   done
-  touch ${prefix}.genotypes.parquet
   """
 }

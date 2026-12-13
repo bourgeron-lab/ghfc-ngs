@@ -12,6 +12,7 @@
 // Include modules
 include { ROH_CALL } from '../modules/roh/roh_call'
 include { ROH_COHORT_MERGE } from '../modules/roh/roh_cohort_merge'
+include { COHORT_PARQUET } from '../modules/parquet/cohort_parquet'
 
 workflow ROH {
 
@@ -91,11 +92,19 @@ workflow ROH {
                 return !have.isEmpty()
             }
             .map { rows ->
-                tuple(params.cohort_name, rows.collect { _fid, tsv -> tsv }, panel_name, roh_cohort_merge, tsv_parquet)
+                tuple(params.cohort_name, rows.collect { _fid, tsv -> tsv }, panel_name, roh_cohort_merge)
             }
 
         ROH_COHORT_MERGE(cohort_merge_input)
         cohort_tables_output = ROH_COHORT_MERGE.out.cohort_tables
+
+        // Parquet copies of the two large tables (roh_genes when written), in the default image
+        COHORT_PARQUET(
+            ROH_COHORT_MERGE.out.cohort_tables
+                .flatMap { _cohort, tables -> tables instanceof List ? tables : [tables] }
+                .filter { tsv -> tsv.name.endsWith('.roh.tsv') || tsv.name.endsWith('.roh_genes.tsv') }
+                .map { tsv -> tuple('roh', tsv, 'family_id,IID', tsv_parquet) }
+        )
     } else {
         cohort_tables_output = channel.empty()
     }
