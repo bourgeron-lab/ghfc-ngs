@@ -166,7 +166,7 @@ flowchart TB
         sqc_sample["samples/**{barcode}**/qc/somalier/**{barcode}**.**{label}**.somalier"]:::os
         sqc_family_relate["somalier relate + sampleqc_classify family (pedigree, sex, Mendelian)"]
         sqc_family["families/**{FID}**/qc/**{FID}**.**{label}**.{samples,pairs,flags,inputs}.tsv"]:::of
-        sqc_cohort_relate["somalier relate of every sample + sampleqc_classify cohort"]
+        sqc_cohort_relate["somalier relate of every sample (past sampleqc_relate_block_size: of each pair of blocks, one task each) + sampleqc_classify cohort"]
         sqc_cohort["cohorts/**{cohort}**/qc/**{cohort}**.**{label}**.{samples,pairs,flags,inputs}.tsv, .html"]:::oc
         sqc_extract --> sqc_sample --> sqc_family_relate --> sqc_family --> sqc_cohort_relate --> sqc_cohort
         sqc_sample --> sqc_cohort_relate
