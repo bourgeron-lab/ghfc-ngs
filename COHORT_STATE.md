@@ -130,6 +130,10 @@ across many cohorts into one list without losing track of which is which.
     ]
   },
   "stale_family_clean": null,
+  "stale_families": {
+    "pedigree": { "count": 1, "families": ["FID004"] },
+    "ploidy": { "count": 0, "families": [] }
+  },
   "pedigree_conflicts": []
 }
 ```
@@ -164,6 +168,7 @@ across many cohorts into one list without losing track of which is which.
 | `completion` | object | **no plan was built** | Per-step progress. See below. |
 | `samples_without_cram` | object | **the input scan did not run** | Which individuals have no CRAM, and whether anything on disk could align them. See below. |
 | `stale_family_clean` | object | **no clean was requested** | What `--clean-stale-families` removed and refused. See below. |
+| `stale_families` | object | **no plan was built** | The families whose outputs are stale, once any clean has run: what `--clean-stale-families` and `--clean_ploidy_stale_families` would find to do. **Absent** from records written before it existed. See [Stale families](#stale-families). |
 | `pedigree_conflicts` | array | absent unless set | The families held because another cohort of the data directory lists them with other rows; `[]` when none. **Absent** from records written before it existed, from runs stopped before the pedigree was read, and under `pedigree_conflicts: overwrite`, which holds nothing. See [Pedigree conflicts](#pedigree-conflicts). |
 | `reason` | string | absent unless set | Short human explanation, present on records written by a validation failure, e.g. `invalid steps requested: bogus`. |
 
@@ -189,7 +194,7 @@ Two things to handle when reading a failure:
 - **`completion` is `null`** when the run stopped before a plan was built, which is the case for
   every validation error. A run that failed during execution *does* carry a `completion` block,
   with `outputs_may_be_incomplete` set.
-- **`samples_without_cram` and `stale_family_clean` are `null` too** on a validation failure
+- **`samples_without_cram`, `stale_family_clean` and `stale_families` are `null` too** on a validation failure
   that stopped the run before the input scan, for the same reason: not measured, not empty.
 - **`reason` is only present on validation failures.** A run that failed because a task errored
   has no `reason` — the Nextflow log is the place to look for that. Treat `reason` as absent
@@ -360,6 +365,30 @@ one cohort's rows (and the other cohort's next run holds it in turn).
 
 Samples a family shares with a family another cohort lists under another family ID (aliases)
 are only warned about in the run log, not recorded here.
+
+## Stale families
+
+`stale_families` says, before anyone runs a clean, whether one has anything to do. It is read from
+the run's plan once its cleans are done, so a family the clean refused is still listed, and one it
+deleted is not.
+
+```json
+"stale_families": {
+  "pedigree": { "count": 2, "families": ["FID001", "FID003"] },
+  "ploidy": { "count": 812, "families": ["FID001", "FID002", "..."], "truncated": true }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `pedigree` | The families reported as `STALE FAMILY OUTPUTS`: their joint call does not hold the members the pedigree lists. `--clean-stale-families` is for them. A held family (pedigree conflict) is never one. |
+| `ploidy` | The families reported as `PLOIDY-STALE FAMILY OUTPUTS`: their joint call was built before a member's chrX and chrY were called again. `--clean_ploidy_stale_families` is for them. **`null` when the run did not look**, which it does only with `deepvariant_family` in `steps`. |
+| `count` | How many families, exact. |
+| `families` | Their IDs, sorted, at most 50. |
+| `truncated` | Present and `true` only when `families` was capped. |
+
+It describes the tree when the run started. A pedigree edited since is not in it: compare
+`pedigree.sha256` with the file before trusting a `count` of 0.
 
 ## Stale family cleans
 

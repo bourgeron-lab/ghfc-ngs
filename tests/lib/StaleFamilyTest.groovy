@@ -116,4 +116,15 @@ Check.that('config names drop their YAML suffix and empties') {
     assert StaleFamily.configNames(null) == []
 }
 
+Check.that('the state record lists stale families by ID, capped, and null where the run did not look') {
+    def drift = [FAM2: [members: 3], FAM1: [members: 2]]
+    def r = StaleFamily.stateRecord(drift, null)
+    assert r == [pedigree: [count: 2, families: ['FAM1', 'FAM2']], ploidy: null]
+    def ploidy = (1..5).collectEntries { ["P${it}".toString(), [ploidy: 'x']] }
+    def capped = StaleFamily.stateRecord([:], ploidy, 3)
+    assert capped.pedigree == [count: 0, families: []]
+    assert capped.ploidy == [count: 5, families: ['P1', 'P2', 'P3'], truncated: true]
+    assert StaleFamily.stateRecord(null, [:]).ploidy == [count: 0, families: []]
+}
+
 Check.done()

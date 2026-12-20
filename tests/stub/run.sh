@@ -824,9 +824,13 @@ for slot in ("last", "last_success"):
 assert run["pedigree_conflicts"] == [
     {"family": "FAM01", "cohorts": ["OTHER"], "changes": {"OTHER": ["BC003: father 0 -> BC001"]}}
 ], run["pedigree_conflicts"]
+# A held family is never stale; deepvariant_family was asked for, so the ploidy half was looked at
+stale = run["stale_families"]
+assert stale["pedigree"] == {"count": 0, "families": []}, stale
+assert stale["ploidy"] is not None and "FAM01" not in stale["ploidy"]["families"], stale
 PY
 then
-    echo "  FAIL  conflict: the state file does not record FAM01 as held, or its per-step record (${state})"; fail=1
+    echo "  FAIL  conflict: the state file does not record FAM01 as held, or its per-step record, or its stale families (${state})"; fail=1
 else
     echo "  ok    conflict: FAM01 held and recorded in the state file, with the per-step record"
 fi

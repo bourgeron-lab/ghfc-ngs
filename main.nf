@@ -333,7 +333,12 @@ def buildStateRecord(Map opts) {
         samples_without_cram: buildSamplesWithoutCramBlock(plan, scan, pedigree_data?.family_members),
         // Null when no clean was asked for, or when the run died before it could run - the
         // same "this was not measured" convention the blocks above use
-        stale_family_clean: RunContext.state.stale_family_clean
+        stale_family_clean: RunContext.state.stale_family_clean,
+        // The families whose outputs are stale once any clean has run: what the next run's
+        // --clean_stale_families and --clean_ploidy_stale_families would have to do. Null when
+        // no plan was built; its ploidy half null when the run did not look (no deepvariant_family)
+        stale_families: plan == null ? null : StaleFamily.stateRecord(plan.pedigree_drift,
+            'deepvariant_family' in (RunContext.steps ?: []) ? plan.ploidy_stale : null)
     ]
     // The families held because another cohort lists them with other rows (checkPedigreeConflicts),
     // [] for none. Absent before the check has run, and under pedigree_conflicts: overwrite, which
