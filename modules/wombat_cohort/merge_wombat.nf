@@ -61,9 +61,9 @@ process MERGE_WOMBAT {
   // The .annotated. segment matches the path createAnalysisPlan checks for and the
   // per-family naming; without it the plan never finds this file and the cohort is
   // re-merged on every single run
-  output_tsv = "${cohort_name}.rare.${vep_config_name}.annotated.${wombat_config_name}.${output_name}.tsv"
+  output_tsv = "${cohort_name}.${SplitLabel.rare(params)}.${vep_config_name}.annotated.${wombat_config_name}.${output_name}.tsv"
   output_parquet = output_tsv.replaceAll(/\.tsv$/, '.parquet')
-  family_suffix = ".rare.${vep_config_name}.annotated.${wombat_config_name}.tsv"
+  family_suffix = ".${SplitLabel.rare(params)}.${vep_config_name}.annotated.${wombat_config_name}.tsv"
 
   """
   set -euo pipefail
@@ -96,7 +96,7 @@ process MERGE_WOMBAT {
   """
 
   stub:
-  output_tsv = "${cohort_name}.rare.${vep_config_name}.annotated.${wombat_config_name}.${output_name}.tsv"
+  output_tsv = "${cohort_name}.${SplitLabel.rare(params)}.${vep_config_name}.annotated.${wombat_config_name}.${output_name}.tsv"
   output_parquet = output_tsv.replaceAll(/\.tsv$/, '.parquet')
   """
   echo "header" > ${output_tsv}

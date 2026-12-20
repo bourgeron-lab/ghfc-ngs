@@ -57,10 +57,32 @@ process BCFTOOLS_ANNOTATE {
   // bcftools refuses to replace an index that is not older than the file, to the second, and
   // a quick pass (a BED mark-sites over an exome) finishes within the second of the last index.
   def annotation_commands = annotation_list.collect { annot_file ->
-    // Check if file is bed.gz or bcf
+    // Check if file is bed.gz, a tab file (tsv.gz) or bcf
     def is_bed = annot_file.endsWith('.bed.gz')
+    def is_tab = annot_file.endsWith('.tsv.gz')
     
-    if (is_bed) {
+    if (is_tab) {
+      // A tabix-indexed tab file of scores by position or interval (e.g. GERP, phyloP), with two
+      // sidecars beside it: <file>.hdr, its VCF header lines, and <file>.cols, its columns as
+      // bcftools annotate -C reads them, one per row, a merge logic after a tab on the tag's row
+      // (rows "CHROM", "BEG", "END", "phyloP241<TAB>max": a record takes the highest score of
+      // the bases it spans). The tag is named bare on that row: bcftools refuses "INFO/phyloP241"
+      // there, though the header declares it as INFO
+      """
+      echo "Adding the scores of ${annot_file}"
+      bcftools annotate \\
+        --threads ${task.ext.sized.threads} \\
+        -a ${annotation_path}/${annot_file} \\
+        -h ${annotation_path}/${annot_file}.hdr \\
+        -C ${annotation_path}/${annot_file}.cols \\
+        -O b \\
+        -o tmp_annotated.bcf \\
+        input.bcf
+      
+      mv tmp_annotated.bcf input.bcf
+      bcftools index -f input.bcf
+      """
+    } else if (is_bed) {
       // Handle bed.gz files (e.g., LCR regions)
       def annotation_name = annot_file.replaceAll(/\.grch38\.bed\.gz$/, '').replaceAll(/\.bed\.gz$/, '').toUpperCase()
       """

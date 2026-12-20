@@ -185,7 +185,7 @@ workflow DENOVO {
 
 // Read from their sharded paths, never globbed
 def denovoWombatTable(fid) {
-    return file("${Sharding.getFamilyDir(params.data, fid)}/wombat/${fid}.rare.${params.vep_config_name}.annotated.${params.denovo_wombat_config}.tsv")
+    return file("${Sharding.getFamilyDir(params.data, fid)}/wombat/${fid}.${SplitLabel.rare(params)}.${params.vep_config_name}.annotated.${params.denovo_wombat_config}.tsv")
 }
 
 def denovoCram(barcode) {

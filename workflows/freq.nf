@@ -182,7 +182,7 @@ workflow FREQ {
 
 // Read from their sharded paths, never globbed
 def freqRareVcf(fid) {
-    def vcf = file("${Sharding.getFamilyDir(params.data, fid)}/vcfs/${fid}.rare.vcf.gz")
+    def vcf = file("${Sharding.getFamilyDir(params.data, fid)}/vcfs/${fid}.${SplitLabel.rare(params)}.vcf.gz")
     return [vcf, file("${vcf}.tbi")]
 }
 

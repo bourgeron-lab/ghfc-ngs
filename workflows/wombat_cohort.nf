@@ -35,7 +35,7 @@ workflow WOMBAT_COHORT {
                 // than drop out of the cohort table unnoticed.
                 def expected = families.findAll { fid ->
                     fid in wombat_needed ||
-                    file("${Sharding.getFamilyDir(params.data, fid)}/wombat/${fid}.rare.${params.vep_config_name}.annotated.${wombat_config_name}.tsv").exists()
+                    file("${Sharding.getFamilyDir(params.data, fid)}/wombat/${fid}.${SplitLabel.rare(params)}.${params.vep_config_name}.annotated.${wombat_config_name}.tsv").exists()
                 }
                 def missing = expected - fid_list
                 if (missing) {

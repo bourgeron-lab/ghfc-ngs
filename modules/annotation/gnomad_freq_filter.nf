@@ -35,7 +35,7 @@ process GNOMAD_FREQ_FILTER {
     "${params.data}/families/${s1}/${s2}/${fid}/vcfs"
   },
     mode: 'copy',
-    pattern: "${fid}.{rare.vcf.gz*,common.bcf*}"
+    pattern: "${fid}.{${SplitLabel.rare(params)}.vcf.gz*,${SplitLabel.common(params)}.bcf*}"
 
   container 'docker://staphb/bcftools:1.24'
   
@@ -49,8 +49,8 @@ process GNOMAD_FREQ_FILTER {
   tuple val(fid), path("${common_bcf}"), path("${common_bcf}.csi"), emit: common_bcfs
 
   script:
-  rare_vcf = "${fid}.rare.vcf.gz"
-  common_bcf = "${fid}.common.bcf"
+  rare_vcf = "${fid}.${SplitLabel.rare(params)}.vcf.gz"
+  common_bcf = "${fid}.${SplitLabel.common(params)}.bcf"
 
   """
   echo "Filtering BCF for rare variants with ${gnomad_filter_field} < ${gnomad_filter_threshold} or missing"
@@ -83,8 +83,8 @@ process GNOMAD_FREQ_FILTER {
   """
 
   stub:
-  rare_vcf = "${fid}.rare.vcf.gz"
-  common_bcf = "${fid}.common.bcf"
+  rare_vcf = "${fid}.${SplitLabel.rare(params)}.vcf.gz"
+  common_bcf = "${fid}.${SplitLabel.common(params)}.bcf"
   """
   touch ${rare_vcf}
   touch ${rare_vcf}.tbi

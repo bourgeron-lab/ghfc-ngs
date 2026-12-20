@@ -707,6 +707,53 @@ for fam in FAM01 FAM02 FAM03; do
     fi
 done
 
+# --- 7b'. a labelled rare/common split ---------------------------------------------------
+
+# gnomad_split_label: every family is split, annotated and filtered again under the label's
+# names, the cohort merges with them; the unlabelled files the passes before left stay as they are
+fam1_vcfs="${data}/families/1/0/FAM01/vcfs"
+touch -t 202001010000 "${fam1_vcfs}/FAM01.rare.vcf.gz"
+stub_file=${file}
+file=$(params splitlabel "${valid_scenario[0]}" 'steps: ["annotation", "wombat", "wombat_cohort", "snvs_cohort"]' \
+    'gnomad_split_label: "lab1"')
+stub_pass splitlabel
+file=${stub_file}
+for fam in FAM01 FAM02 FAM03; do
+    if ! grep -qxF "ANNOTATION:GNOMAD_FREQ_FILTER (${fam})" "${out}/splitlabel.tasks.txt"; then
+        echo "  FAIL  splitlabel: ${fam} was not split again under the label"; fail=1
+    fi
+done
+missing_labelled=()
+for f in "${fam1_vcfs}/FAM01.rare.lab1.vcf.gz" "${fam1_vcfs}/FAM01.common.lab1.bcf" \
+         "${fam1_vcfs}/FAM01.common_gt.lab1.bcf" "${fam1_vcfs}/FAM01.rare.lab1.vep_stub.annotated.bcf" \
+         "${data}/families/1/0/FAM01/wombat/FAM01.rare.lab1.vep_stub.annotated.parquet" \
+         "${data}/families/1/0/FAM01/wombat/FAM01.rare.lab1.vep_stub.annotated.standard.tsv" \
+         "${data}/cohorts/STUB/vcfs/STUB.common_gt.lab1.bcf" \
+         "${data}/cohorts/STUB/wombat/STUB.rare.lab1.vep_stub.annotated.standard.results.tsv"; do
+    [[ -e "${f}" ]] || missing_labelled+=("${f#"${data}"/}")
+done
+if (( ${#missing_labelled[@]} )); then
+    echo "  FAIL  splitlabel: labelled outputs missing: ${missing_labelled[*]}"; fail=1
+elif [[ -n "$(find "${fam1_vcfs}/FAM01.rare.vcf.gz" -newermt 2020-01-02)" ]]; then
+    echo "  FAIL  splitlabel: the unlabelled FAM01.rare.vcf.gz was written again"; fail=1
+else
+    echo "  ok    splitlabel: labelled files beside the unlabelled ones, which are left alone"
+fi
+
+# A label bound to another split in families/annotation_splits.tsv is refused
+splits="${data}/families/annotation_splits.tsv"
+printf 'label\tfield\tthreshold\tgnomad_file\trecorded\tcohort\nlab1\tAF\t0.05\t.\t2026-01-01\tOTHER\n' > "${splits}"
+mkdir -p "${out}/splitrefused"
+if (cd "${out}/splitrefused" && NXF_JVM_ARGS="${short_run_jvm}" "${nextflow}" run "${root}/main.nf" -preview \
+        -params-file "${out}/splitlabel.yml" -c "${here}/ci.config" > "${out}/splitrefused.out" 2>&1); then
+    echo "  FAIL  splitrefused: a label recorded for another threshold was accepted"; fail=1
+elif ! grep -qF "gnomad_split_label 'lab1' was made with AF < 0.05" "${out}/splitrefused.out"; then
+    echo "  FAIL  splitrefused: refused, but without naming the recorded split (see ${out}/splitrefused.out)"; fail=1
+else
+    echo "  ok    splitrefused: a label recorded for another threshold is refused"
+fi
+rm -f "${splits}"
+
 # --- 7c. samples left out of the frequencies by hand ----------------------------------------
 
 # FAM03 as a family and FAM01's BC003 as a sample: FAM03 leaves the counts (no member is left),

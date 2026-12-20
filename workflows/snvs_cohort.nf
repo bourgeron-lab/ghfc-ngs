@@ -32,7 +32,7 @@ workflow SNVS_COHORT {
                 // Never publish a cohort BCF built from an incomplete set of families
                 def expected = families.findAll { fid ->
                     fid in annotation_needed ||
-                    file("${Sharding.getFamilyDir(params.data, fid)}/vcfs/${fid}.common_gt.bcf").exists()
+                    file("${Sharding.getFamilyDir(params.data, fid)}/vcfs/${fid}.${SplitLabel.commonGt(params)}.bcf").exists()
                 }
                 def missing = expected - rows.collect { fid, _bcf, _csi -> fid }
                 if (missing) {

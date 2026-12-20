@@ -33,7 +33,7 @@ process COMMON_FILTERS {
     "${params.data}/families/${s1}/${s2}/${fid}/vcfs"
   },
     mode: 'copy',
-    pattern: "${fid}.common_gt.bcf*"
+    pattern: "${fid}.${SplitLabel.commonGt(params)}.bcf*"
 
   container 'docker://staphb/bcftools:1.24'
   
@@ -46,7 +46,7 @@ process COMMON_FILTERS {
   tuple val(fid), path("${output_bcf}"), path("${output_bcf}.csi"), emit: filtered_common_bcfs
 
   script:
-  output_bcf = "${fid}.common_gt.bcf"
+  output_bcf = "${fid}.${SplitLabel.commonGt(params)}.bcf"
 
   """
   # Filter common variants: exclude variants with non-empty genomes_filters and keep only GT format field
@@ -63,7 +63,7 @@ process COMMON_FILTERS {
   """
 
   stub:
-  output_bcf = "${fid}.common_gt.bcf"
+  output_bcf = "${fid}.${SplitLabel.commonGt(params)}.bcf"
   """
   touch ${output_bcf}
   touch ${output_bcf}.csi
