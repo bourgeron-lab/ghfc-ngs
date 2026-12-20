@@ -81,6 +81,12 @@ cohort
     MIN_RELATIVE of the median away too, so that a class whose values are very tight does not turn
     small differences into flags.
 
+    Each sample's WisecondorX calls (--wisecondorx, optional: <sample>_statistics.txt and
+    <sample>_aberrations.bed of the wisecondorx step) give cnv_segment_variance, WisecondorX's
+    median segment variance per bin (its own noise measure, doi:10.1093/nar/gky1263),
+    cnv_calls and cnv_called_mb, the number and length of its calls; '.' for a sample without
+    them. Tested against fixed limits, not within the class (CNV_NOISY, CNV_FRAGMENTED below).
+
     Counts are reported, never tested: the number of SNVs and indels, the het/hom ratio and the
     private SNVs follow ancestry (African genomes carry about 22% more SNP sites and 14% more
     indels than European ones, 1000 Genomes phase 3, Table 1), consanguinity and depth, and a
@@ -197,6 +203,18 @@ Flags (column flags of samples.tsv; '.' when none). Report only: nothing is filt
         share of 1 bp indels, share in tandem repeats and homopolymers, or insertion/deletion
         ratio away from the class, either side: a library or calling problem changes what the
         indels are, where ancestry mostly changes how many there are
+    CNV_NOISY (medium)
+        WisecondorX's median segment variance per bin above CNV_NOISY_SEGMENT_VARIANCE: coverage
+        too noisy for its CNV calls, which then cover hundreds of Mb that correcting the coverage
+        wave does not remove. On 3,901 GHFC-GRCh38 genomes called against the wave504 reference
+        (2026-12-20): median 0.016, 99th percentile 0.025, and three genomes of one sequencing
+        batch at 0.11 to 0.20, with 1,060 to 1,420 Mb called; the next genome is at 0.069. A
+        large real event (an aneuploidy) raises the Mb called, not this variance
+    CNV_FRAGMENTED (medium)
+        more than CNV_FRAGMENTED_CALLS WisecondorX calls: coverage broken into thousands of small
+        segments, which the segment variance does not catch (0.03 to 0.04 in these genomes). On
+        the same 3,901 genomes: median 18 calls, 99th percentile 109, three genomes at 25,700 to
+        36,700 calls (1,300 to 1,500 Mb), and none other above 1,985
 """
 
 import argparse
@@ -225,6 +243,10 @@ MIN_CLASS = 20
 MAD_K = 5.0
 MIN_RELATIVE = 0.05
 MIN_DEPTH = 20.0
+# WisecondorX's median segment variance per bin, and its number of calls, above which the
+# sample's CNV calls are flagged (CNV_NOISY, CNV_FRAGMENTED)
+CNV_NOISY_SEGMENT_VARIANCE = 0.09
+CNV_FRAGMENTED_CALLS = 5000
 # The Huber lines (read_indels_per_kb on n_indel, het_low_gq_share on the heterozygotes): residuals
 # beyond HUBER_K scaled MADs are down-weighted, so the outliers tested do not bend the line
 HUBER_K = 1.345
@@ -282,10 +304,12 @@ CHIMERIC_COLUMNS = ["sample", "reads_mapped", "diff_chrom_reads", "diff_chrom_sh
 UNIT_COLUMNS = ["sample", "name_format", "instrument", "run", "flowcell", "lane", "reads", "share", "read_length"]
 PLATFORM_COLUMNS = ["platform", "platforms", "centre", "batch", "name_format", "n_runs", "n_flowcells",
                     "instruments", "short_read_share"]
+CNV_COLUMNS = ["cnv_segment_variance", "cnv_calls", "cnv_called_mb"]
 COHORT_COLUMNS = (["sample", "family_id", "seq_class", "library", "dna_source"] + PLATFORM_COLUMNS +
                   SAMPLE_COLUMNS[1:] + UNMAPPED_COLUMNS[4:] +
                   ["diff_chrom_share", "supplementary_share"] + FAMILY_COLUMNS[2:] +
-                  ["read_indels_per_kb_adj", "het_low_gq_share_adj", "het_low_gq_share_expected", "flags"])
+                  ["read_indels_per_kb_adj", "het_low_gq_share_adj", "het_low_gq_share_expected"] +
+                  CNV_COLUMNS + ["flags"])
 # The columns a test's evidence gives beside an adjusted value
 EVIDENCE_COLUMNS = {
     "read_indels_per_kb_adj": ["read_indels_per_kb", "n_indel"],
@@ -1037,6 +1061,41 @@ def tables(paths):
     return sorted(out)
 
 
+def wisecondorx_rows(paths):
+    """sample -> its CNV_COLUMNS, from the <sample>_statistics.txt and <sample>_aberrations.bed
+    of the files and directories given. A sample needs both files; a statistics file without the
+    segment variance gives '.' for it."""
+    files = {}
+    for path in paths:
+        names = [os.path.join(path, n) for n in os.listdir(path)] if os.path.isdir(path) else [path]
+        for name in names:
+            base = os.path.basename(name)
+            for suffix, kind in (("_statistics.txt", "stats"), ("_aberrations.bed", "calls")):
+                if base.endswith(suffix):
+                    files.setdefault(base[:-len(suffix)], {})[kind] = name
+    out = {}
+    for sample, got in sorted(files.items()):
+        if len(got) < 2:
+            continue
+        variance = None
+        with open(got["stats"]) as fh:
+            for line in fh:
+                if line.startswith("Median segment variance per bin"):
+                    variance = as_float(line.rsplit(":", 1)[1].strip())
+        calls = 0
+        bases = 0
+        with open(got["calls"]) as fh:
+            for line in fh:
+                f = line.rstrip("\n").split("\t")
+                if len(f) < 3 or not f[1].isdigit() or not f[2].isdigit():
+                    continue  # the header
+                calls += 1
+                bases += int(f[2]) - int(f[1])
+        out[sample] = {"cnv_segment_variance": fmt(variance, 5) if variance is not None else ".",
+                       "cnv_calls": str(calls), "cnv_called_mb": fmt(bases / 1e6, 2)}
+    return out
+
+
 def cmd_cohort(args):
     samples = {}
     for path in tables(args.samples):
@@ -1066,10 +1125,12 @@ def cmd_cohort(args):
     for path in tables(args.unmapped):
         for row in read_tsv(path)[1]:
             unmapped[row["sample"]] = {k: row.get(k) for k in UNMAPPED_COLUMNS[4:]}
+    cnv = wisecondorx_rows(args.wisecondorx)
     rows = []
     for sample in sorted(set(samples) | set(members)):
         row = {"sample": sample}
         row.update(samples.get(sample, {}))
+        row.update(cnv.get(sample, {}))
         row.update(unmapped.get(sample, {}))
         row.update(chimeric.get(sample, {}))
         row.update(info.get(sample, {}))
@@ -1109,6 +1170,16 @@ def cmd_cohort(args):
         depth = as_float(r.get("chr20_depth"))
         if depth is not None and depth < MIN_DEPTH:
             flags[r["sample"]].append(("LOW_DEPTH", "medium", f"chr20 depth {fmt(depth, 1)}, under {MIN_DEPTH:g}"))
+        variance = as_float(r.get("cnv_segment_variance"))
+        calls = as_float(r.get("cnv_calls"))
+        called = f"{r.get('cnv_calls')} WisecondorX calls over {r.get('cnv_called_mb')} Mb"
+        if variance is not None and variance > CNV_NOISY_SEGMENT_VARIANCE:
+            flags[r["sample"]].append(("CNV_NOISY", "medium",
+                                       f"median segment variance per bin {fmt(variance, 3)}, over "
+                                       f"{CNV_NOISY_SEGMENT_VARIANCE:g}; {called}: its CNV calls are not reliable"))
+        if calls is not None and calls > CNV_FRAGMENTED_CALLS:
+            flags[r["sample"]].append(("CNV_FRAGMENTED", "medium",
+                                       f"{called}, over {CNV_FRAGMENTED_CALLS}: its CNV calls are not reliable"))
     for sample, flag, evidence in class_flags(rows):
         # A flag raised by several columns keeps every reason
         for i, (f, severity, before) in enumerate(flags[sample]):
@@ -1176,6 +1247,8 @@ def main():
     p.add_argument("--units", nargs="*", default=[], help="the units tables, or directories of them")
     p.add_argument("--unmapped", nargs="*", default=[], help="the unmapped tables, or directories of them")
     p.add_argument("--chimeric", nargs="*", default=[], help="the chimeric tables, or directories of them")
+    p.add_argument("--wisecondorx", nargs="*", default=[],
+                   help="each sample's <sample>_statistics.txt and <sample>_aberrations.bed, or directories of them")
     p.add_argument("--sample-info", default=None,
                    help="sample information table: sample, and any of library, dna_source, platform, centre, batch")
     p.add_argument("--out-prefix", required=True)
