@@ -386,7 +386,7 @@ the command line. Every entry must be one of these twenty:
 | `cnv_panel` | A versioned control panel, per-bin median and MAD of the controls' normalised coverage, built once from a dedicated controls cohort |
 | `svengers` | SVengers' evidence store and raw CNV/SV calls per sample, from the CRAM, the 1 kb depth bedgraphs and the VAF bedgraph, plus each sample's every-MAPQ depth bedgraph |
 | `sampleqc` | Relatedness (IBS0, IBS2, KING kinship) against the pedigree within each family and between families, sex and sex-chromosome karyotype, and Mendelian errors, as per-family and cohort tables of flags |
-| `genomeqc` | What kind of DNA and library each sample is: EBV genomes per cell (cell lines), read length and PCR (`seq_class`), the sequencing platform, runs and flowcells (from the read names), duplicates, mismatches, insert size and indels in the alignments, from each CRAM's chr20; the share of the CRAM in unplaced reads (non-human DNA), from its index; the chimeric pairs (mates on two chromosomes), from the chr20 stats; each member's SNV and indel profile from the family BCF; per sample, per family and per cohort with flags against each `seq_class` |
+| `genomeqc` | What kind of DNA and library each sample is: EBV genomes per cell (cell lines), read length and PCR (`seq_class`), the sequencing platform, runs and flowcells (from the read names), duplicates, mismatches, insert size and indels in the alignments, from each CRAM's chr20; the share of the CRAM in unplaced reads (non-human DNA), from its index; the chimeric pairs (mates on two chromosomes), from the chr20 stats; each member's SNV and indel profile from the family BCF; per sample, per family and per cohort with flags against each `seq_class`, and the samples whose WisecondorX calls are too noisy or fragmented to trust |
 | `mito` | Mitochondrial DNA: each sample's chrM variants with their heteroplasmy level, haplogroup, mtDNA mixture and copy number from its CRAM (gnomAD's Mutect2 recipe), each family's maternal lineage and transmission of every variant from mother to child, and the cohort's samples, sites and artefacts |
 | `denovo` | Evidence on every de novo candidate of the Wombat de novo table: region masks, clusters, a pileup of every family member (parental and sibling reads, mosaic child, strand, read quality), parent of origin with Unfazed, and a per-child count against the callable genome, per family and per cohort with recurrence |
 | `freq` | Cohort allele frequencies with denominators: each sample's callable mask from its gVCF, each family's counts at its rare variants, and the cohort's accumulators (counts, a per-base AN array, a sites table), updated by what changed rather than rebuilt |
@@ -1234,7 +1234,8 @@ hundreds of extra de novo calls, and culture can make CNVs and isodisomies of it
 - **Per cohort:** `cohorts/<cohort_name>/qc/<cohort_name>.<label>.{samples,flags,inputs}.tsv`:
   every sample's metrics and its members' row, its `family_id`, `library`, `dna_source`,
   `seq_class`, its platform columns (below), `unplaced_bytes` and `unplaced_byte_share`, `diff_chrom_share` and `supplementary_share`, `read_indels_per_kb_adj` (see `READ_INDEL_EXCESS`),
-  `het_low_gq_share_adj` and `het_low_gq_share_expected` (see `LOW_GQ_HET_EXCESS`) and `flags`,
+  `het_low_gq_share_adj` and `het_low_gq_share_expected` (see `LOW_GQ_HET_EXCESS`),
+  `cnv_segment_variance`, `cnv_calls` and `cnv_called_mb` (see `CNV_NOISY`) and `flags`,
   and one row per flag (`sample, family_id, seq_class, flag, severity, evidence`).
 - **Platform.** From the units: `platform`, the platform holding most reads, or `mixed` when a
   second holds 10% or more; `platforms`, each with its share; `name_format`; `n_runs`,
@@ -1280,13 +1281,19 @@ hundreds of extra de novo calls, and culture can make CNVs and isodisomies of it
   | `CHIMERIC_EXCESS` | medium | the share of chr20 reads whose mate maps to another chromosome 5 scaled MADs over the genomes of its class and platform, and at least 1.5 times their median: a chimeric library, which slows down or breaks MEGAnE and gives the SV callers false breakpoints. Platforms as for `UNMAPPED_EXCESS` (CANDY_mpx medians: 0.0165 NovaSeq X, 0.0184 HiSeq X, 0.0113 HiSeq 2000/2500). On the 522 genomes of CANDY_mpx (2026-12-11): 9 flags, at 1.6 to 5.1 times the median, and no other flag moved. 6 come from one NovaSeq X flowcell, 4 of whose MEGAnE calls took 5 h or more or ran out of memory, and 3 are HiSeq X genomes among the slowest MEGAnE calls; the median call took 1.9 h. `supplementary_share` rises with it and is reported, not tested. A sample without the table is not tested |
   | `MIXED_PLATFORM` | low | reads from two platforms, the second holding 10% of them or more. None of 4,167 GHFC-GRCh38 genomes, 2026-12-02 |
   | `MIXED_READ_LENGTH` | low | 10% to 90% of the reads in units whose longest read is under 125 bp: a 100 bp genome topped up with 150 bp units, or the reverse, which `seq_class` (from the longest read) puts in `rl150` |
+  | `CNV_NOISY` | medium | WisecondorX's median segment variance per bin (its own noise measure, `cnv_segment_variance`, from the sample's `_statistics.txt`) over 0.09: coverage too noisy for its CNV calls, which then cover hundreds of Mb that dividing out the coverage wave does not remove. A fixed limit, not a test within the class. On 3,901 GHFC-GRCh38 genomes against the `wave504` reference (2026-12-20): median 0.016, 99th percentile 0.025, three genomes of one sequencing batch at 0.11 to 0.20 with 1,060 to 1,420 Mb called, and the next at 0.069. A large real event (an aneuploidy) raises the Mb called, not this variance, so the Mb called is reported and not tested. A sample without WisecondorX calls is not tested |
+  | `CNV_FRAGMENTED` | medium | more than 5,000 WisecondorX calls (`cnv_calls`): coverage broken into thousands of small segments, which the segment variance misses (0.03 to 0.04 in these genomes). On the same 3,901 genomes: median 18 calls, 99th percentile 109, three genomes at 25,700 to 36,700 calls (1,300 to 1,500 Mb), none other over 1,985 |
   | `INDEL_PROFILE_OUTLIER` | medium | the share of 1 bp indels, the share in tandem repeats and homopolymers, or the insertion/deletion ratio 5 scaled MADs away from the class, either side: a library or calling problem changes what the indels are, where ancestry mostly changes how many there are |
 
 - **What reruns.** The label is the cache for the sample tables. A family is redone when its
   `inputs.tsv` (its pedigree rows, the TR BED's name and the version of the table's columns) changes, or when its BCF is called in
   the run or is newer than its table. The cohort is redone when any sample or family is, when
-  one is added or removed, when a sample's units, unplaced reads or chimeric pairs are read, or when `genomeqc_sample_info` or the
-  flag rules (the checksum of `genomeqc_tables`, which holds the platform rules) change. A member
+  one is added or removed, when a sample's units, unplaced reads or chimeric pairs are read, when a
+  sample is predicted again by the `wisecondorx` step in the run or its WisecondorX statistics on
+  disk are newer than the cohort's flags table, or when `genomeqc_sample_info` or the
+  flag rules (the checksum of `genomeqc_tables`, which holds the platform rules) change. The
+  WisecondorX files are this run's for a sample the `wisecondorx` step predicts again, those on
+  disk otherwise; a sample without them has `.` in the three `cnv_` columns. A member
   with no CRAM has no sample table, no units, no unplaced reads table and no chimeric pairs table.
 
 ### Mitochondrial DNA

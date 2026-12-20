@@ -17,7 +17,8 @@ process GENOMEQC_COHORT {
   genomes per cell (or a dna_source of cell_line). Each sample's platform comes from its units
   table (or genomeqc_sample_info). UNMAPPED_EXCESS compares the share of the CRAM in unplaced reads
   with the class's genomes of the same platform, and CHIMERIC_EXCESS
-  the share of chr20 reads whose mate maps to another chromosome. See genomeqc_tables for every flag.
+  the share of chr20 reads whose mate maps to another chromosome. CNV_NOISY and CNV_FRAGMENTED
+  come from each sample's WisecondorX statistics and calls. See genomeqc_tables for every flag.
 
   Parameters
   ----------
@@ -33,6 +34,8 @@ process GENOMEQC_COHORT {
     The unplaced reads tables (genomeqc_tables unmapped)
   chimeric : path
     The chimeric pairs tables (genomeqc_tables chimeric)
+  wisecondorx : path
+    Each sample's WisecondorX <ID>_statistics.txt and <ID>_aberrations.bed, for those that have them
   pedigree : path
     The cohort's pedigree, for the family of a sample without a family table
   sample_info : path
@@ -59,7 +62,8 @@ process GENOMEQC_COHORT {
 
   input:
   tuple val(cohort), path(samples, stageAs: 'samples/*'), path(families, stageAs: 'families/*'),
-        path(units, stageAs: 'units/*'), path(unmapped, stageAs: 'unmapped/*'), path(chimeric, stageAs: 'chimeric/*'), path(pedigree, stageAs: 'pedigree/*'), path(sample_info, stageAs: 'info/*'), val(snapshot), val(label),
+        path(units, stageAs: 'units/*'), path(unmapped, stageAs: 'unmapped/*'), path(chimeric, stageAs: 'chimeric/*'),
+        path(wisecondorx, stageAs: 'wisecondorx/*'), path(pedigree, stageAs: 'pedigree/*'), path(sample_info, stageAs: 'info/*'), val(snapshot), val(label),
         path(tables_script)
 
   output:
@@ -74,7 +78,7 @@ process GENOMEQC_COHORT {
 
   ${InputsSnapshot.decodeCommand(snapshot, "${prefix}.inputs.tsv")}
 
-  mkdir -p samples families units unmapped chimeric
+  mkdir -p samples families units unmapped chimeric wisecondorx
   # Directories rather than the paths themselves, which a large cohort would take past ARG_MAX
   python3 ${tables_script} cohort \\
       --samples samples \\
@@ -82,6 +86,7 @@ process GENOMEQC_COHORT {
       --units units \\
       --unmapped unmapped \\
       --chimeric chimeric \\
+      --wisecondorx wisecondorx \\
       --pedigree ${pedigree} \\
       ${info ? "--sample-info ${info[0]}" : ''} \\
       --out-prefix ${prefix}
