@@ -3,7 +3,8 @@
  * Extracts each sample's allele counts at somalier's sites from its CRAM
  * Checks each family's relatedness against its pedigree, and every member's sex and
  * karyotype, with the cnv_coverage JSONs when there are and the family BCF's Mendelian counts
- * Gathers the family tables for the cohort, with the relatedness between families
+ * Gathers the family tables for the cohort, with the relatedness between families; a cohort of
+ * more than sampleqc_relate_block_size samples is related in blocks, each pair of blocks a task
  *
  * Rebuilds a family when its inputs snapshot - its pedigree rows and the evidence used - is not
  * the one on disk, and the cohort when any family is rebuilt or its snapshot changes
@@ -13,6 +14,7 @@
 include { SOMALIER_EXTRACT } from '../modules/sampleqc/somalier_extract'
 include { SAMPLEQC_FAMILY } from '../modules/sampleqc/sampleqc_family'
 include { SAMPLEQC_COHORT } from '../modules/sampleqc/sampleqc_cohort'
+include { SAMPLEQC_RELATE_BLOCK } from '../modules/sampleqc/sampleqc_relate_block'
 
 workflow SAMPLEQC {
 
@@ -112,9 +114,14 @@ workflow SAMPLEQC {
         def all_samples = qc.extract_members.values().flatten() as Set
         def all_families = qc.extract_members.keySet()
 
+        // Over sampleqc_relate_block_size samples, one somalier relate would not fit in memory:
+        // the samples, sorted, in blocks of near-equal size, and each pair of blocks a task
+        def blocks = sampleqcBlocks(all_samples, params.sampleqc_relate_block_size as int)
+        def block_pairs = sampleqcBlockPairs(blocks.size())
+
         // Concat, then a single collect, so the cohort waits for this run's own extracts and
         // families. Never publish cohort tables built from part of the cohort.
-        cohort_input = new_extracts
+        cohort_rows = new_extracts
             .map { barcode, extract -> tuple('extract', barcode, [extract]) }
             .concat(channel.fromList((all_samples - qc.needed).collect { barcode ->
                 tuple('extract', barcode, [sampleqcExtractFile(barcode)]) }))
@@ -131,12 +138,54 @@ workflow SAMPLEQC {
                 }
                 return !rows.isEmpty()
             }
-            .map { rows ->
-                tuple(params.cohort_name,
-                      rows.findAll { row -> row[0] == 'extract' }.collectMany { row -> row[2] },
-                      rows.findAll { row -> row[0] == 'family' }.collectMany { row -> row[2] },
-                      qc.cohort_snapshot, sites, label, classify)
-            }
+
+        if (block_pairs) {
+            log.info "Sample QC: the cohort's ${all_samples.size()} samples are related in ${blocks.size()} blocks of up to ${blocks*.size().max()}, ${block_pairs.size()} block pairs"
+            // Unrelated pairs for the IBS0 yardstick, about as many in all as one relate writes
+            // (200,000 past that many pairs)
+            def unrelated = Math.ceil(200000 / block_pairs.size()) as int
+            relate_inputs = cohort_rows
+                .flatMap { rows ->
+                    def extract_of = rows.findAll { row -> row[0] == 'extract' }
+                        .collectEntries { row -> [(row[1]): row[2][0]] }
+                    block_pairs.collect { bp ->
+                        tuple(params.cohort_name, bp.id, blocks[bp.a].collect { barcode -> extract_of[barcode] },
+                              blocks[bp.b].collect { barcode -> extract_of[barcode] },
+                              bp.within_a, bp.within_b, unrelated, bp.seed, sites, label, classify)
+                    }
+                }
+            SAMPLEQC_RELATE_BLOCK(relate_inputs)
+
+            // Every block pair, or no cohort tables: a failed one would lose its pairs silently.
+            // Wrapped in maps, which combine does not spread as it does lists.
+            block_tables = SAMPLEQC_RELATE_BLOCK.out.pairs
+                .map { _cohort, _id, pairs -> pairs }
+                .toList()
+                .map { tables -> [tables: tables] }
+            cohort_input = cohort_rows
+                .map { rows -> [rows: rows] }
+                .combine(block_tables)
+                .filter { _rows, tables ->
+                    if (tables.tables.size() != block_pairs.size()) {
+                        log.warn "Skipping the cohort's sample QC: ${tables.tables.size()} of its ${block_pairs.size()} block pairs were related"
+                        return false
+                    }
+                    return true
+                }
+                .map { rows, tables ->
+                    tuple(params.cohort_name, [], tables.tables,
+                          rows.rows.findAll { row -> row[0] == 'family' }.collectMany { row -> row[2] },
+                          qc.cohort_snapshot, sites, label, classify)
+                }
+        } else {
+            cohort_input = cohort_rows
+                .map { rows ->
+                    tuple(params.cohort_name,
+                          rows.findAll { row -> row[0] == 'extract' }.collectMany { row -> row[2] }, [],
+                          rows.findAll { row -> row[0] == 'family' }.collectMany { row -> row[2] },
+                          qc.cohort_snapshot, sites, label, classify)
+                }
+        }
 
         SAMPLEQC_COHORT(cohort_input)
         cohort_tables_output = SAMPLEQC_COHORT.out.tables
@@ -148,6 +197,30 @@ workflow SAMPLEQC {
     extracts = new_extracts
     family_tables = new_family_tables
     cohort_tables = cohort_tables_output
+}
+
+// The samples, sorted, in the fewest blocks of at most size, of near-equal sizes; one block
+// when they fit in one relate
+def sampleqcBlocks(samples, size) {
+    def sorted = (samples as List).sort()
+    def n = Math.max(1, Math.ceil(sorted.size() / size) as int)
+    def per = Math.ceil(sorted.size() / n) as int
+    return n == 1 ? [sorted] : sorted.collate(per)
+}
+
+// The task of each pair of blocks, a before b: none for one block. The pairs within block k are
+// kept by the task (k, k + 1), and those within the last block by the task (n - 2, n - 1), so
+// that every pair of the cohort is kept once without a task per block
+def sampleqcBlockPairs(n) {
+    if (n < 2) {
+        return []
+    }
+    return (0..<n).collectMany { a ->
+        ((a + 1)..<n).collect { b ->
+            [id: String.format('%03d_%03d', a, b), a: a, b: b, within_a: b == a + 1,
+             within_b: a == n - 2 && b == n - 1, seed: a * n + b + 1]
+        }
+    }
 }
 
 // Read from their sharded paths, never globbed

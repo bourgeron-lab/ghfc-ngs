@@ -2,7 +2,7 @@
 
 """Relatedness, pedigree and sex QC, from somalier's relate tables and the pedigree.
 
-Three subcommands, one for each place the sampleqc step runs them.
+Four subcommands, one for each place the sampleqc step runs them.
 
 mendelian
     Reads `bcftools query -f '[%GT\\t%GQ\\t%DP\\t]\\n'` of a family's biallelic autosomal SNVs on
@@ -28,6 +28,18 @@ cohort
     every family's three tables, writes the cohort's: the family tables concatenated, with
     the pairs of different families related at the third degree or closer added, and the
     flags only the cohort can raise.
+
+relate-block
+    From somalier relate's pairs.tsv of two blocks of a cohort too large for one relate, read
+    as it is written (a FIFO), writes the pairs the cohort level needs, in somalier's format:
+    those at KING_THIRD or closer, and a random sample of --unrelated pairs of the kind the
+    cohort's IBS0 yardstick takes (unrelated, kinship under KING_THIRD / 2, with an ibs0/ibs2).
+    Only pairs with one sample in each block are kept, and the pairs within a block from the
+    one task told to keep them (--within-a, --within-b), so that every pair of the cohort is
+    kept once. somalier relate holds four n x n tables of counts, about 160 GB for 142,000
+    samples, where two blocks of 10,000 need 3 GB; the blocks' outputs concatenated stand for
+    the one relate's pairs.tsv. The sample is a reservoir drawn with --seed, the same on a
+    rerun of the same pairs.
 
 Genotypes. somalier relate calls a site from its read counts, at depth 7 or more: het when
 the alternate allele fraction is within 0.3-0.7, and homozygous only when it is below the
@@ -113,6 +125,7 @@ import gzip
 import json
 import math
 import os
+import random
 import re
 import statistics
 import struct
@@ -909,7 +922,8 @@ def cmd_cohort(args):
         if pair["observed_relationship"] not in ("low_confidence", "unrelated"):
             observed_pairs.append(pair)
     # The opposite homozygotes of clearly unrelated pairs, the yardstick for those of relatives.
-    # somalier writes them all up to 200,000 pairs, and a random sample of them past that.
+    # somalier writes them all up to 200,000 pairs, and a random sample of them past that; a
+    # cohort related in blocks, a sample of about as many, drawn by relate-block.
     baseline = statistics.median(unrelated_ratios) if len(unrelated_ratios) >= MIN_BASELINE_PAIRS else None
 
     cohort_flags, cross, confirmed, left_out = [], [], set(), {}
@@ -974,6 +988,64 @@ def cmd_cohort(args):
     summary(args.cohort, samples, pairs + cross, flags)
 
 
+def read_names(path):
+    """The sample names of a file of one per line."""
+    with open(path) as fh:
+        return {line.strip() for line in fh if line.strip()}
+
+
+def cmd_relate_block(args):
+    block_a, block_b = read_names(args.block_a), read_names(args.block_b)
+    if block_a & block_b:
+        die("samples in both blocks: {}".format(", ".join(sorted(block_a & block_b)[:20])))
+    rng = random.Random(args.seed)
+    kept, sample, seen, n_rows, n_scope = [], [], 0, 0, 0
+    with open(args.pairs) as fh:
+        header_line = fh.readline()
+        header = header_line.rstrip("\n").lstrip("#").split("\t")
+        if "sample_a" not in header or "hets_ab" not in header:
+            die(f"{args.pairs}: not a somalier pairs.tsv")
+        for line in fh:
+            if not line.strip():
+                continue
+            n_rows += 1
+            row = dict(zip(header, line.rstrip("\n").split("\t")))
+            a, b = row["sample_a"], row["sample_b"]
+            for s in (a, b):
+                if s not in block_a and s not in block_b:
+                    die(f"{args.pairs} has {s}, which is in neither block")
+            if a in block_a and b in block_a:
+                in_scope = args.within_a
+            elif a in block_b and b in block_b:
+                in_scope = args.within_b
+            else:
+                in_scope = True
+            if not in_scope:
+                continue
+            n_scope += 1
+            pair = observed_pair(row)
+            phi = pair["king_kinship"]
+            if phi is not None and phi >= KING_THIRD:
+                kept.append(line)
+            elif pair["observed_relationship"] == "unrelated" and phi < KING_THIRD / 2 and \
+                    pair["ibs0_ibs2_ratio"] is not None:
+                # Reservoir: every such pair has the same chance to be among the sampled
+                seen += 1
+                if len(sample) < args.unrelated:
+                    sample.append(line)
+                else:
+                    j = rng.randrange(seen)
+                    if j < args.unrelated:
+                        sample[j] = line
+    if n_rows == 0:
+        die(f"{args.pairs}: no pairs; somalier relate wrote nothing")
+    with open(args.out, "w") as out:
+        out.write(header_line if header_line.endswith("\n") else header_line + "\n")
+        out.writelines(line if line.endswith("\n") else line + "\n" for line in kept + sample)
+    print("{} pairs read, {} in this task's scope: {} at the third degree or closer, {} of {} unrelated "
+          "sampled".format(n_rows, n_scope, len(kept), len(sample), seen))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1006,7 +1078,20 @@ def main(argv=None):
     p.add_argument("--out-prefix", required=True)
     p.set_defaults(func=cmd_cohort)
 
+    p = sub.add_parser("relate-block", help="the pairs the cohort needs, from the relate of two blocks")
+    p.add_argument("--pairs", required=True, help="somalier relate's pairs.tsv of both blocks")
+    p.add_argument("--block-a", required=True, help="the first block's samples, one per line")
+    p.add_argument("--block-b", required=True, help="the second block's samples, one per line")
+    p.add_argument("--within-a", action="store_true", help="also keep the pairs within the first block")
+    p.add_argument("--within-b", action="store_true", help="also keep the pairs within the second block")
+    p.add_argument("--unrelated", type=int, required=True, help="unrelated pairs to sample")
+    p.add_argument("--seed", type=int, required=True)
+    p.add_argument("--out", required=True)
+    p.set_defaults(func=cmd_relate_block)
+
     args = parser.parse_args(argv)
+    if getattr(args, "unrelated", 0) < 0:
+        parser.error("--unrelated must be 0 or more")
     if getattr(args, "extracts", None) and not args.sites:
         parser.error("--extracts needs --sites")
     if hasattr(args, "hom_cutoff") and not 0 < args.hom_cutoff < SOMALIER_MIN_AB:

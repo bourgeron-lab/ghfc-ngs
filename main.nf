@@ -721,6 +721,10 @@ def validateParams() {
             recordFailedRun("invalid sampleqc_hom_cutoff")
             exit 1, "ERROR: sampleqc_hom_cutoff '${params.sampleqc_hom_cutoff}' must be a number above 0 and below 0.3, where somalier's heterozygous sites start"
         }
+        if (!(params.sampleqc_relate_block_size.toString() ==~ /[0-9]+/ && params.sampleqc_relate_block_size.toString().toInteger() >= 2)) {
+            recordFailedRun("invalid sampleqc_relate_block_size")
+            exit 1, "ERROR: sampleqc_relate_block_size '${params.sampleqc_relate_block_size}' must be a whole number of 2 or more"
+        }
         def sampleqc_files = [somalier_sites: params.somalier_sites, ref: params.ref, 'ref .fai': "${params.ref}.fai"]
         def absent = sampleqc_files.findAll { _key, path -> !new File(path.toString()).exists() }
         if (absent) {

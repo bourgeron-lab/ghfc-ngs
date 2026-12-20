@@ -22,6 +22,10 @@ process SAMPLEQC_COHORT {
   its homozygous cutoff, as the families' does; the unrelated pairs of its pairs.tsv are the
   IBS0 yardstick a second-degree or closer pair across families is checked against.
 
+  A cohort of more than sampleqc_relate_block_size samples is related in blocks instead
+  (SAMPLEQC_RELATE_BLOCK): their kept pairs, concatenated, stand for relate's pairs.tsv, and
+  the HTML only says so, since no browser opens the pairs of such a cohort.
+
   The snapshot is the cohort's, all its families' rows: an added, removed or edited family
   changes it, and the plan then rebuilds these tables.
 
@@ -30,7 +34,9 @@ process SAMPLEQC_COHORT {
   cohort : val
     Cohort name
   extracts : path
-    Every .somalier file of the cohort
+    Every .somalier file of the cohort; none when it is related in blocks
+  block_pairs : path
+    The pairs each block pair kept, when it is related in blocks; none otherwise
   tables : path
     Every family's samples, pairs and flags tables
   snapshot : val
@@ -56,8 +62,8 @@ process SAMPLEQC_COHORT {
   label 'sampleqc_cohort'
 
   input:
-  tuple val(cohort), path(extracts, stageAs: 'extracts/*'), path(tables, stageAs: 'families/*'),
-        val(snapshot), path(sites), val(label), path(classify)
+  tuple val(cohort), path(extracts, stageAs: 'extracts/*'), path(block_pairs, stageAs: 'blocks/*'),
+        path(tables, stageAs: 'families/*'), val(snapshot), path(sites), val(label), path(classify)
 
   output:
   tuple val(cohort), path("${prefix}.samples.tsv"), path("${prefix}.pairs.tsv"), path("${prefix}.flags.tsv"),
@@ -65,18 +71,33 @@ process SAMPLEQC_COHORT {
 
   script:
   prefix = "${cohort}.${label}"
+  def n_blocks = block_pairs instanceof List ? block_pairs.size() : (block_pairs ? 1 : 0)
 
   """
   set -euo pipefail
 
   ${InputsSnapshot.decodeCommand(snapshot, "${prefix}.inputs.tsv")}
 
-  awk -F'\\t' -v OFS='\\t' '!/^#/ && \$6 == "yes" { print \$1, \$2, \$3, \$4, \$5, -9 }' ${prefix}.inputs.tsv > cohort.ped
-  # A list rather than the paths themselves, which a large cohort would take past ARG_MAX
-  find extracts -name '*.somalier' | sort > extracts.list
-  echo "${cohort}: somalier relate of \$(wc -l < extracts.list | tr -d ' ') extracts started at \$(date)"
-  SOMALIER_AB_HOM_CUTOFF=${params.sampleqc_hom_cutoff} somalier relate --sites ${sites} --ped cohort.ped -o relate extracts.list
-  mv relate.html ${prefix}.html
+  if [ ${n_blocks} -gt 0 ]; then
+    # Related in blocks: their kept pairs under one header
+    find blocks -name '*.pairs.tsv' | sort > blocks.list
+    if [ "\$(wc -l < blocks.list)" -ne ${n_blocks} ]; then
+      echo "ERROR: ${n_blocks} block pair tables expected, \$(wc -l < blocks.list | tr -d ' ') staged" >&2
+      exit 1
+    fi
+    head -n 1 "\$(head -n 1 blocks.list)" > relate.pairs.tsv
+    while read -r block; do tail -n +2 "\${block}"; done < blocks.list >> relate.pairs.tsv
+    n_samples=\$(awk -F'\\t' '!/^#/ && \$6 == "yes"' ${prefix}.inputs.tsv | wc -l | tr -d ' ')
+    printf '<html><body><p>%s: %s samples related by somalier in %s block pairs, too many for its interactive view. The pairs between families are in %s.pairs.tsv, those within a family in its own sample QC tables.</p></body></html>\\n' \\
+      "${cohort}" "\${n_samples}" "${n_blocks}" "${prefix}" > ${prefix}.html
+  else
+    awk -F'\\t' -v OFS='\\t' '!/^#/ && \$6 == "yes" { print \$1, \$2, \$3, \$4, \$5, -9 }' ${prefix}.inputs.tsv > cohort.ped
+    # A list rather than the paths themselves, which a large cohort would take past ARG_MAX
+    find extracts -name '*.somalier' | sort > extracts.list
+    echo "${cohort}: somalier relate of \$(wc -l < extracts.list | tr -d ' ') extracts started at \$(date)"
+    SOMALIER_AB_HOM_CUTOFF=${params.sampleqc_hom_cutoff} somalier relate --sites ${sites} --ped cohort.ped -o relate extracts.list
+    mv relate.html ${prefix}.html
+  fi
 
   python3 ${classify} cohort \\
       --cohort ${cohort} \\
