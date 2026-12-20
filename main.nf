@@ -1419,7 +1419,9 @@ workflow {
     }
 
     // Run WisecondorX predict if needed and allowed. After the svengers step, whose wave QC and
-    // wave tracks it reads for the samples whose coverage wave it divides out.
+    // wave tracks it reads for the samples whose coverage wave it divides out. Its predictions
+    // go to the genome QC too, for CNV_NOISY and CNV_FRAGMENTED.
+    wisecondorx_predicts = channel.empty()
     if ((analysis_plan.wisecondorx.needed.size() > 0 || 
          analysis_plan.wisecondorx.need_family_merge.any { k, v -> v == true } || 
          analysis_plan.wisecondorx.need_family_annotate.any { k, v -> v == true } || 
@@ -1468,6 +1470,8 @@ workflow {
             analysis_plan.wisecondorx.need_cohort_merge,
             pedigree_data.families
         )
+        wisecondorx_predicts = WISECONDORX.out.predict_results
+            .map { barcode, aberrations, statistics, _segments, _bins, _json -> tuple(barcode, aberrations, statistics) }
     }
 
     // The corrected coverage, after the svengers step whose wave tracks it may read, and the
@@ -1561,6 +1565,7 @@ workflow {
         GENOMEQC(
             all_available_crams,
             channels.existing_normalized_bcfs.mix(normalized_bcfs_output),
+            wisecondorx_predicts,
             analysis_plan.genomeqc
         )
         genomeqc_cohort_samples = GENOMEQC.out.cohort_tables
@@ -2274,6 +2279,7 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
                    units_needed: planBucket(), units_existing: planBucket(),
                    unmapped_needed: planBucket(), unmapped_existing: planBucket(),
                    chimeric_needed: planBucket(), chimeric_existing: planBucket(),
+                   wcx_existing: planBucket(), wcx_from_run: planBucket(),
                    family_existing: planBucket(), edited: planBucket(), need_cohort: false, cohort_edited: false,
                    snapshots: [:], cohort_snapshot: null],
         // needed/existing/no_cram are samples, by their three tables; need_family, family_existing and
@@ -3393,7 +3399,10 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
     // inputs snapshot - its pedigree rows and the TR BED - differs from the one on disk, or when
     // its BCF is called in this run or is newer than its table. The cohort's snapshot names its
     // samples and families, the sample information table and genomeqc_tables by checksum, so an
-    // edited table or new flag rules regather it, which is cheap.
+    // edited table or new flag rules regather it, which is cheap. It reads each sample's
+    // WisecondorX statistics and calls too (CNV_NOISY, CNV_FRAGMENTED): this run's for a sample
+    // the wisecondorx step predicts again, those on disk otherwise, and is regathered when one is
+    // predicted in this run or one on disk is newer than its flags table.
     if ('genomeqc' in RunContext.steps) {
         def gq = plan.genomeqc
         def label = params.genomeqc_label.toString()
@@ -3475,17 +3484,35 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
             def info_key = params.genomeqc_sample_info ?
                 (CohortState.sha256(params.genomeqc_sample_info.toString()) ?: 'missing').take(16) : 'none'
             def rules_key = CohortState.sha256("${projectDir}/modules/genomeqc/scripts/genomeqc_tables".toString()).take(16)
+            def cohort_prefix = "${params.data}/cohorts/${params.cohort_name}/qc/${params.cohort_name}.${label}"
+            def flags_time = new File("${cohort_prefix}.flags.tsv").lastModified()
+            def wcx_run = 'wisecondorx' in RunContext.steps ? (plan.wisecondorx.need_predict as Set) : ([] as Set)
+            def wcx_newer = false
+            all_samples.each { barcode ->
+                if (barcode in wcx_run) {
+                    gq.wcx_from_run.add(barcode)
+                    return
+                }
+                def wcx_dir = "${Sharding.getSampleDir(params.data, barcode)}/svs/wisecondorx"
+                def stats = new File("${wcx_dir}/${barcode}_statistics.txt")
+                // Present, as the run's own are: a WisecondorX file is never empty, a stub's is
+                if (stats.exists() && new File("${wcx_dir}/${barcode}_aberrations.bed").exists()) {
+                    gq.wcx_existing.add(barcode)
+                    wcx_newer = wcx_newer || stats.lastModified() > flags_time
+                }
+            }
             def cohort_rows = all_samples.collect { barcode -> ['sample', barcode.toString()] }.sort() +
+                ((gq.wcx_existing + gq.wcx_from_run) as List).collect { barcode -> ['wisecondorx', barcode.toString()] }.sort() +
                 (gq.snapshots.keySet() as List).collect { fid -> ['family', fid.toString()] }.sort()
             gq.cohort_snapshot = InputsSnapshot.render([step: 'genomeqc', label: label, cohort: params.cohort_name.toString(),
                                                         tr_bed: tr_name, sample_info: info_key, rules: rules_key],
                                                        cohort_rows)
-            def cohort_prefix = "${params.data}/cohorts/${params.cohort_name}/qc/${params.cohort_name}.${label}"
             def cohort_exist = ['samples', 'flags'].every { kind -> new File("${cohort_prefix}.${kind}.tsv").length() > 0 }
             def cohort_same = InputsSnapshot.matches("${cohort_prefix}.inputs.tsv", gq.cohort_snapshot)
             gq.cohort_edited = cohort_exist && new File("${cohort_prefix}.inputs.tsv").exists() && !cohort_same
             gq.need_cohort = !cohort_exist || !cohort_same || gq.needed.size() > 0 || gq.need_family.size() > 0 ||
-                gq.units_needed.size() > 0 || gq.unmapped_needed.size() > 0 || gq.chimeric_needed.size() > 0
+                gq.units_needed.size() > 0 || gq.unmapped_needed.size() > 0 || gq.chimeric_needed.size() > 0 ||
+                gq.wcx_from_run.size() > 0 || wcx_newer
         }
     }
 

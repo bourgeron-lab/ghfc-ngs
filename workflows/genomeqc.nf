@@ -7,7 +7,8 @@
  * Reads its chimeric pairs (mates on two chromosomes) from its chr20 stats
  * Profiles each family member's SNVs and indels from the family BCF
  * Gathers them for the cohort, gives each sample its seq_class (read length, PCR) and platform,
- * and flags the cell lines and the outliers of their class
+ * and flags the cell lines and the outliers of their class, and the samples whose WisecondorX
+ * calls are too noisy or fragmented to trust (from this run's predictions, or those on disk)
  *
  * A sample is measured once, when its table is missing, and its units read once, when their
  * table is missing, so the samples measured before the units existed get them alone; the same
@@ -30,6 +31,7 @@ workflow GENOMEQC {
     take:
     cram_files        // channel: [barcode, cram, crai] - existing and newly aligned CRAMs
     norm_bcfs         // channel: [fid, bcf, csi] - existing and newly called family BCFs
+    wcx_predicts      // channel: [barcode, aberrations, statistics] - this run's WisecondorX predictions
     gq                // map: the plan's genomeqc entry; see createAnalysisPlan
 
     main:
@@ -105,6 +107,8 @@ workflow GENOMEQC {
         def all_units = ((gq.units_existing + gq.units_needed) as Set).intersect(all_samples)
         def all_unmapped = ((gq.unmapped_existing + gq.unmapped_needed) as Set).intersect(all_samples)
         def all_chimeric = ((gq.chimeric_existing + gq.chimeric_needed) as Set).intersect(all_samples)
+        // WisecondorX's files for the samples that have them: this run's, else those on disk
+        def all_wcx = ((gq.wcx_existing + gq.wcx_from_run) as Set).intersect(all_samples)
         def all_families = gq.snapshots.keySet()
         def pedigree = file(RunContext.state.pedigree_file.toString())
 
@@ -129,6 +133,11 @@ workflow GENOMEQC {
                 .map { barcode, chimeric -> tuple('chimeric', barcode, [chimeric]) })
             .concat(channel.fromList((all_chimeric - gq.chimeric_needed).collect { barcode ->
                 tuple('chimeric', barcode, [genomeqcChimericTable(barcode)]) }))
+            .concat(wcx_predicts
+                .filter { barcode, _aberrations, _statistics -> barcode in all_wcx }
+                .map { barcode, aberrations, statistics -> tuple('wisecondorx', barcode, [aberrations, statistics]) })
+            .concat(channel.fromList((all_wcx - gq.wcx_from_run).collect { barcode ->
+                tuple('wisecondorx', barcode, genomeqcWisecondorxFiles(barcode)) }))
             .concat(new_family_tables
                 .map { fid, variants, _inputs -> tuple('family', fid, [variants]) })
             .concat(channel.fromList((all_families - gq.need_family).collect { fid ->
@@ -138,7 +147,8 @@ workflow GENOMEQC {
                 def missing = (all_samples - genomeqcIdsOf(rows, 'sample')) + (all_families - genomeqcIdsOf(rows, 'family')) +
                     (all_units - genomeqcIdsOf(rows, 'units')).collect { barcode -> "${barcode} (units)".toString() } +
                     (all_unmapped - genomeqcIdsOf(rows, 'unmapped')).collect { barcode -> "${barcode} (unmapped)".toString() } +
-                    (all_chimeric - genomeqcIdsOf(rows, 'chimeric')).collect { barcode -> "${barcode} (chimeric)".toString() }
+                    (all_chimeric - genomeqcIdsOf(rows, 'chimeric')).collect { barcode -> "${barcode} (chimeric)".toString() } +
+                    (all_wcx - genomeqcIdsOf(rows, 'wisecondorx')).collect { barcode -> "${barcode} (wisecondorx)".toString() }
                 if (missing) {
                     log.warn "Skipping the cohort's genome QC: nothing for ${missing.sort().take(20).join(', ')}${missing.size() > 20 ? ' and others' : ''}"
                     return false
@@ -152,6 +162,7 @@ workflow GENOMEQC {
                       rows.findAll { row -> row[0] == 'units' }.collectMany { row -> row[2] },
                       rows.findAll { row -> row[0] == 'unmapped' }.collectMany { row -> row[2] },
                       rows.findAll { row -> row[0] == 'chimeric' }.collectMany { row -> row[2] },
+                      rows.findAll { row -> row[0] == 'wisecondorx' }.collectMany { row -> row[2] },
                       pedigree, sample_info, gq.cohort_snapshot, label, tables_script)
             }
 
@@ -189,6 +200,12 @@ def genomeqcChimericTable(barcode) {
 
 def genomeqcStatsFile(barcode) {
     return file("${Sharding.getSampleDir(params.data, barcode)}/qc/genomeqc/${barcode}.${params.genomeqc_label}.stats.txt")
+}
+
+// The aberrations and statistics the wisecondorx step writes for a sample
+def genomeqcWisecondorxFiles(barcode) {
+    def dir = "${Sharding.getSampleDir(params.data, barcode)}/svs/wisecondorx"
+    return [file("${dir}/${barcode}_aberrations.bed"), file("${dir}/${barcode}_statistics.txt")]
 }
 
 def genomeqcFamilyTable(fid) {

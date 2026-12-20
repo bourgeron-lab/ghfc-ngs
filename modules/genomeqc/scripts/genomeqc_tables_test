@@ -39,6 +39,9 @@
 #     supplementary alignments from a chr20 samtools stats, their shares, an error without mapped
 #     reads; CHIMERIC_EXCESS within the class and platform, not under 1.5 times the median, '.'
 #     without a table;
+#   - wisecondorx: the median segment variance, number of calls and Mb called from each sample's
+#     WisecondorX files, '.' without both; CNV_NOISY over 0.09 and CNV_FRAGMENTED over 5,000
+#     calls, neither at the limits;
 #   - LOW_GQ_HET_EXCESS on 80 genomes whose share follows heterozygotes, depth (a U) and platform
 #     (issue #69): the fit follows depth and platform, no flag for a 70x genome whose share its
 #     depth gives, nor for 1.2 times the fit (many MADs, under 25%), nor for few heterozygotes; a
@@ -57,7 +60,7 @@ for tool in python3 bcftools bgzip; do
 done
 
 python3 - "${script}" <<'EOF'
-import csv, subprocess, sys
+import csv, os, subprocess, sys
 
 script = sys.argv[1]
 failures = []
@@ -522,6 +525,45 @@ check("no CHIMERIC_EXCESS under 1.5 times the median", cout["CN91"]["flags"], ".
 check("CHIMERIC_EXCESS at 1.6 times", cout["CH90"]["flags"], "CHIMERIC_EXCESS")
 check("no chimeric table: '.'", (cout["CH91"]["diff_chrom_share"], cout["CH91"]["flags"]), (".", "."))
 check("no other genome flagged", sorted(s for s, r in cout.items() if r["flags"] != "."), ["CH90", "CN90"])
+
+# --- WisecondorX: CNV_NOISY and CNV_FRAGMENTED ---------------------------------------------------
+os.makedirs("wcx", exist_ok=True)
+
+
+def wcx_files(sample, variance, calls, length=10000, stats=True, aberrations=True):
+    if stats:
+        with open(f"wcx/{sample}_statistics.txt", "w") as fh:
+            fh.write("chr\tratio.mean\tratio.median\tzscore\n1\t0.0\t0.0\t0.1\n")
+            fh.write("Standard deviation of the ratios per chromosome: 0.0033\n")
+            fh.write(f"Median segment variance per bin (doi: 10.1093/nar/gky1263): {variance}\n")
+            fh.write("Copy number profile abnormality (CPA) score (doi: 10.1186/s13073-020-00735-4): 0.1\n")
+    if aberrations:
+        with open(f"wcx/{sample}_aberrations.bed", "w") as fh:
+            fh.write("chr\tstart\tend\tratio\tzscore\ttype\tsource\n")
+            for i in range(calls):
+                fh.write(f"1\t{i * 20000 + 1}\t{i * 20000 + 1 + length}\t0.5\t6.0\tprimary\tgain\n")
+
+
+wspec = {"W00": (0.016, 18), "W01": (0.19, 646), "W02": (0.03, 6000), "W03": (0.09, 5000)}
+wpaths = []
+for s in list(wspec) + ["W04", "W05"]:
+    path = f"{s}.tsv"
+    open(path, "w").write("sample\tread_length\tchr20_depth\n" + f"{s}\t151\t35\n")
+    wpaths.append(path)
+for s, (variance, calls) in wspec.items():
+    wcx_files(s, variance, calls)
+wcx_files("W04", 0.19, 646, aberrations=False)   # statistics without calls: not read
+run("cohort", "--samples", *wpaths, "--wisecondorx", "wcx", "--out-prefix", "W")
+wout = {r["sample"]: r for r in rows("W.samples.tsv")}
+check("CNV columns in samples.tsv", (wout["W01"]["cnv_segment_variance"], wout["W01"]["cnv_calls"],
+                                     wout["W01"]["cnv_called_mb"]), ("0.19000", "646", "6.46"))
+check("CNV_NOISY over the segment variance limit", wout["W01"]["flags"], "CNV_NOISY")
+check("CNV_FRAGMENTED over the call limit", wout["W02"]["flags"], "CNV_FRAGMENTED")
+check("no CNV flag at the limits", (wout["W00"]["flags"], wout["W03"]["flags"]), (".", "."))
+check("no CNV columns without both files", [wout[s]["cnv_calls"] for s in ("W04", "W05")], [".", "."])
+wflags = {(r["sample"], r["flag"]): r["evidence"] for r in rows("W.flags.tsv")}
+check("CNV_NOISY evidence", wflags[("W01", "CNV_NOISY")].startswith("median segment variance per bin 0.190, over 0.09; "
+                                                                      "646 WisecondorX calls over 6.46 Mb"), True)
 
 if failures:
     print("\n".join(failures))
