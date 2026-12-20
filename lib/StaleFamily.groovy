@@ -242,4 +242,26 @@ class StaleFamily {
         if (!wombatConfigNames) return []
         return wombatConfigNames.collect { it?.toString()?.replaceAll(/\.ya?ml$/, '') }.findAll { it }
     }
+
+    /**
+     * The state record's stale_families block: the families with stale outputs once any clean
+     * has run, so a tool can tell before the next run whether --clean_stale_families or
+     * --clean_ploidy_stale_families has anything to do.
+     *
+     *  - pedigree: the plan's pedigree_drift (STALE FAMILY OUTPUTS);
+     *  - ploidy: its ploidy_stale (PLOIDY-STALE FAMILY OUTPUTS), null when the run did not look,
+     *    which it does only with deepvariant_family in steps.
+     *
+     * Each is [count, families: the first `cap` by ID, truncated: true only when capped]: nearly
+     * every family of a cohort can be ploidy-stale.
+     */
+    static Map stateRecord(Map pedigreeDrift, Map ploidyStale, int cap = 50) {
+        def entry = { Map stale ->
+            def ids = ((stale ?: [:]).keySet().collect { it.toString() }).sort()
+            def out = [count: ids.size(), families: ids.take(cap)]
+            if (ids.size() > cap) out.truncated = true
+            return out
+        }
+        return [pedigree: entry(pedigreeDrift), ploidy: ploidyStale == null ? null : entry(ploidyStale)]
+    }
 }
