@@ -41,6 +41,9 @@
 #                   raised above it: only FAM01's MEI joint call (without BC003) and the MEI cohort
 #                   files are redone, and both name BC003 in their inputs.tsv; then, without the
 #                   threshold, the same two are redone with BC003 back.
+#   7e. sampleqcblocks - sampleqc alone with sampleqc_relate_block_size: 2, after the cohort's
+#                   tables are taken away: its 5 samples are related in 3 block pairs, then
+#                   the cohort tables are made from their pairs.
 #   8. conflict   - the same again, after another cohort, OTHER, lists FAM01 with BC003's father
 #                   and has last written FAM01's pedigree file and joint call: FAM01 is held, so
 #                   nothing family-level runs for it and its pedigree file is left as OTHER wrote
@@ -235,6 +238,8 @@ expect_refusal svengers_no_cache "holds no 1000 bp reference track cache" "${v[0
     'svengers_label: "svengers_stub"' "svengers_resources: \"${fixture}/refs\""
 expect_refusal sampleqc_bad_label "sampleqc_label 'sqc/stub' may only hold" "${v[0]}" 'steps: ["sampleqc"]' \
     'sampleqc_label: "sqc/stub"'
+expect_refusal sampleqc_bad_block "sampleqc_relate_block_size '1' must be a whole number of 2 or more" "${v[0]}" \
+    'steps: ["sampleqc"]' 'sampleqc_label: "sqc_stub"' 'sampleqc_relate_block_size: 1'
 expect_refusal sampleqc_no_sites "the 'sampleqc' step cannot find somalier_sites" "${v[0]}" 'steps: ["sampleqc"]' \
     'sampleqc_label: "sqc_stub"' "somalier_sites: \"${fixture}/refs/absent.vcf.gz\""
 expect_refusal upd_bad_label "upd_label 'upd/stub' may only hold" "${v[0]}" 'steps: ["upd"]' 'upd_label: "upd/stub"'
@@ -761,6 +766,25 @@ if grep -q 'chimeric_excluded' "${fam01_mei}" || grep -qx 'BC003' "${cohort_mei}
 else
     echo "  ok    meichimeric_back: BC003 back in FAM01's and the cohort's MEI files"
 fi
+
+# --- 7e. a cohort related in blocks ------------------------------------------------------------
+
+# With blocks of 2, the cohort's sample QC relates each pair of blocks in its own task and
+# gathers their pairs; its tables are taken away so that it is redone
+rm -f "${data}/cohorts/STUB/qc/STUB.sqc_stub.samples.tsv"
+file=$(params sampleqcblocks "${valid_scenario[0]}" 'steps: ["sampleqc"]' 'sampleqc_label: "sqc_stub"' \
+    'sampleqc_relate_block_size: 2')
+stub_pass sampleqcblocks
+
+if ! grep -qF "Sample QC: the cohort's 5 samples are related in 3 blocks of up to 2, 3 block pairs" "${out}/sampleqcblocks.out"; then
+    echo "  FAIL  sampleqcblocks: the run does not report 5 samples in 3 blocks"; fail=1
+elif [[ "$(grep -c '^SAMPLEQC:SAMPLEQC_RELATE_BLOCK ' "${out}/sampleqcblocks.tasks.txt")" != 3 ]] || \
+        ! grep -qxF 'SAMPLEQC:SAMPLEQC_COHORT (STUB)' "${out}/sampleqcblocks.tasks.txt"; then
+    echo "  FAIL  sampleqcblocks: not 3 block pairs and the cohort tables"; fail=1
+else
+    echo "  ok    sampleqcblocks: 5 samples related in 3 block pairs, then the cohort tables"
+fi
+
 # The passes after run on the parameters of the one before
 file=${before_file}
 

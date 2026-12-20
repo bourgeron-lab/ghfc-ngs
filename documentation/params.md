@@ -101,7 +101,7 @@ The example files are full of `""`, and it means three different things:
 
 ## Every key, A to Z
 
-107 keys are read by the code; 24 more are in circulation and do nothing. Everything either
+108 keys are read by the code; 24 more are in circulation and do nothing. Everything either
 program can see is in this table. A key that is not here is not read by anything.
 
 **Scope** says whose decision a key is. The cohorts of a data directory share one `samples/` and
@@ -219,6 +219,7 @@ The run warns when it finds otherwise ([Parameters two cohorts disagree on](#par
 | `sambamba` ✗ | never — samtools sorts | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
 | `samblaster` | `alignment` | [Alignment tools and coverage](#alignment-tools-and-coverage) | project |
 | `sampleqc_hom_cutoff` | `sampleqc` | [Sample QC](#sample-qc) | project |
+| `sampleqc_relate_block_size` | `sampleqc`, cohorts of more samples | [Sample QC](#sample-qc) | project |
 | `sampleqc_label` 📄 | `sampleqc` — **required**; `denovo`, to find the cohort's flags; `genomeqc`, which refuses the same label | [Sample QC](#sample-qc) | project |
 | `samtools` | `alignment` | [Alignment tools and coverage](#alignment-tools-and-coverage) | project |
 | `scratch` ✗ | never — alignment keeps its temporaries in the task's work directory | [**Inert — does nothing**](#keys-that-look-live-but-are-inert) | – |
@@ -1129,6 +1130,7 @@ Per sample only for now: filtering, the family and cohort stages and the export 
 | `somalier_sites` | file | `""` | somalier's sites VCF for `ref`: for GRCh38, `sites.hg38.vcf.gz` from somalier's README (17,384 autosomal SNPs, 365 on chrX, 17 on chrY). **Required** by `sampleqc`. |
 | `sampleqc_label` 📄 | string | `""` | Label for the extracts and tables in every output file name. **Required** by `sampleqc`. Letters, digits, `.`, `_` and `-` only. One label per sites file, e.g. `somalier_hg38`. |
 | `sampleqc_hom_cutoff` | number | `0.1` | `somalier relate` calls a site homozygous when its alternate allele fraction is below this, or above 1 minus it (somalier's `SOMALIER_AB_HOM_CUTOFF`, 0.01 by default). Above 0 and below 0.3, where hets start. Changing it redoes every family and the cohort. |
+| `sampleqc_relate_block_size` | integer | `10000` | A cohort of more samples with an extract is related in blocks of at most this many, one task (`SAMPLEQC_RELATE_BLOCK`) per pair of blocks, instead of one `somalier relate` of every sample: that holds four n x n tables of counts, about 160 GB for 142,000 samples. 2 or more. No WGS cohort reaches it; changing it does not redo the cohort tables. |
 
 The step is report-only: nothing downstream reads its flags. Read the `flags.tsv` tables, fix the
 pedigree, and the next run redoes the families that changed.
@@ -1139,6 +1141,7 @@ pedigree, and the next run redoes the families that changed.
   - `samples.tsv` has one row per member, with the pedigree sex, the inferred sex and karyotype, the X and Y copy numbers (from the cnv_coverage JSON when there is one, from somalier's depth otherwise), the X heterozygosity, the depth, the het/hom-alt ratio, the CHARR contamination estimate with the sites it used and somalier's own, the trio's Mendelian error rate, and the flags it carries.
   - `flags.tsv` has one row per flag: `level, family_id, sample_a, sample_b, flag, severity, evidence`.
 - **Per cohort:** `cohorts/<cohort_name>/qc/<cohort_name>.<label>.{samples,pairs,flags,inputs}.tsv` and `.html`. These are the family tables concatenated, plus the pairs of different families related at the third degree or closer (but those of a sample with CHARR of 0.05 or more) and the cohort-level flags. The HTML is somalier's interactive plot of every pair.
+- **Cohorts of more than `sampleqc_relate_block_size` samples** (SPARK's exomes) are related in blocks: the samples, sorted, in near-equal blocks of at most that many, and each pair of blocks one `somalier relate`, with the same homozygous cutoff. Each task keeps, as somalier writes them, the pairs with one sample in each block (and those within a block, from the one task told to keep them, so every pair is kept once) at the third degree or closer, and a seeded random sample of clearly unrelated pairs, 200,000 over all tasks, for the IBS0 yardstick. The kinships are the same as one relate's; only the HTML is lost, replaced by a page that says so. The cohort tables wait for every block pair, and are not written if one fails. For 142,358 samples: 15 blocks of 9,491 at most, 105 tasks of about 19,000 samples each, given 16 GB.
 - **Genotypes.** somalier relate calls a site at depth 7 or more: het when the alternate allele fraction is within 0.3-0.7, homozygous when it is below `sampleqc_hom_cutoff` or above 1 minus it, unknown otherwise. With somalier's own 0.01, a single stray read at 40x loses a homozygous site; the fewer a sample keeps, the fewer opposite homozygotes it shows and the higher its kinship with everyone, so noise and contamination read as relatedness. On a 2,672-sample cohort it made 142,000 cross-family pairs third-degree relatives; at 0.1, the unrelated pairs centre on 0, and the third degree is reached only by contaminated samples and by about 120 pairs of admixed ones.
 - **Relationship classes** (KING): duplicate/MZ above 0.354; first degree 0.177-0.354, parent-offspring when IBS0/IBS2 is below 0.01 and full siblings otherwise; second degree 0.0884-0.177; third degree 0.0442-0.0884; unrelated below. A pair with fewer than 2,000 sites called in both is `low_confidence` and is never flagged.
 - **Missing parents.** A parent written `0` is one not in the pedigree, not someone else: the expected kinship is the least the pair can have. A pair observed more distant than expected contradicts the pedigree; one observed closer is related beyond what it records (`RELATED_BEYOND_PEDIGREE`, `CONSANGUINITY`), unless they are first-degree relatives who both have both parents recorded. Siblings who share one recorded parent, the other missing for either, may be full or half siblings.
