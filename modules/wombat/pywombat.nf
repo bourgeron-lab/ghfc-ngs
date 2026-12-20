@@ -16,14 +16,14 @@ process PYWOMBAT {
     tuple val(fid), path(annotated_parquet), val(pedigree), path(wombat_config), val(wombat_config_name), val(vep_config_name), path(norm_bcf), path(norm_csi), val(snapshot)
 
     output:
-    tuple val(fid), val(wombat_config_name), path("${fid}.rare.${vep_config_name}.annotated.${wombat_config_name}.tsv"), emit: table
-    path("inputs/${fid}.rare.${vep_config_name}.annotated.${wombat_config_name}.inputs.tsv"), emit: inputs
+    tuple val(fid), val(wombat_config_name), path("${fid}.${SplitLabel.rare(params)}.${vep_config_name}.annotated.${wombat_config_name}.tsv"), emit: table
+    path("inputs/${fid}.${SplitLabel.rare(params)}.${vep_config_name}.annotated.${wombat_config_name}.inputs.tsv"), emit: inputs
 
     script:
     """
     ${InputsSnapshot.decodeCommand(pedigree, "${fid}.pedigree.tsv")}
     mkdir -p inputs
-    ${InputsSnapshot.decodeCommand(snapshot, "inputs/${fid}.rare.${vep_config_name}.annotated.${wombat_config_name}.inputs.tsv")}
+    ${InputsSnapshot.decodeCommand(snapshot, "inputs/${fid}.${SplitLabel.rare(params)}.${vep_config_name}.annotated.${wombat_config_name}.inputs.tsv")}
     echo "===="
     echo wombat filter ${annotated_parquet} -p ${fid}.pedigree.tsv -F ${wombat_config} --bcf ${norm_bcf} --fasta ${params.ref}
     echo "===="
@@ -41,7 +41,7 @@ process PYWOMBAT {
     stub:
     """
     mkdir -p inputs
-    ${InputsSnapshot.decodeCommand(snapshot, "inputs/${fid}.rare.${vep_config_name}.annotated.${wombat_config_name}.inputs.tsv")}
-    touch ${fid}.rare.${vep_config_name}.annotated.${wombat_config_name}.tsv
+    ${InputsSnapshot.decodeCommand(snapshot, "inputs/${fid}.${SplitLabel.rare(params)}.${vep_config_name}.annotated.${wombat_config_name}.inputs.tsv")}
+    touch ${fid}.${SplitLabel.rare(params)}.${vep_config_name}.annotated.${wombat_config_name}.tsv
     """
 }

@@ -334,6 +334,9 @@ def buildStateRecord(Map opts) {
         // Null when no clean was asked for, or when the run died before it could run - the
         // same "this was not measured" convention the blocks above use
         stale_family_clean: RunContext.state.stale_family_clean,
+        // The rare/common split the annotation step used: label (null for none), field,
+        // threshold and gnomad_file. Null when the run had no annotation step
+        gnomad_split: RunContext.state.gnomad_split,
         // The families whose outputs are stale once any clean has run: what the next run's
         // --clean_stale_families and --clean_ploidy_stale_families would have to do. Null when
         // no plan was built; its ploidy half null when the run did not look (no deepvariant_family)
@@ -836,6 +839,44 @@ def validateParams() {
             // Not an error: the tables on disk are read as they are, but nothing will refresh them
             log.warn "denovo_wombat_config '${params.denovo_wombat_config}' is not in wombat_config_list: the de novo step reads the Wombat tables on disk, and none is made again"
         }
+    }
+
+    // The annotation step's rare/common split. Its label is part of every file from the split
+    // down (lib/SplitLabel.groovy); the split it stands for is bound to it in
+    // families/annotation_splits.tsv the first time it is used, and a run asking that label
+    // for another field or threshold is refused: the families already split would keep the
+    // old split without notice.
+    if ('annotation' in RunContext.steps) {
+        def label_problem = SplitLabel.problem(params.gnomad_split_label)
+        if (label_problem) {
+            recordFailedRun("invalid gnomad_split_label")
+            exit 1, "ERROR: ${label_problem}"
+        }
+        def missing_split_params = ['gnomad_file', 'gnomad_filter_field', 'gnomad_filter_threshold'].findAll { key -> !params[key] }
+        if (missing_split_params) {
+            recordFailedRun("annotation step is missing ${missing_split_params.join(', ')}")
+            exit 1, "ERROR: the 'annotation' step requires ${missing_split_params.join(', ')} to be set"
+        }
+        def split_label = (params.gnomad_split_label ?: '').toString()
+        def split_record = new File("${params.data}/families/${SplitLabel.RECORD_NAME}")
+        def recorded = SplitLabel.find(SplitLabel.readRecord(split_record), split_label)
+        def split_conflict = SplitLabel.conflict(recorded, params.gnomad_filter_field, params.gnomad_filter_threshold)
+        if (split_conflict) {
+            recordFailedRun("the rare/common split differs from the one recorded for its label")
+            exit 1, "ERROR: ${split_conflict} (${split_record})"
+        }
+        if (recorded == null && !isRehearsalRun()) {
+            if (!split_record.exists()) {
+                split_record.parentFile.mkdirs()
+                split_record.text = SplitLabel.recordHeader() + '\n'
+            }
+            split_record << SplitLabel.recordLine(split_label, params.gnomad_filter_field, params.gnomad_filter_threshold,
+                                                  params.gnomad_file, isoTimestamp(new Date()), params.cohort_name) + '\n'
+            log.info "Recorded the rare/common split ${split_label ?: '(unlabelled)'} = ${params.gnomad_filter_field} < ${params.gnomad_filter_threshold} in ${split_record}"
+        }
+        RunContext.state.gnomad_split = [label: split_label ?: null, field: params.gnomad_filter_field.toString(),
+                                         threshold: params.gnomad_filter_threshold.toString(),
+                                         gnomad_file: params.gnomad_file.toString()]
     }
 
     // deepvariant_sample calls chrX and chrY haploid outside GRCh38's PARs (a BED of the
@@ -1617,7 +1658,7 @@ workflow {
         wombat_parquets_for_extractor = Channel.fromList(analysis_plan.wombat.need_bcf2parquet
             .findAll { _fid, missing -> missing == false }
             .collect { fid, _missing ->
-                tuple(fid, file("${Sharding.getFamilyDir(params.data, fid)}/wombat/${fid}.rare.${params.vep_config_name}.annotated.parquet"))
+                tuple(fid, file("${Sharding.getFamilyDir(params.data, fid)}/wombat/${fid}.${SplitLabel.rare(params)}.${params.vep_config_name}.annotated.parquet"))
             })
         
         // Create channel for gVCFs (for PROCESS_IND_GVCF)
@@ -2435,16 +2476,16 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
     // Note: {FID}.gnomad.bcf is intermediate and not published
     families.each { fid ->
         def fam_dir = Sharding.getFamilyDir(params.data, fid)
-        def rare_vcf_path = "${fam_dir}/vcfs/${fid}.rare.vcf.gz"
-        def rare_tbi_path = "${fam_dir}/vcfs/${fid}.rare.vcf.gz.tbi"
-        def common_bcf_path = "${fam_dir}/vcfs/${fid}.common.bcf"
-        def common_csi_path = "${fam_dir}/vcfs/${fid}.common.bcf.csi"
-        def common_gt_bcf_path = "${fam_dir}/vcfs/${fid}.common_gt.bcf"
-        def common_gt_csi_path = "${fam_dir}/vcfs/${fid}.common_gt.bcf.csi"
-        def vep_vcf_path = "${fam_dir}/vcfs/${fid}.rare.${params.vep_config_name}.vcf.gz"
-        def vep_tbi_path = "${fam_dir}/vcfs/${fid}.rare.${params.vep_config_name}.vcf.gz.tbi"
-        def annotated_bcf_path = "${fam_dir}/vcfs/${fid}.rare.${params.vep_config_name}.annotated.bcf"
-        def annotated_csi_path = "${fam_dir}/vcfs/${fid}.rare.${params.vep_config_name}.annotated.bcf.csi"
+        def rare_vcf_path = "${fam_dir}/vcfs/${fid}.${SplitLabel.rare(params)}.vcf.gz"
+        def rare_tbi_path = "${fam_dir}/vcfs/${fid}.${SplitLabel.rare(params)}.vcf.gz.tbi"
+        def common_bcf_path = "${fam_dir}/vcfs/${fid}.${SplitLabel.common(params)}.bcf"
+        def common_csi_path = "${fam_dir}/vcfs/${fid}.${SplitLabel.common(params)}.bcf.csi"
+        def common_gt_bcf_path = "${fam_dir}/vcfs/${fid}.${SplitLabel.commonGt(params)}.bcf"
+        def common_gt_csi_path = "${fam_dir}/vcfs/${fid}.${SplitLabel.commonGt(params)}.bcf.csi"
+        def vep_vcf_path = "${fam_dir}/vcfs/${fid}.${SplitLabel.rare(params)}.${params.vep_config_name}.vcf.gz"
+        def vep_tbi_path = "${fam_dir}/vcfs/${fid}.${SplitLabel.rare(params)}.${params.vep_config_name}.vcf.gz.tbi"
+        def annotated_bcf_path = "${fam_dir}/vcfs/${fid}.${SplitLabel.rare(params)}.${params.vep_config_name}.annotated.bcf"
+        def annotated_csi_path = "${fam_dir}/vcfs/${fid}.${SplitLabel.rare(params)}.${params.vep_config_name}.annotated.bcf.csi"
         
         if (new File(rare_vcf_path).exists() && new File(rare_tbi_path).exists() &&
             new File(common_bcf_path).exists() && new File(common_csi_path).exists() &&
@@ -2463,8 +2504,8 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
     // Check the existing cohort common BCF. Like the ancestry, roh and expansionhunter cohort
     // tables, it is merged again whenever a family's common BCF is (re)built in this run: one
     // that exists would otherwise go on lacking every family added or re-called since.
-    def cohort_bcf_path = "${params.data}/cohorts/${params.cohort_name}/vcfs/${params.cohort_name}.common_gt.bcf"
-    def cohort_csi_path = "${params.data}/cohorts/${params.cohort_name}/vcfs/${params.cohort_name}.common_gt.bcf.csi"
+    def cohort_bcf_path = "${params.data}/cohorts/${params.cohort_name}/vcfs/${params.cohort_name}.${SplitLabel.commonGt(params)}.bcf"
+    def cohort_csi_path = "${params.data}/cohorts/${params.cohort_name}/vcfs/${params.cohort_name}.${SplitLabel.commonGt(params)}.bcf.csi"
 
     def cohort_bcf_exists = new File(cohort_bcf_path).exists() && new File(cohort_csi_path).exists()
     def families_with_common_bcfs = plan.annotation.existing.size() + plan.annotation.needed.size()
@@ -3721,7 +3762,7 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
     families.each { fid ->
         def fam_dir = Sharding.getFamilyDir(params.data, fid)
         // Check if BCF2PARQUET output exists
-        def bcf2parquet_output_path = "${fam_dir}/wombat/${fid}.rare.${params.vep_config_name}.annotated.parquet"
+        def bcf2parquet_output_path = "${fam_dir}/wombat/${fid}.${SplitLabel.rare(params)}.${params.vep_config_name}.annotated.parquet"
         def bcf2parquet_exists = new File(bcf2parquet_output_path).exists()
 
         def rows = cohort_family_rows[fid] ?: []
@@ -3736,7 +3777,7 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         if (params.wombat_config_list && !params.wombat_config_list.isEmpty() && bcf2parquet_exists) {
             def tables = params.wombat_config_list.collect { config_file ->
                 def config_name = config_file.replaceAll(/\.ya?ml$/, '')
-                def prefix = "${fid}.rare.${params.vep_config_name}.annotated.${config_name}"
+                def prefix = "${fid}.${SplitLabel.rare(params)}.${params.vep_config_name}.annotated.${config_name}"
                 def inputs_path = "${fam_dir}/wombat/inputs/${prefix}.inputs.tsv"
                 [exists: new File("${fam_dir}/wombat/${prefix}.tsv").exists(),
                  same: FamilyPedigree.wombatTableCurrent(new File(inputs_path).exists(), InputsSnapshot.matches(inputs_path, snapshot),
@@ -3767,7 +3808,7 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
     // Parquet copy is missing: a table merged before the copies were written gets one.
     (params.wombat_config_list ?: []).each { config_file ->
         def config_name = config_file.replaceAll(/\.ya?ml$/, '')
-        def cohort_wombat_path = "${params.data}/cohorts/${params.cohort_name}/wombat/${params.cohort_name}.rare.${params.vep_config_name}.annotated.${config_name}.results.tsv"
+        def cohort_wombat_path = "${params.data}/cohorts/${params.cohort_name}/wombat/${params.cohort_name}.${SplitLabel.rare(params)}.${params.vep_config_name}.annotated.${config_name}.results.tsv"
         def cohort_wombat_parquet = cohort_wombat_path.replaceAll(/\.tsv$/, '.parquet')
         plan.wombat_cohort.need_merges[config_name] = !new File(cohort_wombat_path).exists() ||
             !new File(cohort_wombat_parquet).exists() ||
@@ -3817,7 +3858,7 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
                 return
             }
             def fam_dir = Sharding.getFamilyDir(params.data, fid)
-            def table = new File("${fam_dir}/wombat/${fid}.rare.${params.vep_config_name}.annotated.${config_name}.tsv")
+            def table = new File("${fam_dir}/wombat/${fid}.${SplitLabel.rare(params)}.${params.vep_config_name}.annotated.${config_name}.tsv")
             def wombat_due = fid in plan.wombat.needed || !table.exists()
             def wombat_from_run = wombat_due && 'wombat' in RunContext.steps && config_name in configs &&
                 (fid in plan.wombat.needed)
@@ -4002,7 +4043,7 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         def annotating = 'annotation' in RunContext.steps
         families.each { fid ->
             def fam_dir = Sharding.getFamilyDir(params.data, fid)
-            def rare = new File("${fam_dir}/vcfs/${fid}.rare.vcf.gz")
+            def rare = new File("${fam_dir}/vcfs/${fid}.${SplitLabel.rare(params)}.vcf.gz")
             def rare_from_run = annotating && fid in plan.annotation.needed
             if (!rare_from_run && !(rare.exists() && new File("${rare}.tbi").exists())) {
                 fq.no_rare.add(fid)
@@ -4170,7 +4211,7 @@ def createAnalysisPlan(families, individuals, family_members, quiet = false) {
         def merging = 'wombat_cohort' in RunContext.steps && plan.wombat_cohort.needed
         (params.wombat_config_list ?: []).each { config_file ->
             def config_name = config_file.replaceAll(/\.ya?ml$/, '')
-            def base = "${params.cohort_name}.rare.${params.vep_config_name}.annotated.${config_name}.results"
+            def base = "${params.cohort_name}.${SplitLabel.rare(params)}.${params.vep_config_name}.annotated.${config_name}.results"
             def table = new File("${params.data}/cohorts/${params.cohort_name}/wombat/${base}.tsv")
             def table_from_run = merging && plan.wombat_cohort.need_merges[config_name]
             if (!table_from_run && !table.isFile()) return
@@ -4602,7 +4643,8 @@ def cleanStaleFamilies(analysis_plan, resolved_inputs, family_members, stale_fam
 
         def paths = StaleFamily.familyOutputs(params.data as String, fid,
                                               params.vep_config_name as String,
-                                              wombat_configs, with_wisecondorx)
+                                              wombat_configs, with_wisecondorx,
+                                              (params.gnomad_split_label ?: '') as String)
         def deleted = []
         def failed = [:]
         log.info(drift.ploidy ?
@@ -4646,7 +4688,8 @@ def cleanStaleFamilies(analysis_plan, resolved_inputs, family_members, stale_fam
         def stale = []
         StaleFamily.cohortOutputs(params.data as String, params.cohort_name as String,
                                   params.vep_config_name as String,
-                                  wombat_configs, with_wisecondorx).each { group ->
+                                  wombat_configs, with_wisecondorx,
+                                  (params.gnomad_split_label ?: '') as String).each { group ->
             if (group.steps.every { step -> step in RunContext.steps }) {
                 def failed = [:]
                 log.info "Cohort ${params.cohort_name}: ${verb} the cohort merges rebuilt by ${group.steps.join(', ')}, which contain data from the call sets just removed"
@@ -5106,11 +5149,11 @@ def createChannels(analysis_plan, resolved_inputs) {
     // Common filtered BCFs (used by snvs_cohort) and annotated BCFs (used by wombat):
     // annotation.existing requires every annotation output and its index
     channels.existing_common_filtered_bcfs = Channel.fromList(analysis_plan.annotation.existing.collect { fid ->
-        def bcf = familyFile(fid, "vcfs/${fid}.common_gt.bcf")
+        def bcf = familyFile(fid, "vcfs/${fid}.${SplitLabel.commonGt(params)}.bcf")
         [fid, bcf, file("${bcf}.csi")]
     })
     channels.existing_annotated_bcfs = Channel.fromList(analysis_plan.annotation.existing.collect { fid ->
-        def bcf = familyFile(fid, "vcfs/${fid}.rare.${params.vep_config_name}.annotated.bcf")
+        def bcf = familyFile(fid, "vcfs/${fid}.${SplitLabel.rare(params)}.${params.vep_config_name}.annotated.bcf")
         [fid, bcf, file("${bcf}.csi")]
     })
 
@@ -5121,7 +5164,7 @@ def createChannels(analysis_plan, resolved_inputs) {
                 def config_name = config_file.replaceAll(/\.ya?ml$/, '')
                 // For each config, create entries for each family that has it
                 analysis_plan.wombat.existing.collect { fid ->
-                    def wombat_file = file("${Sharding.getFamilyDir(params.data, fid)}/wombat/${fid}.rare.${params.vep_config_name}.annotated.${config_name}.tsv")
+                    def wombat_file = file("${Sharding.getFamilyDir(params.data, fid)}/wombat/${fid}.${SplitLabel.rare(params)}.${params.vep_config_name}.annotated.${config_name}.tsv")
                     if (wombat_file.exists()) {
                         tuple(fid, config_name, wombat_file)
                     } else {

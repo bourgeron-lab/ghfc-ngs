@@ -27,7 +27,7 @@ process SNVS_COHORT_MERGE {
 
   publishDir "${params.data}/cohorts/${cohort_name}/vcfs",
     mode: 'copy',
-    pattern: "${cohort_name}.common_gt.bcf*"
+    pattern: "${cohort_name}.${SplitLabel.commonGt(params)}.bcf*"
 
   container 'docker://staphb/bcftools:1.24'
   
@@ -46,7 +46,7 @@ process SNVS_COHORT_MERGE {
   tuple val(cohort_name), path("${output_bcf}"), path("${output_bcf}.csi"), emit: cohort_bcf
 
   script:
-  output_bcf = "${cohort_name}.common_gt.bcf"
+  output_bcf = "${cohort_name}.${SplitLabel.commonGt(params)}.bcf"
 
   """
   set -euo pipefail
@@ -93,7 +93,7 @@ process SNVS_COHORT_MERGE {
   """
 
   stub:
-  output_bcf = "${cohort_name}.common_gt.bcf"
+  output_bcf = "${cohort_name}.${SplitLabel.commonGt(params)}.bcf"
   """
   touch ${output_bcf}
   touch ${output_bcf}.csi

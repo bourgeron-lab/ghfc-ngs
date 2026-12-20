@@ -101,7 +101,7 @@ The example files are full of `""`, and it means three different things:
 
 ## Every key, A to Z
 
-108 keys are read by the code; 24 more are in circulation and do nothing. Everything either
+109 keys are read by the code; 24 more are in circulation and do nothing. Everything either
 program can see is in this table. A key that is not here is not read by anything.
 
 **Scope** says whose decision a key is. The cohorts of a data directory share one `samples/` and
@@ -184,6 +184,7 @@ The run warns when it finds otherwise ([Parameters two cohorts disagree on](#par
 | `gnomad_file` | `annotation`; `upd` — **required** | [Annotation](#annotation) | project |
 | `gnomad_filter_field` | `annotation` | [Annotation](#annotation) | project |
 | `gnomad_filter_threshold` | `annotation` | [Annotation](#annotation) | project |
+| `gnomad_split_label` | `annotation`, `snvs_cohort`, `wombat`, `wombat_cohort`, `denovo`, `freq` | [Annotation](#annotation) | project |
 | `liftover_chain` | `extractor`, GRCh37 inputs | [Extractor](#extractor) | project |
 | `loftee_args` | `annotation`, with `annotation_engine: fastvep` | [Annotation](#annotation) | project |
 | `loftee_gtf` | `annotation`, with `annotation_engine: fastvep` — **required** | [Annotation](#annotation) | project |
@@ -872,10 +873,11 @@ no gVCF still fails the run, by name. See [`params_example/SPARK.params.yml`](..
 | `gnomad_file` | path | *no default* | gnomAD BCF used to add population frequencies. |
 | `gnomad_filter_field` | string | *no default* | The INFO field to split on, e.g. `AF` or `AF_genomes`. |
 | `gnomad_filter_threshold` | string | *no default* | Frequency cutoff for the rare/common split, e.g. `"0.01"`. |
+| `gnomad_split_label` | string | `""` | Label of the rare/common split, part of every file name from the split down: `<fid>.rare.<label>.vcf.gz`, `<fid>.common.<label>.bcf`, `<fid>.common_gt.<label>.bcf`, `<fid>.rare.<label>.<vep_config_name>.annotated.bcf`, the Wombat tables, the cohort merges. Letters, digits, `_` and `-`. Empty keeps the unlabelled names. See [the rare/common split](#the-rarecommon-split). |
 | `vep_config` | path | *no default* | The VEP `.ini` configuration file. |
 | `vep_config_name` 📄 | string | *no default* | Infix in every VEP-derived filename. Appears in more than twenty path constructions. |
 | `annotation_annotation_path` | dir | *no default* | Directory holding the extra annotation files. **Also used by the `wisecondorx`, `roh` and `mei` steps.** |
-| `annotation_annotation_list` | list of filenames | *no default* | Files inside that directory, applied with `bcftools annotate`. Names only, not paths. |
+| `annotation_annotation_list` | list of filenames | *no default* | Files inside that directory, applied with `bcftools annotate`. Names only, not paths. A `.bcf` adds all its INFO fields by CHROM/POS/REF/ALT; a `.bed.gz` adds a flag named after the file; a `.tsv.gz` (tabix-indexed scores by position or interval, e.g. GERP, phyloP) needs `<file>.hdr` (its VCF header lines) and `<file>.cols` (its `bcftools annotate -C` columns, e.g. `CHROM`, `BEG`, `END`, `phyloP241<TAB>max`) beside it. |
 | `annotation_gencode` | string | *no default* | Gencode basename used to annotate **WisecondorX** aberrations with genes and exons, the genes of runs of homozygosity, and the consequence of mobile element insertions (its `.annotation.gtf.gz`). |
 | `annotation_engine` | `vep` or `fastvep` | `vep` | What annotates the rare variants: `vep` runs VEP with `vep_config` and its LOFTEE plugin; `fastvep` runs fastVEP, then loftee for the LoF fields (below). The output has the same name, `*.rare.<vep_config_name>.vcf.gz`, so give each engine its own `vep_config_name`. |
 | `fastvep_transcript_cache` | path | *no default* | fastVEP's compiled transcript models (`fastvep cache`), from `fastvep_gff3`. |
@@ -885,6 +887,30 @@ no gVCF still fails the run, by name. See [`params_example/SPARK.params.yml`](..
 | `loftee_gtf` | path | *no default* | The Ensembl GTF of the GFF3's release: the `cds_start_NF`/`cds_end_NF` tags the GFF3 leaves out. |
 | `loftee_resources` | dir | *no default* | LOFTEE's data files under their usual names: `gerp_conservation_scores.homo_sapiens.GRCh38.bw`, `loftee.sql`, `human_ancestor.fa.gz` (+ `.fai`, `.gzi`). |
 | `loftee_args` | string | `""` | Extra `loftee annotate` options, e.g. `--compat` for the plugin's exact behaviour. |
+
+#### The rare/common split
+
+`GNOMAD_FREQ_FILTER` sends the records with `gnomad_filter_field < gnomad_filter_threshold`, or
+absent from `gnomad_file`, to `<fid>.rare.vcf.gz`, the file VEP, the score files, Wombat and `freq`
+read; the rest go to `<fid>.common.bcf`, whose `common_gt` copy feeds `snvs_cohort`. A family whose
+split files exist is not split again, and the names carry neither the field nor the threshold, so
+changing either in place would leave every existing family on the old split.
+
+A new split therefore gets a label, `gnomad_split_label`, which every file from the split down
+carries: `<fid>.rare.<label>.vcf.gz`, `<fid>.common.<label>.bcf`, `<fid>.common_gt.<label>.bcf`,
+`<fid>.rare.<label>.<vep_config_name>.{vcf.gz,annotated.bcf,annotated.parquet}`, the Wombat tables
+and the cohort merges (`<cohort>.common_gt.<label>.bcf`, `<cohort>.rare.<label>.<vep>...results.tsv`).
+The labelled files sit beside the unlabelled ones; nothing existing is read or changed. Empty (the
+default) keeps the unlabelled names.
+
+The first run with the annotation step binds the label (the empty one included) to its field and
+threshold in `<data>/families/annotation_splits.tsv`. A later run asking the same label for another
+field or threshold stops with `ERROR: ... Give the new split its own gnomad_split_label`. Change the
+row only if you know every family's files were made with the new split. A clean of stale families
+(`clean_stale_families`) removes the files of the run's label only, as it removes those of its
+`vep_config_name` only.
+
+The legacy migration (`migrate_legacy_formats.nf`) only knows the unlabelled names.
 
 Despite its prefix, `annotation_gencode` belongs to the `wisecondorx`, `roh` and `mei` steps, not to `annotation`.
 `annotation_annotation_path` is shared by both.

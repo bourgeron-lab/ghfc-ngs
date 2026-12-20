@@ -54,8 +54,12 @@ class StaleFamily {
      * rebuilt from the stale call set, which is the exact bug this is meant to fix.
      */
     static List<String> familyOutputs(String data, String fid, String vepConfigName,
-                                      List<String> wombatConfigNames, boolean includeWisecondorx) {
+                                      List<String> wombatConfigNames, boolean includeWisecondorx,
+                                      String splitLabel = '') {
         def fam_dir = Sharding.getFamilyDir(data, fid)
+        def rare = SplitLabel.rareStem(splitLabel)
+        def common = SplitLabel.commonStem(splitLabel)
+        def common_gt = SplitLabel.commonGtStem(splitLabel)
         def vcfs = "${fam_dir}/vcfs"
         def paths = []
 
@@ -65,24 +69,24 @@ class StaleFamily {
         paths << "${fam_dir}/${fid}.pedigree.tsv".toString()
 
         // annotation - all ten gate files, plus the gnomAD intermediate if it was left behind
-        paths << "${vcfs}/${fid}.rare.vcf.gz".toString()
-        paths << "${vcfs}/${fid}.rare.vcf.gz.tbi".toString()
-        paths << "${vcfs}/${fid}.common.bcf".toString()
-        paths << "${vcfs}/${fid}.common.bcf.csi".toString()
-        paths << "${vcfs}/${fid}.common_gt.bcf".toString()
-        paths << "${vcfs}/${fid}.common_gt.bcf.csi".toString()
-        paths << "${vcfs}/${fid}.rare.${vepConfigName}.vcf.gz".toString()
-        paths << "${vcfs}/${fid}.rare.${vepConfigName}.vcf.gz.tbi".toString()
-        paths << "${vcfs}/${fid}.rare.${vepConfigName}.annotated.bcf".toString()
-        paths << "${vcfs}/${fid}.rare.${vepConfigName}.annotated.bcf.csi".toString()
+        paths << "${vcfs}/${fid}.${rare}.vcf.gz".toString()
+        paths << "${vcfs}/${fid}.${rare}.vcf.gz.tbi".toString()
+        paths << "${vcfs}/${fid}.${common}.bcf".toString()
+        paths << "${vcfs}/${fid}.${common}.bcf.csi".toString()
+        paths << "${vcfs}/${fid}.${common_gt}.bcf".toString()
+        paths << "${vcfs}/${fid}.${common_gt}.bcf.csi".toString()
+        paths << "${vcfs}/${fid}.${rare}.${vepConfigName}.vcf.gz".toString()
+        paths << "${vcfs}/${fid}.${rare}.${vepConfigName}.vcf.gz.tbi".toString()
+        paths << "${vcfs}/${fid}.${rare}.${vepConfigName}.annotated.bcf".toString()
+        paths << "${vcfs}/${fid}.${rare}.${vepConfigName}.annotated.bcf.csi".toString()
         paths << "${vcfs}/${fid}.gnomad.bcf".toString()
         paths << "${vcfs}/${fid}.gnomad.bcf.csi".toString()
 
         // wombat - the parquet, and one results TSV per configured wombat config
-        paths << "${fam_dir}/wombat/${fid}.rare.${vepConfigName}.annotated.parquet".toString()
+        paths << "${fam_dir}/wombat/${fid}.${rare}.${vepConfigName}.annotated.parquet".toString()
         configNames(wombatConfigNames).each { cfg ->
-            paths << "${fam_dir}/wombat/${fid}.rare.${vepConfigName}.annotated.${cfg}.tsv".toString()
-            paths << "${fam_dir}/wombat/inputs/${fid}.rare.${vepConfigName}.annotated.${cfg}.inputs.tsv".toString()
+            paths << "${fam_dir}/wombat/${fid}.${rare}.${vepConfigName}.annotated.${cfg}.tsv".toString()
+            paths << "${fam_dir}/wombat/inputs/${fid}.${rare}.${vepConfigName}.annotated.${cfg}.inputs.tsv".toString()
         }
 
         // wisecondorx - membership-dependent like the rest, but only when the step is in play
@@ -112,16 +116,17 @@ class StaleFamily {
      * that rebuilds them merges the cohort again.
      */
     static List<Map> cohortOutputs(String data, String cohortName, String vepConfigName,
-                                   List<String> wombatConfigNames, boolean includeWisecondorx) {
+                                   List<String> wombatConfigNames, boolean includeWisecondorx,
+                                   String splitLabel = '') {
         def cohort_dir = "${data}/cohorts/${cohortName}"
 
         def common = []
-        common << "${cohort_dir}/vcfs/${cohortName}.common_gt.bcf".toString()
-        common << "${cohort_dir}/vcfs/${cohortName}.common_gt.bcf.csi".toString()
+        common << "${cohort_dir}/vcfs/${cohortName}.${SplitLabel.commonGtStem(splitLabel)}.bcf".toString()
+        common << "${cohort_dir}/vcfs/${cohortName}.${SplitLabel.commonGtStem(splitLabel)}.bcf.csi".toString()
 
         // Each cohort table with its Parquet copy, so a clean never leaves a copy of a deleted table
         def wombat = configNames(wombatConfigNames).collectMany { cfg ->
-            def base = "${cohort_dir}/wombat/${cohortName}.rare.${vepConfigName}.annotated.${cfg}.results"
+            def base = "${cohort_dir}/wombat/${cohortName}.${SplitLabel.rareStem(splitLabel)}.${vepConfigName}.annotated.${cfg}.results"
             ["${base}.tsv".toString(), "${base}.parquet".toString()]
         }
 

@@ -128,3 +128,18 @@ Check.that('the state record lists stale families by ID, capped, and null where 
 }
 
 Check.done()
+Check.that('a split label reaches every rare and common file, and only those') {
+    def plain = StaleFamily.familyOutputs('/d', 'FAM1', 'v', ['dnm.yaml'], false)
+    def labelled = StaleFamily.familyOutputs('/d', 'FAM1', 'v', ['dnm.yaml'], false, 'jointAF05')
+    assert labelled.size() == plain.size()
+    assert '/d/families/1/M/FAM1/vcfs/FAM1.rare.jointAF05.vcf.gz' in labelled
+    assert '/d/families/1/M/FAM1/vcfs/FAM1.common.jointAF05.bcf' in labelled
+    assert '/d/families/1/M/FAM1/vcfs/FAM1.common_gt.jointAF05.bcf.csi' in labelled
+    assert '/d/families/1/M/FAM1/vcfs/FAM1.rare.jointAF05.v.annotated.bcf' in labelled
+    assert '/d/families/1/M/FAM1/wombat/FAM1.rare.jointAF05.v.annotated.dnm.tsv' in labelled
+    assert '/d/families/1/M/FAM1/vcfs/FAM1.norm.bcf' in labelled
+    assert !labelled.any { it.endsWith('/FAM1.rare.vcf.gz') || it.endsWith('/FAM1.common_gt.bcf') }
+    def groups = StaleFamily.cohortOutputs('/d', 'C', 'v', ['dnm.yaml'], false, 'jointAF05')
+    assert groups[0].paths == ['/d/cohorts/C/vcfs/C.common_gt.jointAF05.bcf', '/d/cohorts/C/vcfs/C.common_gt.jointAF05.bcf.csi']
+    assert groups[1].paths[0] == '/d/cohorts/C/wombat/C.rare.jointAF05.v.annotated.dnm.results.tsv'
+}
